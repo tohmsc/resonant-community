@@ -25,6 +25,24 @@ pub const PLATFORM_WINDOWS: &str = "Windows";
 pub const SDK_NAME: &str = "resonant-windows-rust";
 pub const REDACTED_PLACEHOLDER: &str = "[Redacted]";
 
+/// Resolves the runtime telemetry environment (`development`, `staging`, or `production`)
+/// so dev/local traffic is isolated from release metrics (`#222`).
+pub fn current_app_environment() -> &'static str {
+    if let Ok(raw) = std::env::var("RESONANT_APP_ENVIRONMENT") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "development" | "dev" | "local" => return "development",
+            "staging" | "stage" | "preview" => return "staging",
+            "production" | "prod" | "release" => return "production",
+            _ => {}
+        }
+    }
+    if cfg!(debug_assertions) {
+        "development"
+    } else {
+        "production"
+    }
+}
+
 const MAX_PROPERTIES: usize = 80;
 const MAX_DICTATION_QUALITY_PROPERTIES: usize = 128;
 const MAX_ARRAY_ITEMS: usize = 80;
@@ -139,6 +157,7 @@ const SENSITIVE_KEY_FRAGMENTS: &[&str] = &[
 
 const AGGREGATE_BASE_KEYS: &[&str] = &[
     "analytics_source",
+    "app_environment",
     "platform",
     "platform_family",
     "$lib",
@@ -158,6 +177,7 @@ const AGGREGATE_BASE_KEYS: &[&str] = &[
 
 const ORDINARY_BASE_KEYS: &[&str] = &[
     "analytics_source",
+    "app_environment",
     "platform",
     "platform_family",
     "$lib",
@@ -777,6 +797,7 @@ impl AnalyticsManager {
                 "$anon_distinct_id": anon_id,
                 "$set": user_props,
                 "analytics_source": ANALYTICS_SOURCE_WINDOWS,
+                "app_environment": current_app_environment(),
                 "platform": PLATFORM_WINDOWS,
                 "platform_family": PLATFORM_WINDOWS,
             },
@@ -915,6 +936,7 @@ impl AnalyticsManager {
             "properties": {
                 "$set": { "beta_tester": beta_tester },
                 "analytics_source": ANALYTICS_SOURCE_WINDOWS,
+                "app_environment": current_app_environment(),
                 "platform": PLATFORM_WINDOWS,
                 "platform_family": PLATFORM_WINDOWS,
             },
@@ -972,6 +994,10 @@ impl AnalyticsManager {
             );
             m.insert("os_family".to_string(), json!(PLATFORM_WINDOWS));
             m.insert("arch".to_string(), json!(std::env::consts::ARCH));
+            m.insert(
+                "app_environment".to_string(),
+                json!(current_app_environment()),
+            );
             if let Some(days) = compute_days_since(&p.install_date, &today) {
                 m.insert("days_since_install".to_string(), json!(days));
             }
@@ -1439,6 +1465,10 @@ impl AnalyticsSanitizer {
             "org.autoTag" => ("organization", "auto_tag"),
             "org.addRule" => ("organization", "add_rule"),
             "org.mergeCompanies" => ("organization", "merge_companies"),
+            "org.mergePeople" => ("organization", "merge_people"),
+            "org.undoMergePeople" => ("organization", "undo_merge_people"),
+            "org.unmergePersonAlias" => ("organization", "unmerge_person_alias"),
+            "org.dismissPersonMerge" => ("organization", "dismiss_person_merge"),
             "mcp.setEnabled" => ("mcp", "toggle"),
             "mcp.register" => ("mcp", "register_client"),
             "appleNotes.configure" => ("apple_notes", "configure"),
@@ -1591,6 +1621,7 @@ mod tests {
             "dictation_completed",
             &build_props([
                 ("analytics_source", json!(ANALYTICS_SOURCE_WINDOWS)),
+                ("app_environment", json!(current_app_environment())),
                 ("install_id", json!("inst-1")),
                 ("word_count", json!(18)),
                 ("total_ms", json!(450)),
@@ -1600,6 +1631,23 @@ mod tests {
             ]),
         );
         assert_eq!(dict.get("install_id").and_then(Value::as_str), Some("inst-1"));
+        assert_eq!(
+            dict.get("app_environment").and_then(Value::as_str),
+            Some(current_app_environment())
+        );
+
+        let qual = AnalyticsSanitizer::sanitize_properties(
+            "dictation_quality_v1",
+            &build_props([
+                ("analytics_source", json!(ANALYTICS_SOURCE_WINDOWS)),
+                ("app_environment", json!(current_app_environment())),
+                ("schema_version", json!(4)),
+            ]),
+        );
+        assert_eq!(
+            qual.get("app_environment").and_then(Value::as_str),
+            Some(current_app_environment())
+        );
         assert_eq!(dict.get("word_count").and_then(Value::as_i64), Some(18));
         assert!(!dict.contains_key("text"));
         assert!(!dict.contains_key("meeting_title"));

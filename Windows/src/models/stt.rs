@@ -12,7 +12,7 @@ use parakeet_rs::{
     ParakeetUnified, TimestampMode, Transcriber,
 };
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::audio::{TARGET_SAMPLE_RATE, read_wav_as_mono_16k};
 use crate::models::catalog::{
@@ -78,12 +78,130 @@ pub struct TranscriptionOutput {
     pub execution_backend: ExecutionBackend,
 }
 
+static OPTIMAL_CPU_THREADS: OnceLock<usize> = OnceLock::new();
+
+pub(crate) fn resolve_cpu_thread_count(
+    performance_cores: Option<usize>,
+    physical_cores: Option<usize>,
+    logical_cores: usize,
+) -> usize {
+    let preferred = performance_cores
+        .filter(|&n| n > 0)
+        .or_else(|| physical_cores.filter(|&n| n > 0))
+        .unwrap_or_else(|| {
+            if logical_cores > 2 {
+                logical_cores / 2
+            } else {
+                logical_cores.max(1)
+            }
+        });
+    preferred.clamp(1, 8)
+}
+
+#[cfg(any(target_os = "windows", test))]
+const RELATION_PROCESSOR_CORE: i32 = 0;
+#[cfg(any(target_os = "windows", test))]
+const LOGICAL_PROCESSOR_INFO_HEADER_SIZE: usize = 8;
+#[cfg(any(target_os = "windows", test))]
+const PROCESSOR_EFFICIENCY_CLASS_OFFSET: usize = 9;
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_processor_core_topology(bytes: &[u8]) -> (Option<usize>, Option<usize>) {
+    let mut offset = 0usize;
+    let mut physical_cores = 0usize;
+    let mut max_eff = 0u8;
+    let mut min_eff = u8::MAX;
+    let mut max_eff_count = 0usize;
+
+    while offset + LOGICAL_PROCESSOR_INFO_HEADER_SIZE <= bytes.len() {
+        let relationship = i32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]);
+        let size = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        if size < LOGICAL_PROCESSOR_INFO_HEADER_SIZE
+            || offset.checked_add(size).is_none_or(|end| end > bytes.len())
+        {
+            break;
+        }
+        if relationship == RELATION_PROCESSOR_CORE && size > PROCESSOR_EFFICIENCY_CLASS_OFFSET {
+            let eff = bytes[offset + PROCESSOR_EFFICIENCY_CLASS_OFFSET];
+            physical_cores += 1;
+            if physical_cores == 1 || eff > max_eff {
+                max_eff = eff;
+                max_eff_count = 1;
+            } else if eff == max_eff {
+                max_eff_count += 1;
+            }
+            min_eff = min_eff.min(eff);
+        }
+        offset += size;
+    }
+
+    let perf_cores = (physical_cores > 0 && max_eff > min_eff).then_some(max_eff_count);
+    (perf_cores, (physical_cores > 0).then_some(physical_cores))
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_core_topology() -> (Option<usize>, Option<usize>) {
+    use windows::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformationEx, RelationProcessorCore,
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    };
+
+    let mut len: u32 = 0;
+    // SAFETY: probing required buffer size with `None` and stack `len`.
+    let _ = unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, None, &mut len) };
+    if len == 0 {
+        return (None, None);
+    }
+
+    let word_count = (len as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut buffer = vec![0u64; word_count];
+    // SAFETY: `buffer` is 8-byte aligned and at least `len` bytes long.
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(
+            RelationProcessorCore,
+            Some(buffer.as_mut_ptr().cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()),
+            &mut len,
+        )
+    };
+    if ok.is_err() || len == 0 {
+        return (None, None);
+    }
+
+    let byte_len = (len as usize).min(buffer.len() * std::mem::size_of::<u64>());
+    // SAFETY: `buffer` is initialized for at least `byte_len` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), byte_len) };
+    parse_processor_core_topology(bytes)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn query_windows_core_topology() -> (Option<usize>, Option<usize>) {
+    (None, None)
+}
+
+pub(crate) fn optimal_cpu_thread_count() -> usize {
+    *OPTIMAL_CPU_THREADS.get_or_init(|| {
+        let logical = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let (perf_cores, phys_cores) = query_windows_core_topology();
+        resolve_cpu_thread_count(perf_cores, phys_cores, logical)
+    })
+}
+
 /// Builds an ONNX `ExecutionConfig` for the requested execution provider with a shared environment.
 pub(crate) fn build_execution_config(provider: ExecutionProvider) -> Result<ExecutionConfig> {
     let env = shared_ort_environment()?;
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8))
-        .unwrap_or(4);
+    let threads = optimal_cpu_thread_count();
     Ok(ExecutionConfig::new()
         .with_environment(env)
         .with_execution_provider(provider)
@@ -147,6 +265,9 @@ where
 }
 
 const MAX_IN_FLIGHT_NATIVE_LOADS: usize = 2;
+/// How long a finished recording waits for a load someone else started. After that it gives up
+/// on that load and starts its own, so a stuck GPU load cannot hold the words for good.
+const TRANSCRIPTION_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// Outcome of atomically reserving or joining a model load under `slot_meta`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +299,7 @@ enum LoadedSttModel {
     Cohere(CohereASR),
     Cohere2(crate::models::transcribe_ffi::Cohere2Model),
     #[cfg(test)]
+    #[allow(dead_code)]
     Stub(Option<TestDropHook>),
 }
 
@@ -478,6 +600,33 @@ impl LocalSttEngine {
         }
     }
 
+    /// Whether someone still waits for this load.
+    pub fn is_attempt_active(&self, attempt_id: u64) -> bool {
+        let mut active = false;
+        self.update_meta(|m| {
+            active = [&m.pending_attempt, &m.transcription_attempt]
+                .into_iter()
+                .any(|slot| slot.as_ref().is_some_and(|(id, _)| *id == attempt_id));
+        });
+        active
+    }
+
+    /// Gives up on a load that is still running, for whoever was waiting on it. Its result is
+    /// discarded if it ever arrives. Returns false when the attempt had already ended.
+    fn abandon_attempt(&self, attempt_id: u64) -> bool {
+        let mut was_active = false;
+        self.update_meta(|m| {
+            for slot in [&mut m.pending_attempt, &mut m.transcription_attempt] {
+                if slot.as_ref().is_some_and(|(id, _)| *id == attempt_id) {
+                    *slot = None;
+                    was_active = true;
+                }
+            }
+        });
+        self.load_cv.notify_all();
+        was_active
+    }
+
     /// Unloads any currently loaded model to release GPU/CPU memory outside mutexes.
     pub fn unload(&self) {
         let evicted = if let Ok(mut guard) = self.slot.lock() {
@@ -765,18 +914,31 @@ impl LocalSttEngine {
     }
 
     fn ensure_loaded_for_transcription(&self, model_id: &str) -> Result<()> {
-        self.ensure_loaded_for_transcription_with(model_id, load_model_slot)
+        self.ensure_loaded_for_transcription_with(model_id, TRANSCRIPTION_JOIN_TIMEOUT, load_model_slot)
     }
 
-    fn ensure_loaded_for_transcription_with<F>(&self, model_id: &str, loader: F) -> Result<()>
+    fn ensure_loaded_for_transcription_with<F>(
+        &self,
+        model_id: &str,
+        join_timeout: std::time::Duration,
+        loader: F,
+    ) -> Result<()>
     where
         F: FnOnce(&Path, &str, bool) -> Result<CachedSttSlot>,
     {
-        match self.reserve_or_join_transcription(model_id)? {
-            PreloadReservation::AlreadyLoaded(_) => Ok(()),
-            PreloadReservation::Join { attempt_id } => {
-                self.wait_for_attempt(model_id, attempt_id).map(|_| ())
+        let mut reservation = self.reserve_or_join_transcription(model_id)?;
+        if let PreloadReservation::Join { attempt_id } = reservation {
+            match self.wait_for_attempt_timeout(model_id, attempt_id, join_timeout) {
+                Ok(_) => return Ok(()),
+                Err(err) if !self.abandon_attempt(attempt_id) => return Err(err),
+                Err(_) => reservation = self.reserve_or_join_transcription(model_id)?,
             }
+        }
+        match reservation {
+            PreloadReservation::AlreadyLoaded(_) => Ok(()),
+            PreloadReservation::Join { attempt_id } => self
+                .wait_for_attempt_timeout(model_id, attempt_id, join_timeout)
+                .map(|_| ()),
             PreloadReservation::Start {
                 attempt_id,
                 prefer_gpu,
@@ -887,7 +1049,7 @@ impl LocalSttEngine {
 
         let (text, tokens) = match &mut slot.model {
             LoadedSttModel::ParakeetTdt(tdt) => {
-                transcribe_parakeet_chunks(samples_16k_mono, |slice| {
+                transcribe_parakeet_chunks(samples_16k_mono, 60, 50, |slice| {
                     let res = tdt
                         .transcribe_samples(
                             slice.to_vec(),
@@ -913,7 +1075,7 @@ impl LocalSttEngine {
                     // Best-effort language hint (only applies on multilingual Unified models).
                     let _ = unified.set_target_lang(lang);
                 }
-                transcribe_parakeet_chunks(samples_16k_mono, |slice| {
+                transcribe_parakeet_chunks(samples_16k_mono, 60, 50, |slice| {
                     let res = unified
                         .transcribe_samples(
                             slice.to_vec(),
@@ -939,19 +1101,21 @@ impl LocalSttEngine {
                     let lang = normalized_language_hint(language).unwrap_or("auto");
                     let _ = nemotron.set_target_lang(lang);
                 }
-                let res = nemotron
-                    .transcribe_audio_with_timestamps(samples_16k_mono, Some(TimestampMode::Words))
-                    .map_err(|e| anyhow!("Nemotron inference failed: {e}"))?;
-                let tokens = res
-                    .tokens
-                    .into_iter()
-                    .map(|t| SttTimedToken {
-                        text: t.text,
-                        start: t.start,
-                        end: t.end,
-                    })
-                    .collect();
-                (res.text.trim().to_string(), tokens)
+                transcribe_parakeet_chunks(samples_16k_mono, 50, 50, |slice| {
+                    let res = nemotron
+                        .transcribe_audio_with_timestamps(slice, Some(TimestampMode::Words))
+                        .map_err(|e| anyhow!("Nemotron inference failed: {e}"))?;
+                    let tokens = res
+                        .tokens
+                        .into_iter()
+                        .map(|t| SttTimedToken {
+                            text: t.text,
+                            start: t.start,
+                            end: t.end,
+                        })
+                        .collect();
+                    Ok((res.text.trim().to_string(), tokens))
+                })?
             }
             LoadedSttModel::Cohere(cohere) => {
                 let lang = resolve_cohere_language(cohere, language);
@@ -1020,7 +1184,7 @@ fn load_model_slot(models_root: &Path, model_id: &str, prefer_gpu: bool) -> Resu
         ));
     }
 
-    let (model, backend) = match spec.engine {
+    let (mut model, backend) = match spec.engine {
         SttEngineKind::ParakeetTdt | SttEngineKind::Qwen3Fallback => {
             let (m, b) = load_with_provider_preference(model_id, prefer_gpu, |cfg| {
                 ParakeetTDT::from_pretrained(&model_dir, Some(cfg))
@@ -1060,11 +1224,54 @@ fn load_model_slot(models_root: &Path, model_id: &str, prefer_gpu: bool) -> Resu
         }
     };
 
+    prewarm_loaded_model(model_id, &mut model);
+
     Ok(CachedSttSlot {
         model_id: model_id.to_string(),
         backend,
         model,
     })
+}
+
+/// Runs a 0.5s silent forward pass immediately after model load so the first real
+/// dictation avoids DirectML/GGUF kernel compilation latency (`#199`).
+fn prewarm_loaded_model(model_id: &str, model: &mut LoadedSttModel) {
+    let silence = vec![0.0_f32; (TARGET_SAMPLE_RATE as usize) / 2];
+    match model {
+        LoadedSttModel::ParakeetTdt(tdt) => {
+            if let Err(err) = tdt.transcribe_samples(silence, TARGET_SAMPLE_RATE, 1, None) {
+                debug!(model = %model_id, error = %err, "Silence prewarm skipped");
+            }
+        }
+        LoadedSttModel::ParakeetUnified(unified) => {
+            if let Err(err) = unified.transcribe_samples(silence, TARGET_SAMPLE_RATE, 1, None) {
+                debug!(model = %model_id, error = %err, "Silence prewarm skipped");
+            }
+        }
+        LoadedSttModel::Nemotron(nemotron) => {
+            if let Err(err) = nemotron.transcribe_audio_with_timestamps(&silence, None) {
+                debug!(model = %model_id, error = %err, "Silence prewarm skipped");
+            }
+        }
+        LoadedSttModel::Cohere(cohere) => {
+            let lang = resolve_cohere_language(cohere, None);
+            if let Err(err) = transcribe_cohere_chunked(cohere, &silence, &lang) {
+                debug!(model = %model_id, error = %err, "Silence prewarm skipped");
+            }
+        }
+        LoadedSttModel::Cohere2(cohere2) => {
+            if let Err(err) = cohere2.transcribe(
+                &silence,
+                Some("en"),
+                &[],
+                crate::models::transcribe_ffi::TranscriptStyle::Clean,
+            ) {
+                debug!(model = %model_id, error = %err, "Silence prewarm skipped");
+            }
+        }
+        #[cfg(test)]
+        LoadedSttModel::Stub(_) => {}
+    }
 }
 
 fn normalized_language_hint(language: Option<&str>) -> Option<&str> {
@@ -1119,15 +1326,17 @@ fn chunk_ranges_silent(
 
 fn transcribe_parakeet_chunks<F>(
     samples: &[f32],
+    max_single_secs: usize,
+    chunk_secs: usize,
     mut transcribe_slice: F,
 ) -> Result<(String, Vec<SttTimedToken>)>
 where
     F: FnMut(&[f32]) -> Result<(String, Vec<SttTimedToken>)>,
 {
-    if samples.len() <= (TARGET_SAMPLE_RATE as usize) * 60 {
+    if samples.len() <= (TARGET_SAMPLE_RATE as usize) * max_single_secs {
         return transcribe_slice(samples);
     }
-    let ranges = chunk_ranges_silent(samples, 50, 5);
+    let ranges = chunk_ranges_silent(samples, chunk_secs, 5);
     let mut text_parts = Vec::with_capacity(ranges.len());
     let mut tokens = Vec::new();
     for (start, end) in ranges {
@@ -1239,7 +1448,7 @@ mod tests {
     fn long_parakeet_chunks_preserve_token_offsets() {
         let samples = vec![0.01f32; (TARGET_SAMPLE_RATE as usize) * 65];
         let mut seen = 0usize;
-        let (txt, tokens) = transcribe_parakeet_chunks(&samples, |_slice| {
+        let (txt, tokens) = transcribe_parakeet_chunks(&samples, 60, 50, |_slice| {
             seen += 1;
             Ok((
                 format!("chunk{seen}"),
@@ -1472,7 +1681,7 @@ mod tests {
 
         let eng_tx = engine.clone();
         let tx_thread = std::thread::spawn(move || {
-            eng_tx.ensure_loaded_for_transcription_with("model-a", |_root, _id, _gpu| {
+            eng_tx.ensure_loaded_for_transcription_with("model-a", TRANSCRIPTION_JOIN_TIMEOUT, |_root, _id, _gpu| {
                 panic!("transcription must join in-flight preload rather than loading again");
             })
         });
@@ -1495,7 +1704,7 @@ mod tests {
         let eng_tx = engine.clone();
         let count_tx = Arc::clone(&load_count);
         let tx_thread = std::thread::spawn(move || {
-            eng_tx.ensure_loaded_for_transcription_with("model-a", move |_root, id, _gpu| {
+            eng_tx.ensure_loaded_for_transcription_with("model-a", TRANSCRIPTION_JOIN_TIMEOUT, move |_root, id, _gpu| {
                 count_tx.fetch_add(1, Ordering::AcqRel);
                 entered_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
@@ -1660,7 +1869,7 @@ mod tests {
         let tx_thread = std::thread::spawn(move || {
             let _tx_guard = eng_tx.begin_active_transcription().unwrap();
             eng_tx
-                .ensure_loaded_for_transcription_with("model-a", |_root, id, _gpu| {
+                .ensure_loaded_for_transcription_with("model-a", TRANSCRIPTION_JOIN_TIMEOUT, |_root, id, _gpu| {
                     a_entered_tx.send(()).unwrap();
                     a_release_rx.recv().unwrap();
                     Ok(CachedSttSlot {
@@ -1731,7 +1940,7 @@ mod tests {
         let eng_tx = engine.clone();
         let tx_thread = std::thread::spawn(move || {
             let _tx_guard = eng_tx.begin_active_transcription().unwrap();
-            eng_tx.ensure_loaded_for_transcription_with("model-a", |_root, id, _gpu| {
+            eng_tx.ensure_loaded_for_transcription_with("model-a", TRANSCRIPTION_JOIN_TIMEOUT, |_root, id, _gpu| {
                 a_entered_tx.send(()).unwrap();
                 a_release_rx.recv().unwrap();
                 Ok(CachedSttSlot {
@@ -1777,6 +1986,49 @@ mod tests {
     }
 
     #[test]
+    fn transcription_gives_up_on_a_stuck_preload_and_loads_the_model_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = LocalSttEngine::new(tmp.path().to_path_buf());
+        let PreloadReservation::Start { attempt_id, prefer_gpu } =
+            engine.reserve_or_join_preload("model-a").unwrap()
+        else {
+            panic!("expected Start reservation");
+        };
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let stub = |id: &str| CachedSttSlot {
+            model_id: id.to_string(),
+            backend: ExecutionBackend::Cpu,
+            model: LoadedSttModel::Stub(None),
+        };
+        let eng_bg = engine.clone();
+        let stuck = std::thread::spawn(move || {
+            eng_bg.preload_attempt_with("model-a", attempt_id, prefer_gpu, false, |_root, id, _gpu| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(stub(id))
+            })
+        });
+        entered_rx.recv().unwrap();
+
+        engine
+            .ensure_loaded_for_transcription_with(
+                "model-a",
+                std::time::Duration::from_millis(30),
+                |_root, id, gpu| {
+                    assert!(!gpu, "the stuck load still has the GPU");
+                    Ok(stub(id))
+                },
+            )
+            .unwrap();
+        assert!(engine.is_loaded("model-a"));
+
+        release_tx.send(()).unwrap();
+        assert!(stuck.join().unwrap().is_err(), "the late result is thrown away");
+        assert!(engine.is_loaded("model-a"));
+    }
+
+    #[test]
     fn promoting_sleeping_preload_for_transcription_wakes_and_completes() {
         let tmp = tempfile::tempdir().unwrap();
         let engine = LocalSttEngine::new(tmp.path().to_path_buf());
@@ -1809,7 +2061,7 @@ mod tests {
         let eng_tx = engine.clone();
         let tx_done = done_tx.clone();
         let tx_thread = std::thread::spawn(move || {
-            let res = eng_tx.ensure_loaded_for_transcription_with("model-a", |_root, _id, _gpu| {
+            let res = eng_tx.ensure_loaded_for_transcription_with("model-a", TRANSCRIPTION_JOIN_TIMEOUT, |_root, _id, _gpu| {
                 panic!("promotion should join existing preload");
             });
             let _ = tx_done.send(("tx", res.is_ok()));
@@ -1837,7 +2089,7 @@ mod tests {
 
         let eng_tx = engine.clone();
         let tx_thread = std::thread::spawn(move || {
-            eng_tx.ensure_loaded_for_transcription_with("model-a", |_root, id, _gpu| {
+            eng_tx.ensure_loaded_for_transcription_with("model-a", TRANSCRIPTION_JOIN_TIMEOUT, |_root, id, _gpu| {
                 entered_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
                 Ok(CachedSttSlot {
@@ -1854,5 +2106,107 @@ mod tests {
 
         assert!(tx_thread.join().unwrap().is_err());
         assert!(!engine.is_loaded("model-a"));
+    }
+
+    #[test]
+    fn resolve_cpu_thread_count_prefers_p_cores_and_clamps() {
+        assert_eq!(resolve_cpu_thread_count(Some(4), Some(8), 16), 4);
+        assert_eq!(resolve_cpu_thread_count(None, Some(6), 12), 6);
+        assert_eq!(resolve_cpu_thread_count(Some(0), None, 12), 6);
+        assert_eq!(resolve_cpu_thread_count(None, None, 20), 8);
+        assert_eq!(resolve_cpu_thread_count(None, None, 0), 1);
+        assert!((1..=8).contains(&optimal_cpu_thread_count()));
+    }
+
+    fn fake_processor_core_record(size: u32, eff: u8) -> Vec<u8> {
+        let mut rec = vec![0u8; size as usize];
+        rec[0..4].copy_from_slice(&RELATION_PROCESSOR_CORE.to_le_bytes());
+        rec[4..8].copy_from_slice(&size.to_le_bytes());
+        if (size as usize) > PROCESSOR_EFFICIENCY_CLASS_OFFSET {
+            rec[PROCESSOR_EFFICIENCY_CLASS_OFFSET] = eff;
+        }
+        rec
+    }
+
+    #[test]
+    fn parse_processor_core_topology_handles_48_byte_records_and_malformed_bounds() {
+        let mut four_homogeneous = Vec::new();
+        for _ in 0..4 {
+            four_homogeneous.extend(fake_processor_core_record(48, 0));
+        }
+        assert_eq!(four_homogeneous.len(), 192);
+        assert_eq!(parse_processor_core_topology(&four_homogeneous), (None, Some(4)));
+
+        let mut six_heterogeneous = Vec::new();
+        for _ in 0..4 {
+            six_heterogeneous.extend(fake_processor_core_record(48, 1));
+        }
+        for _ in 0..2 {
+            six_heterogeneous.extend(fake_processor_core_record(48, 0));
+        }
+        assert_eq!(
+            parse_processor_core_topology(&six_heterogeneous),
+            (Some(4), Some(6))
+        );
+
+        let mut non_core = vec![0u8; 24];
+        non_core[0..4].copy_from_slice(&2i32.to_le_bytes());
+        non_core[4..8].copy_from_slice(&24u32.to_le_bytes());
+        assert_eq!(parse_processor_core_topology(&non_core), (None, None));
+        assert_eq!(parse_processor_core_topology(&[0u8; 7]), (None, None));
+        assert_eq!(parse_processor_core_topology(&[0u8; 8]), (None, None));
+        let mut tiny_size = vec![0u8; 16];
+        tiny_size[4..8].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(parse_processor_core_topology(&tiny_size), (None, None));
+        let mut truncated = fake_processor_core_record(48, 1);
+        truncated.pop();
+        assert_eq!(parse_processor_core_topology(&truncated), (None, None));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_processor_topology_offsets_match_sdk() {
+        use windows::Win32::System::SystemInformation::{
+            RelationProcessorCore, PROCESSOR_RELATIONSHIP,
+            SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+        };
+        assert_eq!(RelationProcessorCore.0, RELATION_PROCESSOR_CORE);
+        assert_eq!(
+            std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Relationship),
+            0
+        );
+        assert_eq!(
+            std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Size),
+            4
+        );
+        assert_eq!(
+            std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous)
+                + std::mem::offset_of!(PROCESSOR_RELATIONSHIP, EfficiencyClass),
+            PROCESSOR_EFFICIENCY_CLASS_OFFSET
+        );
+    }
+
+    #[test]
+    fn nemotron_50s_cap_chunks_55s_audio_under_50s_per_slice() {
+        let total = (TARGET_SAMPLE_RATE as usize) * 55;
+        let samples = vec![0.01f32; total];
+        let mut slice_lengths = Vec::new();
+        let (txt, _) = transcribe_parakeet_chunks(&samples, 50, 50, |slice| {
+            slice_lengths.push(slice.len());
+            Ok((format!("seg{}", slice_lengths.len()), Vec::new()))
+        })
+        .unwrap();
+        assert_eq!(txt, "seg1 seg2");
+        assert!(
+            slice_lengths.len() >= 2,
+            "expected >= 2 chunks for 55s Nemotron input, got {}",
+            slice_lengths.len()
+        );
+        for len in slice_lengths {
+            assert!(
+                len <= (TARGET_SAMPLE_RATE as usize) * 50,
+                "slice length {len} exceeded 50s cap"
+            );
+        }
     }
 }

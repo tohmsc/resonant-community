@@ -28,6 +28,8 @@
        drawer   max-width: 899px    sidebar becomes a drawer (App.tsx BP.sidebar = 900), gutters 24
        dock     max-width: 1179px   meeting panel overlays (App.tsx BP.panel = 1180); docks at ≥1180
      Container (@container: rows and blocks adapt to their own width)
+       c-xs     300px    controller slot only: the meeting title gives way to mark + time
+                200px    …then to mark or time and one action
        c-s      400px    narrowest (schedule popover, 320px windows; feed drops the time column)
        c-m      520px    one column: stacked settings rows, faces and hover meta hidden
        c-l      640px    settings nav goes on top, lists go to two columns at or above it */
@@ -185,7 +187,7 @@ h1 span { color: var(--ink-3); }
 .tab-ind { position: absolute; bottom: 0; height: 1.5px; background: var(--ink); left: var(--active-tab-left); width: var(--active-tab-width); transition: left .2s ease, width .2s ease; }
 
 /* ── rows ───────────────────────────────────────────────────────────── */
-.group-h { display: flex; align-items: center; height: var(--s-7); margin: var(--s-5) 0 0; font: 500 12px/16px var(--sans); color: var(--ink-3); }
+.group-h { display: flex; align-items: center; gap: var(--s-2); height: var(--s-7); margin: var(--s-5) 0 0; font: 500 12px/16px var(--sans); color: var(--ink-3); }
 .feed-split { height: 1px; background: var(--line); margin: var(--s-1) 0 var(--s-1) calc(var(--row-time) + var(--row-ic) + 2 * var(--s-3)); }
 /* Feed row grid, from the column edge (the row bleeds --row-pad each side):
      time 0–44 · icon 56–76 · text from 88 · faces, duration and the hover
@@ -368,13 +370,18 @@ img.logo { border-radius: 0; } /* macOS icons carry their own shape */
 .mc { display: flex; align-items: center; height: var(--ctl); max-width: min(520px, 100%); min-width: 0; border-radius: 16px; background: var(--bg-2); box-shadow: 0 0 0 1px var(--line), 0 1px 2px rgba(0,0,0,.04); transition: box-shadow .15s, background .15s; }
 .mc:hover { box-shadow: 0 0 0 1px var(--line-2), 0 1px 2px rgba(0,0,0,.04); }
 .mc.is-rec { background: var(--bg); box-shadow: 0 0 0 1px var(--line-2), 0 4px 14px -6px rgba(229,72,77,.35); }
-.mc-main { all: unset; display: flex; align-items: center; gap: var(--s-2); min-width: 0; height: 100%; padding: 0 var(--s-3); border-radius: 16px; cursor: default; overflow: hidden; }
+.mc-main { all: unset; position: relative; display: flex; align-items: center; gap: var(--s-2); min-width: 0; height: 100%; padding: 0 var(--s-3); border-radius: 16px; cursor: default; overflow: hidden; }
 .mc-main:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .mc-main[data-popup-open] { background: var(--line); }
 .mc-main > svg, .mc-main > img { flex: none; }
 .mc-title { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.mc-meta { color: var(--ink-2); white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.mc-time { font: 500 12px var(--mono); font-variant-numeric: tabular-nums; color: var(--ink-2); white-space: nowrap; }
+.mc-title { flex: 0 1 auto; }
+/* The status word ("in 6m", "Next", "Paused") is short and answers "when", so it
+   never shrinks: the title is the only thing that gives way. Alone (idle) it may. */
+.mc-meta { flex: none; color: var(--ink-2); white-space: nowrap; }
+.mc-idle-ic + .mc-meta { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.mc-idle-ic { display: none; color: var(--ink-2); }
+.mc-time { flex: none; font: 500 12px var(--mono); font-variant-numeric: tabular-nums; color: var(--ink-2); white-space: nowrap; }
 .mc.is-rec .mc-time { color: var(--ink); }
 .mc-rec { width: 7px; height: 7px; border-radius: 50%; background: var(--live); flex: none; animation: mc-pulse 1.6s ease-in-out infinite; }
 .mc-rec.small { width: 6px; height: 6px; animation: none; }
@@ -425,7 +432,26 @@ img.logo { border-radius: 0; } /* macOS icons carry their own shape */
 .mc-live-nh { display: flex; align-items: center; gap: var(--s-2); min-height: var(--ctl-sm); }
 .mc-live-notes .mp-notes { min-height: 96px; max-height: 220px; }
 .mc-btn.icon .ico { width: 13px; height: 13px; }
-@media (max-width: 560px) { .mc-actions .mc-btn:not(.rec):not(.stop):not(.icon) { display: none; } }
+/* Small window. The pill keeps whole words or drops them, never stubs:
+   Join steps aside for Record (it stays in the popover), and once the slot is
+   too narrow for a readable title the pill shows mark + time + action only.
+   The slot is a size container only here, where its grid column is 1fr. */
+@media (max-width: 560px) {
+  .mc-slot { container: mc / inline-size; }
+  .mc-main { padding: 0 var(--s-2) 0 var(--s-3); }
+  .mc-actions:has(.rec) .mc-btn:not(.rec):not(.icon) { display: none; }
+}
+@container mc (max-width: 300px) {
+  .mc-main:has(.mc-meta, .mc-time) .mc-title,
+  .mc-idle-ic + .mc-meta { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); }
+  .mc-idle-ic { display: grid; }
+}
+/* Narrowest (a small Windows window, where caption buttons share the bar):
+   mark or time, plus the one primary action. Memo and Pause stay in the popover. */
+@container mc (max-width: 200px) {
+  .mc-main:has(> svg, > img, .mc-time) .mc-meta { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); }
+  .mc-actions .mc-btn.icon { display: none; }
+}
 
 /* ── MCP pill & dictation status (top right) ───────────────────────────── */
 /* MCP: just the protocol's mark; a small dot when a client is connected. */
@@ -461,7 +487,7 @@ img.logo { border-radius: 0; } /* macOS icons carry their own shape */
 .theme-dark .ds.hearing { box-shadow: 0 0 0 1px rgba(255,255,255,.32), 0 0 14px -2px rgba(255,255,255,.28); }
 @media (prefers-color-scheme: dark) { :root:not(.theme-light) .ds.hearing { box-shadow: 0 0 0 1px rgba(255,255,255,.32), 0 0 14px -2px rgba(255,255,255,.28); } }
 /* Narrow: the chip takes the middle and shrinks; the Show-sidebar button keeps its own column. */
-@media (max-width: 560px) { .main > .titlebar { grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px; } .mcp-pill { display: none; } }
+@media (max-width: 560px) { .main > .titlebar { grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--s-2); padding-right: var(--s-3); } .mcp-pill { display: none; } }
 
 /* ── meeting side panel (in window) and floating companion ────────────── */
 .main-body { flex: 1; min-height: 0; display: flex; position: relative; overflow: clip; }
@@ -532,19 +558,14 @@ img.logo { border-radius: 0; } /* macOS icons carry their own shape */
 html.companion, html.companion body { background: transparent; overflow: hidden; }
 .companion-root { width: 100%; height: 100vh; box-sizing: border-box; padding: 0; display: flex; align-items: center; justify-content: flex-end; }
 .companion-root.mode-dock { padding: 0; align-items: center; justify-content: flex-end; }
-.companion-root.mode-detect { padding: 2px; align-items: flex-end; justify-content: flex-end; }
+.companion-root.mode-detect { padding: 14px 12px 24px 24px; align-items: flex-end; justify-content: flex-end; }
 .companion-root.mode-panel { padding: 4px; align-items: stretch; justify-content: stretch; }
 
 /* compact fixed-size floating pill (264x44 window) */
 .comp-pill { width: 100%; height: 100%; box-sizing: border-box; display: flex; align-items: center; gap: 6px; padding: 0 6px 0 12px; border-radius: 999px; background: var(--bg); color: var(--ink); box-shadow: inset 0 0 0 1px var(--line-2), 0 4px 12px -4px rgba(0,0,0,.28); touch-action: none; user-select: none; overflow: hidden; }
 .comp-pill.is-paused { box-shadow: inset 0 0 0 1px var(--line-2), 0 2px 8px -3px rgba(0,0,0,.2); }
 .comp-pill .mc-rec { flex: none; }
-.comp-time { flex: none; font: 600 12px/1 var(--mono); font-variant-numeric: tabular-nums; color: var(--ink); white-space: nowrap; }
 .comp-countdown { font: 600 12px/1 var(--sans); font-variant-numeric: tabular-nums; color: var(--ink); white-space: nowrap; }
-.comp-bars { flex: none; display: inline-flex; align-items: center; gap: 2px; height: 14px; padding: 0 2px; }
-.comp-bars i { display: block; width: 2px; height: 12px; border-radius: 1px; background: var(--ink-2); transform-origin: center; transition: transform .08s linear, opacity .15s ease; }
-.comp-bars.paused i { opacity: .35; }
-.comp-pill-sp { flex: 1; min-width: 0; }
 
 /* The glass meeting tab. Same series as the dictation Glass pill: 34 · 21 · 13 · 8, disc inset 6.5.
    Always dark, in light and dark mode, like the dictation pill. */
@@ -590,14 +611,6 @@ html.companion, html.companion body { background: transparent; overflow: hidden;
 .comp-ico:hover { background: var(--line); color: var(--ink); }
 .comp-ico:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
 .comp-ico:disabled { opacity: .45; }
-.comp-pill-stop { all: unset; box-sizing: border-box; flex: none; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; background: var(--fill); color: var(--on-fill); cursor: default; }
-.comp-pill-stop:hover { opacity: .88; }
-.comp-pill-stop:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
-.comp-pill-stop:disabled { opacity: .45; }
-.comp-pill-stop .sq { width: 8px; height: 8px; border-radius: 2px; background: currentColor; }
-.comp-pill-keep { all: unset; box-sizing: border-box; flex: none; height: 26px; padding: 0 10px; border-radius: 999px; font: 500 11.5px var(--sans); color: var(--ink); background: var(--line); cursor: default; }
-.comp-pill-keep:hover { background: var(--line-2); }
-.comp-pill-keep:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
 
 /* compact floating controls popover (280x220 window) */
 .comp-pop { width: 100%; height: 100%; box-sizing: border-box; display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: 14px; background: var(--bg); color: var(--ink); box-shadow: inset 0 0 0 1px var(--line-2), 0 8px 22px -6px rgba(0,0,0,.35); overflow: hidden; }
@@ -617,17 +630,93 @@ html.companion, html.companion body { background: transparent; overflow: hidden;
 .comp-open-main:hover { background: var(--line); color: var(--ink); }
 .comp-open-main:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
 
-/* compact non-focus-stealing detect card (340x96 window) */
-.comp-detect { width: 100%; box-sizing: border-box; display: flex; align-items: center; gap: 10px; padding: 10px 10px 10px 12px; border-radius: 12px; background: var(--bg); color: var(--ink); box-shadow: inset 0 0 0 1px var(--line-2), 0 8px 20px -6px rgba(0,0,0,.35); }
-.comp-detect-w { flex: 1; min-width: 0; display: grid; gap: 3px; }
-.comp-detect-q { font: 600 12px/1.25 var(--sans); letter-spacing: -.01em; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.comp-detect-sub { display: flex; align-items: center; gap: 5px; min-width: 0; font: 400 11.5px/1.25 var(--sans); color: var(--ink-2); -webkit-user-select: text; user-select: text; }
-.comp-detect-sub .ttl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.comp-detect-sub .app { color: var(--ink-3); white-space: nowrap; flex: none; }
-.comp-detect-a { display: flex; align-items: center; gap: 4px; flex: none; }
-.comp-x { all: unset; width: var(--chip); height: var(--chip); border-radius: 6px; display: grid; place-items: center; color: var(--ink-3); flex: none; }
-.comp-x:hover { background: var(--line); color: var(--ink); }
-.comp-x:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+/* compact non-focus-stealing detect prompt (200x244 window, right-aligned Glass Pill capsule stack) */
+:where(button.comp-d-btn) { all: unset; box-sizing: border-box; cursor: default; }
+.comp-detect {
+  width: 100%; box-sizing: border-box; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; color: #fff;
+  transition: gap .22s cubic-bezier(.3, 1.25, .5, 1);
+}
+.comp-detect:hover { gap: 6px; }
+.comp-detect.has-err { gap: 3px; }
+.comp-detect.has-err:hover { gap: 4px; }
+@keyframes comp-cap-in { from { opacity: 0; transform: translateX(18px); } to { opacity: 1; transform: none; } }
+.comp-cap {
+  max-width: 100%; box-sizing: border-box; border-radius: 17px; color: #fff;
+  background: rgb(24 22 20 / .88);
+  -webkit-backdrop-filter: blur(24px) saturate(1.4); backdrop-filter: blur(24px) saturate(1.4);
+  box-shadow: inset 0 0 0 .5px rgb(255 255 255 / .13), -1.5px 4px 10px -4px rgb(0 0 0 / .38), 0 1px 2px rgb(0 0 0 / .16);
+  animation: comp-cap-in var(--cap-dur, .3s) cubic-bezier(.22, 1.18, .36, 1) both;
+  transition: transform .18s cubic-bezier(.22, 1.2, .36, 1), background-color .15s ease-out, color .15s ease-out, box-shadow .15s ease-out;
+}
+.comp-detect-head { --cap-dur: .26s; height: 34px; padding: 6.5px; display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.comp-detect-disc, .comp-d-ico {
+  flex: none; width: 21px; height: 21px; border-radius: 50%; display: grid; place-items: center;
+  pointer-events: none; color: rgb(255 255 255 / .86);
+  background: rgb(0 0 0 / .34); box-shadow: inset 0 1px 1.5px rgb(0 0 0 / .6), 0 .5px 0 rgb(255 255 255 / .2);
+}
+.comp-d-ico { color: rgb(255 255 255 / .9); }
+.comp-detect.is-err .comp-detect-disc { color: #ee6a3a; }
+.comp-detect-eyebrow {
+  font: 500 11px/13px var(--sans); letter-spacing: .01em; color: rgb(255 255 255 / .74);
+  min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.comp-detect-w { --cap-dur: .32s; padding: 9px 13px 10px; display: grid; gap: 2px; min-width: 0; }
+.comp-detect.has-err .comp-detect-w { padding: 7px 12px 8px; }
+.comp-detect-q {
+  font: 600 13px/17px var(--sans); letter-spacing: -.015em; color: rgb(255 255 255 / .96);
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; text-wrap: pretty;
+  -webkit-user-select: text; user-select: text;
+}
+.comp-detect-sub {
+  font: 400 11px/14px var(--sans); color: rgb(255 255 255 / .48);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.comp-detect.is-err .comp-detect-sub {
+  color: rgb(255 255 255 / .62); white-space: normal;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  -webkit-user-select: text; user-select: text;
+}
+.comp-detect-a { display: flex; flex-direction: column; align-items: flex-end; gap: inherit; max-width: 100%; }
+.comp-d-btn {
+  max-width: 100%; border-radius: 17px; display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  font: 500 11.5px/14px var(--sans); letter-spacing: -.01em; white-space: nowrap;
+}
+.comp-d-btn.pri {
+  --cap-dur: .38s; height: 34px; padding: 6.5px 14px 6.5px 6.5px; font-size: 12px; font-weight: 600; color: #fff;
+  background: linear-gradient(rgb(255 255 255 / .13), rgb(255 255 255 / .13)), rgb(24 22 20 / .88);
+  box-shadow: inset 0 0 0 .5px rgb(255 255 255 / .22), -1.5px 4px 10px -4px rgb(0 0 0 / .38), 0 1px 2px rgb(0 0 0 / .16);
+}
+.comp-d-btn.pri:hover:not(:disabled) {
+  background: linear-gradient(rgb(255 255 255 / .21), rgb(255 255 255 / .21)), rgb(24 22 20 / .88);
+  box-shadow: inset 0 0 0 .5px rgb(255 255 255 / .28), -1.5px 4px 10px -4px rgb(0 0 0 / .38), 0 1px 2px rgb(0 0 0 / .16);
+  transform: translateX(-2px);
+}
+.comp-d-btn.sec { --cap-dur: .44s; height: 30px; padding: 0 13px; color: rgb(255 255 255 / .68); }
+.comp-detect.has-err .comp-d-btn.sec { height: 26px; }
+.comp-d-btn.sec:hover:not(:disabled) {
+  color: #fff; background: linear-gradient(rgb(255 255 255 / .08), rgb(255 255 255 / .08)), rgb(24 22 20 / .88);
+  transform: translateX(-2px);
+}
+.comp-d-btn:active:not(:disabled) { transform: translateX(-2px) scale(.97); }
+.comp-d-btn:focus-visible { outline: 1.5px solid rgb(255 255 255 / .9); outline-offset: 2px; }
+.comp-d-btn:disabled { opacity: .45; }
+.comp-d-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--live); flex: none; }
+.comp-detect-err {
+  --cap-dur: .44s; margin: 0; padding: 4px 10px; border-radius: 12px;
+  background: linear-gradient(rgb(229 72 77 / .18), rgb(229 72 77 / .18)), rgb(24 22 20 / .92);
+  box-shadow: inset 0 0 0 .5px rgb(229 72 77 / .34), -1.5px 4px 10px -4px rgb(0 0 0 / .32);
+  font: 500 10.5px/14px var(--sans); color: #ff9c9e; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.comp-x {
+  all: unset; box-sizing: border-box; position: relative; flex: none; width: 21px; height: 21px; border-radius: 50%;
+  display: grid; place-items: center; color: rgb(255 255 255 / .46); background: transparent; cursor: default;
+}
+.comp-x::before { content: ""; position: absolute; inset: -6px; }
+.comp-x svg { width: 11px; height: 11px; }
+.comp-x:hover:not(:disabled) { background: rgb(255 255 255 / .12); color: #fff; }
+.comp-x:focus-visible { outline: 1.5px solid rgb(255 255 255 / .9); outline-offset: 1px; }
+.comp-x:disabled { opacity: .45; }
+@media (prefers-reduced-motion: reduce) { .comp-detect, .comp-cap { animation: none; transition: none; } }
 
 /* the dictation hole keeps its rim on dark surfaces */
 .theme-dark .ds .hole { box-shadow: inset 0 5px 9px rgba(0,0,0,.9), 0 0 0 1px rgba(255,255,255,.14); }
@@ -642,8 +731,8 @@ html.companion, html.companion body { background: transparent; overflow: hidden;
 }
 
 /* press feedback: 0.96 over 150ms, never when disabled */
-.btn, .mc-btn, .comp-ico, .comp-pill-stop, .comp-pill-keep, .comp-open-main { transition-property: scale, background-color, opacity, box-shadow; transition-duration: .15s; transition-timing-function: ease-out; }
-.btn:not(:disabled):active, .mc-btn:not(:disabled):active, .comp-ico:not(:disabled):active, .comp-pill-stop:not(:disabled):active, .comp-pill-keep:not(:disabled):active, .comp-open-main:active { scale: .96; }
+.btn, .mc-btn, .comp-ico, .comp-open-main, .comp-d-btn, .comp-x { transition-property: scale, background-color, opacity, box-shadow; transition-duration: .15s; transition-timing-function: ease-out; }
+.btn:not(:disabled):active, .mc-btn:not(:disabled):active, .comp-ico:not(:disabled):active, .comp-open-main:active, .comp-d-btn:not(:disabled):active, .comp-x:not(:disabled):active { scale: .96; }
 /* forced colors drops box-shadow rings: keep an edge on shadow-only surfaces */
 .mc, .mc-pop, .menu, .comp-pill, .comp-pop, .comp-detect, .mini { outline: 1px solid transparent; outline-offset: -1px; }
 .mp-body, .mc-list { overscroll-behavior: contain; }
@@ -674,12 +763,40 @@ html.companion, html.companion body { background: transparent; overflow: hidden;
 .face { width: 20px; height: 20px; border-radius: 50%; display: inline-grid; place-items: center; font: 600 9px var(--sans); letter-spacing: 0; color: var(--ink-2); background: var(--bg-3); box-shadow: 0 0 0 1.5px var(--bg); }
 .faces-sm .face + .face { margin-left: calc(-1 * var(--s-1)); }
 .face.more { color: var(--ink-3); }
-/* Company icon in a face: inset on white with a hairline so the disc holds its edge on any
-   surface; icons that are already round fill the circle (see PersonFace). */
-.face.face-img { position: relative; overflow: hidden; background: #fff; }
+/* Faces (see PersonFace): photo → company logo → seeded mark. Every tier carries the same
+   hairline ring so the disc holds its edge on white cards and dark sidebars alike. */
+.face { --face-ring: rgba(0, 0, 0, .12); }
+.theme-dark .face { --face-ring: rgba(255, 255, 255, .14); }
+@media (prefers-color-scheme: dark) { :root:not(.theme-light) .face { --face-ring: rgba(255, 255, 255, .14); } }
+.face.face-img, .face.face-mark { position: relative; overflow: hidden; }
+.face.face-img::after, .face.face-mark::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 .5px var(--face-ring); pointer-events: none; }
+/* Site icons sit inset on white; icons that are already round fill the circle. */
+.face.face-img { background: #fff; }
 .face.face-img img { width: 72%; height: 72%; object-fit: contain; display: block; }
 .face.face-img.fill img { width: 100%; height: 100%; object-fit: cover; }
-.face.face-img::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 .5px rgba(0, 0, 0, .14); pointer-events: none; }
+.face.face-photo { background: var(--bg-3); }
+.face.face-photo img { animation: face-in 160ms cubic-bezier(.23, 1, .32, 1); }
+@keyframes face-in { from { opacity: 0; } }
+/* Bundled logos are vectors: centred on the surface colour so ink-coloured marks follow the theme. */
+.face.face-logo { background: var(--bg); }
+.face.face-logo > .mark { width: 58%; height: 58%; display: block; }
+.face.face-logo > b { font: inherit; }
+/* Seeded mark: a near-neutral tint, one tone-on-tone shape, initials on top. */
+.face.face-mark { --face-h: 256; color: oklch(.42 .026 var(--face-h)); background: oklch(.96 .01 var(--face-h)); }
+.face.face-mark > svg { position: absolute; inset: 0; width: 100%; height: 100%; fill: oklch(.905 .02 var(--face-h)); stroke: oklch(.905 .02 var(--face-h)); }
+.face.face-mark > b { position: relative; font: inherit; }
+.face-mark[data-tone="1"] { --face-h: 205; }
+.face-mark[data-tone="2"] { --face-h: 155; }
+.face-mark[data-tone="3"] { --face-h: 85; }
+.face-mark[data-tone="4"] { --face-h: 60; }
+.face-mark[data-tone="5"] { --face-h: 310; }
+.theme-dark .face.face-mark { color: oklch(.88 .025 var(--face-h)); background: oklch(.3 .016 var(--face-h)); }
+.theme-dark .face.face-mark > svg { fill: oklch(.37 .026 var(--face-h)); stroke: oklch(.37 .026 var(--face-h)); }
+@media (prefers-color-scheme: dark) {
+  :root:not(.theme-light) .face.face-mark { color: oklch(.88 .025 var(--face-h)); background: oklch(.3 .016 var(--face-h)); }
+  :root:not(.theme-light) .face.face-mark > svg { fill: oklch(.37 .026 var(--face-h)); stroke: oklch(.37 .026 var(--face-h)); }
+}
+@media (prefers-reduced-motion: reduce) { .face.face-photo img { animation: none; } }
 .row:hover .face, .row.open .face, .row:has(.row-acts:focus-within) .face, .row:has([data-popup-open]) .face, .row:has(.row-hit:focus-visible) .face { box-shadow: 0 0 0 1.5px var(--bg-2); }
 .tag-chip { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; gap: var(--s-1); height: var(--chip); padding: 0 var(--s-2); border-radius: 12px; font: 500 12px var(--sans); color: var(--ink-2); background: var(--bg-3); cursor: default; }
 .tag-chip:hover, .tag-chip.on { color: var(--ink); background: var(--line-2); }
@@ -811,23 +928,12 @@ button.proj-chip:focus-visible { outline: 2px solid var(--ink); outline-offset: 
 .fake-lights i { width: 12px; height: 12px; border-radius: 50%; box-shadow: inset 0 0 0 .5px rgba(0,0,0,.15); }
 .fake-lights i:nth-child(1) { background: #ff5f57; } .fake-lights i:nth-child(2) { background: #febc2e; } .fake-lights i:nth-child(3) { background: #28c840; }
 
-/* ── Windows chrome & Windows 11 Fluent polish (html.platform-win) ────────
-   No traffic lights: compact 44px drag strip, Fluent brand mark in the top-left,
+/* ── Windows chrome (html.platform-win) ───────────────────────────────────
+   The look is the Mac's: Geist, monochrome. Only window behaviour differs.
+   No traffic lights: compact 44px drag strip, brand mark in the top-left,
    Windows 11 46×32 caption buttons top-right (Close turns #c42b1c on hover),
-   3px Fluent left accent indicator on active nav items, Mica-translucent sidebar
-   on Windows 11 (`.win-mica`), and Segoe UI Variable typography. */
-.platform-win {
-  --titlebar-h: 44px;
-  --sans: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
-  --win-accent: #0067c0;
-}
-.platform-win.theme-dark,
-.platform-win:has(.theme-dark) {
-  --win-accent: #60cdff;
-}
-@media (prefers-color-scheme: dark) {
-  .platform-win:not(.theme-light) { --win-accent: #60cdff; }
-}
+   and a Mica-translucent sidebar on Windows 11 (`.win-mica`). */
+.platform-win { --titlebar-h: 44px; }
 .platform-win .fake-lights { display: none; }
 .platform-win .side-tb { justify-content: space-between; padding-left: var(--s-2); padding-right: 0; }
 .platform-win .win.no-side .main > .titlebar { padding-left: var(--s-3); }
@@ -846,10 +952,26 @@ button.proj-chip:focus-visible { outline: 2px solid var(--ink); outline-offset: 
    buttons span its full height, as in Edge, Terminal and File Explorer, and their
    glyphs share the controls' centre line. A 20px drag gap keeps them apart from
    the last control. Floating captions (sign-in, onboarding) stay 46x32. */
-.platform-win .main > .titlebar .win-caption { height: var(--titlebar-h); margin-left: var(--s-3); }
-.platform-win .main > .titlebar .wc-btn { height: var(--titlebar-h); }
+.platform-win .main > .titlebar .win-caption-space { width: 138px; height: var(--titlebar-h); margin-left: var(--s-3); }
+/* The buttons live outside <main>, which the open drawer makes inert, and above its
+   scrim: a window can always be minimized or closed. */
+.win-caption.docked { position: absolute; top: 0; right: 0; z-index: 7; height: var(--titlebar-h); margin: 0; }
+.win-caption.docked .wc-btn { height: var(--titlebar-h); }
 /* The live capsule already says "meeting"; the orb alone shows the mic is live. */
 .platform-win .ds.hearing.src-meeting:not(.on) { gap: 0; padding: 0 var(--s-1); }
+/* Small window: the controller already names what is recording, so the orb
+   keeps its glow and drops the source word; Windows drops its wordmark too. */
+@media (max-width: 560px) {
+  .ds.hearing:not(.on) { gap: 0; padding: 0 var(--s-1); }
+  .ds.hearing .ds-src { max-width: 0; opacity: 0; }
+  .platform-win .win-brand { display: none; }
+}
+/* Narrowest: caption buttons leave no room for two clocks. The glowing orb still says
+   the mic is live, so the meeting capsule keeps its time and app mark whole. */
+@media (max-width: 440px) {
+  .platform-win .ds.on { gap: 0; padding: 0 var(--s-1); }
+  .platform-win .ds.on .ds-time { max-width: 0; opacity: 0; }
+}
 .platform-win .ds.hearing.src-meeting .ds-src { max-width: 0; opacity: 0; }
 .win-caption.floating { position: fixed; top: 0; right: 0; z-index: 60; height: 32px; margin: 0; }
 .wc-btn { all: unset; width: 46px; height: 32px; display: grid; place-items: center; color: var(--ink); transition: background-color 83ms linear, color 83ms linear; }
@@ -862,17 +984,11 @@ html[data-win-max-hover] .wc-btn[aria-label="Restore"] { background: var(--line)
 .wc-close:hover { background: #c42b1c; color: #fff; }
 .wc-close:active { background: #c83c31; color: rgba(255,255,255,.8); }
 
-/* Fluent navigation selection indicator (3px left accent pill) & subtle hover */
-/* Not .nav-more: that ⋯ button is absolutely placed over its row; making it
-   relative dropped it into flow and pushed every project row to 52px. */
-.platform-win .nav button:not(.nav-more) { position: relative; transition: background-color .1s linear, color .1s linear; }
-.platform-win .nav button[aria-current]::before {
-  content: ""; position: absolute; left: 0; top: 8px; bottom: 8px; width: 3px;
-  border-radius: 999px; background: var(--win-accent);
-}
 .platform-win :is(button, input, select, textarea, a, [tabindex]):focus-visible {
   outline: 2px solid var(--ink); outline-offset: 1px;
 }
+/* These search boxes already draw a focus ring around the whole field. */
+.platform-win :is(.search, .pop-search) input:focus-visible { outline: 0; }
 
 /* Windows 11 Mica surface harmony (when host sets html.win-mica) */
 .platform-win.win-mica,
@@ -894,7 +1010,7 @@ html[data-win-max-hover] .wc-btn[aria-label="Restore"] { background: var(--line)
 .platform-win .side-live-title { font-size: 12px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .platform-win .side-live-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--live); }
 .platform-win .side-live.paused .side-live-dot { background: #eab308; }
-.platform-win .side-live.processing .side-live-dot { background: var(--win-accent); }
+.platform-win .side-live.processing .side-live-dot { background: var(--ink-3); }
 .platform-win .side-live.saved .side-live-dot { background: #10b981; }
 .platform-win .nav-live-dot {
   width: 6px; height: 6px; border-radius: 50%; background: var(--live);
@@ -913,8 +1029,13 @@ html[data-win-max-hover] .wc-btn[aria-label="Restore"] { background: var(--line)
   border: 2px solid transparent; background-clip: content-box;
 }
 .platform-win ::-webkit-scrollbar-corner { background: transparent; }
+/* The tab window ends 5px under the tab: a shadow that fits, so no edge shows. */
+.platform-win .comp-pill.comp-glass { box-shadow: inset 0 .5px 0 rgb(255 255 255 / .42), inset 0 0 0 .5px rgb(255 255 255 / .13), 0 3px 4px -3px rgb(0 0 0 / .55); }
 .platform-win.companion .companion-root.mode-panel { padding: 0; }
 .platform-win.companion .companion-root.mode-panel .mp.floating { border-radius: 0; box-shadow: none; }
+.platform-win.win-acrylic.companion .companion-root.mode-panel .mp.floating {
+  background: color-mix(in srgb, var(--bg) 78%, transparent);
+}
 /* Windows 10 has no rounded DWM frame: the panel fills its window edge to edge with
    square corners and a theme-matched 1px edge, so nothing transparent is left to
    show as a halo or black corners. Windows 11 rounds and shadows it in DWM. */

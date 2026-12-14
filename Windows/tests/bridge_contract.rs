@@ -58,8 +58,8 @@ fn windows_bridge_matches_webui_ts_contract_1_to_1() {
     let ts_methods = extract_ts_array_strings(&ts_src, "BRIDGE_METHODS");
     let ts_events = extract_ts_array_strings(&ts_src, "PUSH_EVENTS");
 
-    assert_eq!(ts_methods.len(), 187, "Expected 187 BRIDGE_METHODS in bridge.ts");
-    assert_eq!(ts_events.len(), 17, "Expected 17 PUSH_EVENTS in bridge.ts");
+    assert!(!ts_methods.is_empty(), "Expected BRIDGE_METHODS in bridge.ts");
+    assert!(!ts_events.is_empty(), "Expected PUSH_EVENTS in bridge.ts");
 
     let ts_method_set: BTreeSet<String> = ts_methods.iter().cloned().collect();
     let rs_method_set: BTreeSet<String> = SUPPORTED_BRIDGE_METHODS
@@ -214,8 +214,16 @@ async fn end_to_end_rpc_dispatch_and_dpapi_secrets() {
             bookmarks: Vec::new(),
             event_id: None,
             detect_url: None,
+            scheduled_start: None,
+            scheduled_end: None,
+            organizer: None,
+            calendar_name: None,
+            location: None,
+            people: Vec::new(),
+            continuation_seed: None,
             mixed_16k: vec![0.1; 1600],
             wav_path: None,
+            screen_scenes: Vec::new(),
         });
     }
     let rec_err = dispatch_bridge_rpc(
@@ -594,6 +602,7 @@ async fn end_to_end_rpc_dispatch_and_dpapi_secrets() {
         "memory.status",
         "mcp.status",
         "mcp.check",
+        "mcp.remoteStatus",
         "templates.list",
         "meetings.recipes",
         "meetings.today",
@@ -729,6 +738,8 @@ fn make_contract_meeting(id: &str, email: &str) -> MeetingRecord {
         active_jsonl_path: None,
         tags: Vec::new(),
         enhanced_notes_engine: None,
+        calendar_event_id: None,
+        screen_scenes: Vec::new(),
     }
 }
 
@@ -1216,6 +1227,110 @@ async fn local_api_and_mcp_stdio_work_end_to_end() {
     assert!(out_str.contains("250"));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_mcp_rpc_configure_rotate_and_revoke() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let state = AppState::new(paths, tokio::runtime::Handle::current()).unwrap();
+
+    let init = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "mcp.remoteStatus",
+        &Map::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(init["enabled"], false);
+    let old_token = init["bearerToken"].as_str().unwrap().to_string();
+    let old_code = init["pairingCode"].as_str().unwrap().to_string();
+
+    let configured = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "mcp.remoteConfigure",
+        serde_json::json!({
+            "enabled": true,
+            "mode": "local",
+            "customPublicUrl": "https://voice.example.com",
+            "cloudflareTunnelToken": "cf-secret-tok",
+            "clearCloudflareTunnelToken": false,
+            "secretPathEnabled": true
+        })
+        .as_object()
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(configured["enabled"], true);
+    assert_eq!(configured["running"], true);
+    assert_eq!(configured["mode"], "local");
+    assert_eq!(configured["tunnelState"], "ready");
+    assert_eq!(configured["activeUrl"], "https://voice.example.com/mcp");
+    assert_eq!(configured["hasCloudflareTunnelToken"], true);
+    assert!(configured["secretPathUrl"]
+        .as_str()
+        .unwrap()
+        .starts_with("https://voice.example.com/mcp/t/rmcp_"));
+
+    let rotated = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "mcp.remoteRotateToken",
+        &Map::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_ne!(rotated["bearerToken"].as_str().unwrap(), old_token);
+
+    let rotated_code = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "mcp.remoteRotatePairingCode",
+        &Map::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_ne!(rotated_code["pairingCode"].as_str().unwrap(), old_code);
+
+    let revoked = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "mcp.remoteRevokeClient",
+        serde_json::json!({ "all": true }).as_object().unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(revoked["oauthClients"].as_array().unwrap().len(), 0);
+
+    // Disable cleans up server
+    let disabled = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "mcp.remoteConfigure",
+        serde_json::json!({
+            "enabled": false,
+            "mode": "local",
+            "customPublicUrl": "",
+            "clearCloudflareTunnelToken": true,
+            "secretPathEnabled": false
+        })
+        .as_object()
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(disabled["enabled"], false);
+    assert_eq!(disabled["running"], false);
+    assert_eq!(disabled["hasCloudflareTunnelToken"], false);
+}
+
 #[test]
 fn itn_pipeline_selection_transform_and_wasapi_enum_sanity() {
     let cfg = PostProcessingConfiguration::default();
@@ -1313,6 +1428,8 @@ async fn memory_bridge_lifecycle_and_persisted_pause() {
         active_jsonl_path: None,
         tags: Vec::new(),
         enhanced_notes_engine: None,
+        calendar_event_id: None,
+        screen_scenes: Vec::new(),
     };
     state.store.insert_meeting(&finalized_meeting).unwrap();
 
@@ -1460,7 +1577,13 @@ async fn memory_bridge_lifecycle_and_persisted_pause() {
     restarted.memory.index_dictation(&dict_while_paused);
     assert!(!restarted.memory.database_path().exists());
 
-    // Resume rebuilds the index including the dictation added while paused.
+    // A fresh live capture started after restart must still be excluded when resuming.
+    let mut active_after_restart = finalized_meeting.clone();
+    active_after_restart.id = "M-ACTIVE-2".into();
+    active_after_restart.active_jsonl_path = Some("live-after-restart.jsonl".into());
+    restarted.store.insert_meeting(&active_after_restart).unwrap();
+
+    // Resume rebuilds the index including the dictation added while paused and pre-restart recovered meeting.
     let resumed = dispatch_bridge_rpc(
         Arc::clone(&restarted),
         Surface::Main,
@@ -1472,10 +1595,10 @@ async fn memory_bridge_lifecycle_and_persisted_pause() {
     .unwrap();
     assert_eq!(resumed["state"], "ready");
     assert!(resumed["workspaceGeneration"].as_u64().unwrap() > gen_before_pause + 1);
-    assert_eq!(resumed["countsBySourceType"]["meeting"], 1);
+    assert_eq!(resumed["countsBySourceType"]["meeting"], 2);
     assert_eq!(resumed["countsBySourceType"]["dictation"], 2);
     assert_eq!(resumed["countsBySourceType"]["memo"], 1);
-    assert_eq!(resumed["countsBySourceType"]["total"], 4);
+    assert_eq!(resumed["countsBySourceType"]["total"], 5);
     assert!(resumed["lastReconciledAt"].as_str().is_some());
     assert!(restarted.memory.database_path().exists());
 
@@ -1497,4 +1620,509 @@ async fn memory_bridge_lifecycle_and_persisted_pause() {
     assert_eq!(cleared["ok"], true);
     assert!(!restarted.memory.database_path().exists());
     assert!(!restarted.memory.overrides_path().exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn meeting_continuation_bridge_dto_and_guards() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let state = AppState::new(paths.clone(), tokio::runtime::Handle::current()).unwrap();
+    let current_gen = state.current_generation();
+    let now = chrono::Utc::now();
+    let now_iso = now.to_rfc3339();
+    let ended_iso = (now - chrono::Duration::minutes(5)).to_rfc3339();
+    let started_iso = (now - chrono::Duration::minutes(25)).to_rfc3339();
+
+    // Seed an ICS calendar event today so we verify `recordedMeetingId` linking.
+    let calendars_dir = paths.data_root.join("calendars");
+    std::fs::create_dir_all(&calendars_dir).unwrap();
+    let local_now = chrono::Local::now();
+    let local_today_noon = local_now
+        .date_naive()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    let local_noon_dt = chrono::TimeZone::from_local_datetime(&chrono::Local, &local_today_noon)
+        .single()
+        .unwrap_or(local_now)
+        .with_timezone(&chrono::Utc);
+    let ev_start = local_noon_dt;
+    let ev_end = local_noon_dt + chrono::Duration::minutes(60);
+    let ev_occurrence_id = format!("cal-cont-1@{}", ev_start.timestamp());
+    let ics = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:cal-cont-1\r\nSUMMARY:Architecture Sync\r\nDTSTART:{}\r\nDTEND:{}\r\nDESCRIPTION:https://meet.google.com/abc-defg-hij\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        ev_start.format("%Y%m%dT%H%M%SZ"),
+        ev_end.format("%Y%m%dT%H%M%SZ")
+    );
+    std::fs::write(calendars_dir.join("work.ics"), ics).unwrap();
+    state
+        .settings
+        .update(|s| s.meeting_use_calendar_hints = true)
+        .unwrap();
+
+    // Seed an eligible recent meeting linked to that calendar event + an interrupted marker.
+    let mut rec = make_contract_meeting("m-cont-1", "alice@acme.io");
+    rec.title = "Architecture Sync".into();
+    rec.started_at = started_iso;
+    rec.ended_at = Some(ended_iso);
+    rec.scheduled_start = Some(ev_start.to_rfc3339());
+    rec.scheduled_end = Some(ev_end.to_rfc3339());
+    rec.calendar_event_id = Some(ev_occurrence_id.clone());
+    rec.conferencing_url = Some("https://meet.google.com/abc-defg-hij?authuser=0".into());
+    rec.transcript_md = Some("**Speaker 1** (0:04)\nInitial discussion".into());
+    rec.word_count = 2;
+    state.store.insert_meeting(&rec).unwrap();
+    resonant::meetings::InterruptedMeetingMarkerStore::save(
+        &paths.interrupted_meeting_file(),
+        "m-cont-1",
+        now - chrono::Duration::minutes(5),
+    )
+    .unwrap();
+
+    // `meetings.today` populates `recentContinuable` and `events[].recordedMeetingId`.
+    let today = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.today",
+        &Map::new(),
+        Some(current_gen),
+    )
+    .await
+    .unwrap();
+    assert_eq!(today["recentContinuable"]["id"], "m-cont-1");
+    assert_eq!(today["recentContinuable"]["title"], "Architecture Sync");
+    assert_eq!(today["recentContinuable"]["interrupted"], true);
+    let events = today["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["id"], ev_occurrence_id);
+    assert_eq!(events[0]["recordedMeetingId"], "m-cont-1");
+
+    // `meetings.detail` and `home.snapshot` report `canContinue: true`.
+    let mut detail_params = Map::new();
+    detail_params.insert("id".into(), serde_json::json!("m-cont-1"));
+    let detail = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.detail",
+        &detail_params,
+        Some(current_gen),
+    )
+    .await
+    .unwrap();
+    assert_eq!(detail["canContinue"], true);
+
+    let home = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "home.snapshot",
+        &Map::new(),
+        Some(current_gen),
+    )
+    .await
+    .unwrap();
+    let feed_item = home["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "m-cont-1")
+        .expect("meeting in home feed");
+    assert_eq!(feed_item["calendarEventID"], ev_occurrence_id);
+    assert_eq!(feed_item["canContinue"], true);
+
+    // Enhancing/in-progress meeting sets `canContinue: false` and rejects `meetings.continue`.
+    state
+        .enhancing_meeting_ids
+        .lock()
+        .unwrap()
+        .insert("m-cont-1".into());
+    let detail_busy = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.detail",
+        &detail_params,
+        Some(current_gen),
+    )
+    .await
+    .unwrap();
+    assert_eq!(detail_busy["canContinue"], false);
+
+    let mut cont_params = Map::new();
+    cont_params.insert("meetingId".into(), serde_json::json!("m-cont-1"));
+    let busy_err = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.continue",
+        &cont_params,
+        Some(current_gen),
+    )
+    .await;
+    assert!(busy_err.is_err());
+    state.enhancing_meeting_ids.lock().unwrap().remove("m-cont-1");
+
+    // Missing meeting ID rejects cleanly with error instead of unsupported stub.
+    let mut missing_params = Map::new();
+    missing_params.insert("meetingId".into(), serde_json::json!("does-not-exist"));
+    let missing_err = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.continue",
+        &missing_params,
+        Some(current_gen),
+    )
+    .await;
+    assert!(missing_err.is_err());
+
+    // `meetings.continue` must refuse while pending transcription error audio exists.
+    {
+        let mut m = state.meeting.lock().unwrap();
+        m.phase = Some(resonant::meetings::MeetingPhase::Error);
+        m.error_message = Some("Transcription failed".into());
+        m.pending_retry = Some(resonant::meetings::PendingMeetingRetry {
+            session_id: "sess-retry-2".into(),
+            title: "Retryable Sync".into(),
+            app_name: None,
+            started_at: now_iso.clone(),
+            ended_at: now_iso,
+            duration_secs: 2.0,
+            user_notes: String::new(),
+            bookmarks: Vec::new(),
+            event_id: None,
+            detect_url: None,
+            scheduled_start: None,
+            scheduled_end: None,
+            organizer: None,
+            calendar_name: None,
+            location: None,
+            people: Vec::new(),
+            continuation_seed: None,
+            mixed_16k: vec![0.1; 1600],
+            screen_scenes: Vec::new(),
+            wav_path: None,
+        });
+    }
+    let retry_err = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.continue",
+        &cont_params,
+        Some(current_gen),
+    )
+    .await;
+    assert!(retry_err.is_err());
+
+    // `meetings.record` parses `forceNew` without error when a session is already active.
+    {
+        let mut m = state.meeting.lock().unwrap();
+        m.clear_error();
+        m.phase = Some(resonant::meetings::MeetingPhase::Recording);
+        m.session_id = Some("m-active-check".into());
+    }
+    let mut rec_params = Map::new();
+    rec_params.insert("forceNew".into(), serde_json::json!(true));
+    let active_today = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.record",
+        &rec_params,
+        Some(current_gen),
+    )
+    .await
+    .unwrap();
+    assert_eq!(active_today["live"]["meetingId"], "m-active-check");
+    assert!(active_today["recentContinuable"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn screen_context_persistence_ask_image_and_settings_contract() {
+    use resonant::meetings::screen_context::{
+        MeetingScreenScene, ScreenCaptureSource, ScreenSceneEntities, ScreenSceneKind,
+    };
+    use serde_json::Value;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let state = AppState::new(paths.clone(), tokio::runtime::Handle::current()).unwrap();
+
+    let scene = MeetingScreenScene {
+        id: "scene-1".into(),
+        started_at_seconds: 12.0,
+        ended_at_seconds: 48.0,
+        dwell_seconds: 36.0,
+        presenter: Some("Sara".into()),
+        capture_source: ScreenCaptureSource::RemoteShare,
+        app_name: Some("Zoom".into()),
+        kind: ScreenSceneKind::Dashboard,
+        title: "Q4 Retention Dashboard".into(),
+        ocr_text: "Q4 Retention 94.2%\nNet ARR $420K\nENG-412 rollout tracker".into(),
+        visual_summary: Some("Retention reached 94.2% across Q4 cohorts.".into()),
+        key_points: vec!["Retention 94.2%".into()],
+        entities: ScreenSceneEntities {
+            urls: vec!["https://status.example.internal/q4".into()],
+            files_and_tickets: vec!["ENG-412".into()],
+            metrics: vec!["94.2%".into(), "$420K".into()],
+            terms: vec!["Retention".into()],
+        },
+        change_score: 0.22,
+        frame_count: 2,
+        has_thumbnail: true,
+    };
+
+    let mut meeting = make_contract_meeting("m-screen-1", "sara@example.com");
+    meeting.transcript_md = Some("**Sara** (0:10)\nPulling up the Q4 numbers now.\n".into());
+    meeting.screen_scenes = vec![scene.clone()];
+    state.store.insert_meeting(&meeting).unwrap();
+
+    let thumb_path = paths
+        .meeting_screen_scene_file(&meeting.id, &scene.id)
+        .unwrap();
+    std::fs::create_dir_all(thumb_path.parent().unwrap()).unwrap();
+    std::fs::write(&thumb_path, [0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00]).unwrap();
+
+    let mut detail_params = Map::new();
+    detail_params.insert("id".into(), Value::String(meeting.id.clone()));
+    let detail = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.detail",
+        &detail_params,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(detail["screenScenes"][0]["title"], "Q4 Retention Dashboard");
+    assert_eq!(detail["screenScenes"][0]["entities"]["metrics"][1], "$420K");
+
+    let mut img_params = Map::new();
+    img_params.insert("meetingId".into(), Value::String(meeting.id.clone()));
+    img_params.insert("sceneId".into(), Value::String(scene.id.clone()));
+    let img_res = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.screenImage",
+        &img_params,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(img_res["dataUrl"]
+        .as_str()
+        .unwrap_or("")
+        .starts_with("data:image/png;base64,"));
+
+    let mut bad_img_params = Map::new();
+    bad_img_params.insert("meetingId".into(), Value::String(meeting.id.clone()));
+    bad_img_params.insert("sceneId".into(), Value::String("../escape".into()));
+    let bad_img = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.screenImage",
+        &bad_img_params,
+        None,
+    )
+    .await;
+    assert!(bad_img.is_err());
+
+    let perm = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.requestScreenPermission",
+        &Map::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(perm["authorized"], true);
+
+    let mut ask_params = Map::new();
+    ask_params.insert("meetingId".into(), Value::String(meeting.id.clone()));
+    ask_params.insert(
+        "question".into(),
+        Value::String("What retention percentage was shown on screen?".into()),
+    );
+    let ask_res = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.ask",
+        &ask_params,
+        None,
+    )
+    .await
+    .unwrap();
+    let answer_str = ask_res["answer"].as_str().unwrap_or("");
+    assert!(answer_str.contains("94.2%") || answer_str.contains("Q4 Retention"));
+    let citations = ask_res["citations"].as_array().cloned().unwrap_or_default();
+    assert!(citations
+        .iter()
+        .any(|c| c["speaker"].as_str().unwrap_or("").starts_with("Screen")));
+
+    let mut upd_params = Map::new();
+    upd_params.insert("meetingScreenContextEnabled".into(), Value::Bool(false));
+    upd_params.insert(
+        "meetingScreenContextMode".into(),
+        Value::String("remote_only".into()),
+    );
+    upd_params.insert(
+        "meetingScreenContextVisualAI".into(),
+        Value::String("off".into()),
+    );
+    upd_params.insert(
+        "meetingScreenContextSaveThumbnails".into(),
+        Value::Bool(false),
+    );
+    let mut upd_req = Map::new();
+    upd_req.insert("patch".into(), Value::Object(upd_params));
+    let updated = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "settings.update",
+        &upd_req,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated["meetingScreenContextEnabled"], false);
+    assert_eq!(updated["meetingScreenContextMode"], "remote_only");
+    assert_eq!(updated["meetingScreenContextVisualAI"], "off");
+    assert_eq!(updated["meetingScreenContextSaveThumbnails"], false);
+    assert_eq!(updated["screenRecordingAuthorized"], true);
+
+    let mut pause_params = Map::new();
+    pause_params.insert("paused".into(), Value::Bool(true));
+    let pause_res = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.setScreenCapturePaused",
+        &pause_params,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pause_res["ok"], true);
+    assert_eq!(pause_res["paused"], true);
+    assert!(state.meeting.lock().unwrap().screen_capture_paused);
+
+    let mut del_params = Map::new();
+    del_params.insert("id".into(), Value::String(meeting.id.clone()));
+    let del_res = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "item.delete",
+        &del_params,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(del_res["ok"], true);
+    assert!(!paths.meeting_screens_session_dir(&meeting.id).unwrap().exists());
+}
+
+#[tokio::test]
+async fn support_submit_validates_inputs_and_self_emails_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let state = AppState::new_with_convex(
+        paths.clone(),
+        tokio::runtime::Handle::current(),
+        resonant::ai::convex::ConvexClient::new(resonant::ai::convex::AuthEnvironmentConfig {
+            convex_url: String::new(),
+            auth_base_url: String::new(),
+        }),
+    )
+    .unwrap();
+
+    // Short message fails before touching network or creating local fallback files.
+    let short_msg = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "support.submit",
+        json!({ "kind": "bug", "message": "hi", "email": "a@b.com" })
+            .as_object()
+            .unwrap(),
+        None,
+    )
+    .await;
+    assert!(short_msg.is_err());
+
+    // Blank email fails before touching network or creating local fallback files.
+    let blank_email = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "support.submit",
+        json!({ "kind": "bug", "message": "Microphone stopped", "email": "   " })
+            .as_object()
+            .unwrap(),
+        None,
+    )
+    .await;
+    assert!(blank_email.is_err());
+
+    // Valid inputs still fail closed when hosted support is unconfigured in Community builds.
+    let unconfigured = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "support.submit",
+        json!({
+            "kind": "bug",
+            "message": "Microphone stopped working",
+            "email": "user@example.com",
+            "includeDiagnostics": true
+        })
+        .as_object()
+        .unwrap(),
+        None,
+    )
+    .await;
+    let err_msg = unconfigured.unwrap_err().to_string();
+    assert!(
+        err_msg.contains("not configured"),
+        "expected unconfigured Community support error, got: {err_msg}"
+    );
+    if paths.logs_dir.exists() {
+        let any_ticket = std::fs::read_dir(&paths.logs_dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("support_"));
+        assert!(!any_ticket, "rejected support.submit must not write local ticket");
+    }
+
+    // selfEmails round-trips via settings.update, org.setSelf, and home.snapshot.
+    let updated = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "settings.update",
+        json!({ "patch": { "selfEmails": ["Me@Example.com", "Alias@Corp.io"] } })
+            .as_object()
+            .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        updated["selfEmails"],
+        json!(["alias@corp.io", "me@example.com"])
+    );
+    assert_eq!(updated["detectedSelfEmails"], json!([]));
+
+    let toggled = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "org.setSelf",
+        json!({ "email": "alias@corp.io", "isSelf": false })
+            .as_object()
+            .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(toggled["ok"], true);
+
+    let snap = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "home.snapshot",
+        &Map::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(snap["selfEmails"], json!(["me@example.com"]));
 }

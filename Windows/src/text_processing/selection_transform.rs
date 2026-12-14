@@ -329,7 +329,64 @@ impl SelectionTransformSupport {
         false
     }
 
+    /// Strips object replacement, Braille blank, and zero-width attachment placeholders (`#207`).
+    pub fn strip_attachment_placeholders(text: &str) -> String {
+        text.chars()
+            .filter(|&c| {
+                !matches!(
+                    c,
+                    '\u{FFFC}' | '\u{2800}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}'
+                )
+            })
+            .collect()
+    }
+
+    /// Returns true if `text` contains only whitespace and/or inline attachment placeholders.
+    pub fn is_attachment_only_selection(text: &str) -> bool {
+        Self::strip_attachment_placeholders(text).trim().is_empty()
+    }
+
+    /// Returns true when the selected text is just a passive single URL (e.g. focused browser bar).
+    pub fn is_passive_single_url_selection(text: &str) -> bool {
+        let trimmed = Self::strip_attachment_placeholders(text);
+        let t = trimmed.trim();
+        if t.is_empty() || t.chars().any(char::is_whitespace) {
+            return false;
+        }
+        let lower = t.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.") {
+            return true;
+        }
+        if let Some((host, path)) = lower.split_once('/') {
+            return !path.is_empty() && host.contains('.') && host.chars().any(|c| c.is_ascii_alphabetic());
+        }
+        false
+    }
+
+    /// Returns true if an LLM selection-transform reply leaked internal XML prompt tags (`#207`).
+    pub fn contains_prompt_xml_leak(output: &str) -> bool {
+        let lower = output.to_ascii_lowercase();
+        [
+            "<selected_text>",
+            "</selected_text>",
+            "<instruction>",
+            "</instruction>",
+            "<system>",
+            "</system>",
+            "<user_command>",
+            "</user_command>",
+            "<context>",
+            "</context>",
+            "<transcript>",
+            "</transcript>",
+        ]
+        .iter()
+        .any(|tag| lower.contains(tag))
+    }
+
     pub fn apply_local_fast_path(command: &str, selected_text: &str) -> Option<FastPathResult> {
+        let stripped_storage = Self::strip_attachment_placeholders(selected_text);
+        let selected_text = stripped_storage.as_str();
         if selected_text.trim().is_empty() {
             return None;
         }
@@ -1585,7 +1642,14 @@ mod tests {
                 "<|en|> Um, make this bullet points",
                 "make this\n- points"
             ),
-            "make this bullet points"
+            "Make this bullet points"
+        );
+        assert_eq!(
+            SelectionTransformSupport::command_safe_transcript(
+                "<|en|> um make bullet point",
+                "Make"
+            ),
+            "make bullet point"
         );
     }
 
@@ -1647,5 +1711,46 @@ mod tests {
             "hello 🚀"
         )
         .is_none());
+    }
+
+    #[test]
+    fn selection_guards_block_attachments_passive_urls_and_xml_leaks() {
+        assert!(SelectionTransformSupport::is_attachment_only_selection(
+            "\u{FFFC}\u{2800}\u{200B}  \u{FEFF}"
+        ));
+        assert!(!SelectionTransformSupport::is_attachment_only_selection(
+            "\u{FFFC} hello"
+        ));
+        assert_eq!(
+            SelectionTransformSupport::apply_local_fast_path(
+                "uppercase",
+                "\u{FFFC}\u{200B} hello"
+            )
+            .unwrap()
+            .text,
+            " HELLO"
+        );
+        assert!(SelectionTransformSupport::apply_local_fast_path(
+            "uppercase",
+            "\u{FFFC}\u{2800}"
+        )
+        .is_none());
+
+        assert!(SelectionTransformSupport::is_passive_single_url_selection(
+            "https://example.com/docs/v1?x=1"
+        ));
+        assert!(SelectionTransformSupport::is_passive_single_url_selection(
+            "www.onresonant.com"
+        ));
+        assert!(!SelectionTransformSupport::is_passive_single_url_selection(
+            "See https://example.com for details"
+        ));
+
+        assert!(SelectionTransformSupport::contains_prompt_xml_leak(
+            "Here is <selected_text>foo</selected_text>"
+        ));
+        assert!(!SelectionTransformSupport::contains_prompt_xml_leak(
+            "Regular edited prose."
+        ));
     }
 }

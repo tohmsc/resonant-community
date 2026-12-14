@@ -129,10 +129,10 @@ final class WebCompanionModeStateMachineTests: XCTestCase {
 
     func testDetectAnchorsAtTheTabAndClampsBelowTheTop() {
         let detect = Machine.frame(for: .detect, visibleFrame: screen, dockFraction: 0.62)
-        XCTAssertEqual(detect, CGRect(x: 1088, y: 558, width: 340, height: 96))
+        XCTAssertEqual(detect, CGRect(x: 1228, y: 558, width: 200, height: 244))
 
         let nearTop = Machine.frame(for: .detect, visibleFrame: screen, dockFraction: 0.98)
-        XCTAssertEqual(nearTop.minY, 900 - 96 - 12)
+        XCTAssertEqual(nearTop.minY, 900 - 244 - 12)
         XCTAssertTrue(screen.contains(nearTop))
     }
 

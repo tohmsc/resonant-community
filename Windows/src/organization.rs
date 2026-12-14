@@ -14,12 +14,19 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::db::{
-    DataStore, FilingRuleRecord, FolderRecord, MeetingAutoFileMeta, Person, SidebarOrderRow,
-    batch_set_meeting_folders_conn, delete_folder_full_conn, get_meeting_conn,
-    list_filing_rules_conn, list_folders_conn, list_meeting_autofile_meta_conn,
-    list_meetings_conn, list_removed_built_in_folders_conn, replace_filing_rules_conn,
-    upsert_folder_conn,
+    CompanyProfileRecord, DataStore, FilingRuleRecord, FolderRecord, MeetingAutoFileMeta, Person,
+    SidebarOrderRow, add_dismissed_person_link_conn, add_dismissed_rule_offer_conn, batch_set_meeting_folders_conn, delete_company_profile_conn,
+    delete_folder_full_conn, get_meeting_conn, list_company_profiles_conn,
+    list_dismissed_filing_suggestions_conn, list_dismissed_person_links_conn,
+    list_dismissed_rule_offers_conn, list_filing_rules_conn, list_folders_conn,
+    list_hidden_companies_conn, list_meeting_autofile_meta_conn, list_meetings_conn,
+    list_person_profiles_conn, list_removed_built_in_folders_conn, list_sidebar_order_rows_conn,
+    list_table_item_tags_conn, remove_dismissed_person_link_conn,
+    remove_dismissed_rule_offer_conn, replace_filing_rules_conn, replace_hidden_companies_conn,
+    update_table_item_tags_conn, upsert_company_profile_conn, upsert_folder_conn,
+    upsert_sidebar_order_row_conn,
 };
+use crate::person_merges::{PersonAliasIndex, normalized_person_key, person_key_variants};
 
 // ---------------------------------------------------------------------------
 // OrganizationError (exact messages from WebUIBridge+Organization.swift:52-72)
@@ -226,7 +233,42 @@ pub struct FolderSummary {
     pub last_at: Option<String>,
 }
 
-/// WebUI `PersonSummary` DTO matching `WebUI/src/bridge.ts:136`.
+/// WebUI `RuleOfferDTO` matching `WebUI/src/bridge.ts:283-287`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleOfferDTO {
+    pub folder_id: String,
+    pub folder_name: String,
+    pub unfiled_count: usize,
+}
+
+/// `org.setPersonCompany` isn't built on Windows yet, so don't suggest links that can't be made.
+const COMPANY_LINKING_AVAILABLE: bool = false;
+
+/// WebUI `CompanyLinkSuggestionDTO` matching `WebUI/src/bridge.ts:289-294`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyLinkSuggestionDTO {
+    pub email: String,
+    pub name: String,
+    pub count: usize,
+    pub reason: String,
+}
+
+/// WebUI `CompanyMemberSummary` DTO matching `WebUI/src/bridge.ts:312-319`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyMemberSummary {
+    pub key: String,
+    pub name: String,
+    pub email: Option<String>,
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub via_link: bool,
+    pub count: usize,
+}
+
+/// WebUI `PersonSummary` DTO matching `WebUI/src/bridge.ts:296-310`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersonSummary {
@@ -234,20 +276,197 @@ pub struct PersonSummary {
     pub name: String,
     pub email: Option<String>,
     pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emails: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alias_keys: Vec<String>,
     pub count: usize,
     pub last_at: String,
 }
 
-/// WebUI `CompanySummary` DTO matching `WebUI/src/bridge.ts:138`.
+/// WebUI `CompanySummary` DTO matching `WebUI/src/bridge.ts:322-333`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompanySummary {
     pub id: String,
     pub domain: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
     pub name: String,
     pub count: usize,
     pub people: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<CompanyMemberSummary>,
     pub last_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_offer: Option<RuleOfferDTO>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_suggestion: Option<CompanyLinkSuggestionDTO>,
+}
+
+/// Fast lookup table from company IDs and domains (including merged aliases) to canonical company profiles.
+#[derive(Debug, Clone, Default)]
+pub struct CompanyAliasIndex {
+    profiles: Vec<CompanyProfileRecord>,
+    by_key: HashMap<String, usize>,
+}
+
+impl CompanyAliasIndex {
+    pub fn from_profiles(profiles: Vec<CompanyProfileRecord>) -> Self {
+        let mut by_key = HashMap::new();
+        for (idx, prof) in profiles.iter().enumerate() {
+            Self::insert_variants(&mut by_key, idx, &prof.canonical_id);
+            if !prof.primary_domain.trim().is_empty() {
+                Self::insert_variants(&mut by_key, idx, &prof.primary_domain);
+            }
+            for dom in &prof.domains {
+                Self::insert_variants(&mut by_key, idx, dom);
+            }
+            for alias in &prof.alias_ids {
+                Self::insert_variants(&mut by_key, idx, alias);
+            }
+        }
+        Self { profiles, by_key }
+    }
+
+    fn insert_variants(map: &mut HashMap<String, usize>, idx: usize, raw: &str) {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return;
+        }
+        map.entry(lower.clone()).or_insert(idx);
+        if let Some(bare) = lower.strip_prefix("co_dom_") {
+            if !bare.is_empty() {
+                map.entry(bare.to_string()).or_insert(idx);
+            }
+        } else if !lower.starts_with("co_") {
+            map.entry(canonical_company_id(&lower)).or_insert(idx);
+        }
+    }
+
+    pub fn profile_for(&self, id_or_domain: &str) -> Option<&CompanyProfileRecord> {
+        let lower = id_or_domain.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        if let Some(&idx) = self.by_key.get(&lower) {
+            return Some(&self.profiles[idx]);
+        }
+        if let Some(bare) = lower.strip_prefix("co_dom_") {
+            if let Some(&idx) = self.by_key.get(bare) {
+                return Some(&self.profiles[idx]);
+            }
+        } else if !lower.starts_with("co_") {
+            if let Some(&idx) = self.by_key.get(&canonical_company_id(&lower)) {
+                return Some(&self.profiles[idx]);
+            }
+        }
+        None
+    }
+
+    pub fn canonical_id_for_domain(&self, domain: &str) -> String {
+        if let Some(prof) = self.profile_for(domain) {
+            prof.canonical_id.clone()
+        } else {
+            canonical_company_id(domain)
+        }
+    }
+
+    pub fn canonical_id(&self, id_or_domain: &str) -> String {
+        if let Some(prof) = self.profile_for(id_or_domain) {
+            prof.canonical_id.clone()
+        } else {
+            normalize_or_canonical_company_id(id_or_domain)
+        }
+    }
+
+    pub fn all_identity_keys(&self, id_or_domain: &str) -> HashSet<String> {
+        let mut out = HashSet::new();
+        Self::collect_variants(&mut out, id_or_domain);
+        if let Some(prof) = self.profile_for(id_or_domain) {
+            Self::collect_variants(&mut out, &prof.canonical_id);
+            Self::collect_variants(&mut out, &prof.primary_domain);
+            for dom in &prof.domains {
+                Self::collect_variants(&mut out, dom);
+            }
+            for alias in &prof.alias_ids {
+                Self::collect_variants(&mut out, alias);
+            }
+        }
+        out
+    }
+
+    fn collect_variants(out: &mut HashSet<String>, raw: &str) {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return;
+        }
+        out.insert(lower.clone());
+        if let Some(bare) = lower.strip_prefix("co_dom_") {
+            if !bare.is_empty() {
+                out.insert(bare.to_string());
+            }
+        } else if !lower.starts_with("co_") {
+            out.insert(canonical_company_id(&lower));
+        }
+    }
+}
+
+/// Persisted organization graph context loaded from SQLite for alias-aware sidebar & feed projection.
+#[derive(Debug, Clone, Default)]
+pub struct OrgGraphContext {
+    pub person_index: PersonAliasIndex,
+    pub company_index: CompanyAliasIndex,
+    pub dismissed_filing_suggestions: HashSet<String>,
+    pub dismissed_rule_offers: HashSet<String>,
+    pub dismissed_person_links: HashSet<(String, String)>,
+}
+
+impl OrgGraphContext {
+    pub fn load_from_conn(conn: &Connection) -> Result<Self, OrganizationError> {
+        let person_profiles =
+            list_person_profiles_conn(conn).map_err(|_| OrganizationError::SaveFailed)?;
+        let company_profiles =
+            list_company_profiles_conn(conn).map_err(|_| OrganizationError::SaveFailed)?;
+        let dismissed_filing_suggestions =
+            list_dismissed_filing_suggestions_conn(conn).map_err(|_| OrganizationError::SaveFailed)?;
+        let dismissed_rule_offers =
+            list_dismissed_rule_offers_conn(conn).map_err(|_| OrganizationError::SaveFailed)?;
+        let dismissed_person_links =
+            list_dismissed_person_links_conn(conn).map_err(|_| OrganizationError::SaveFailed)?;
+        Ok(Self {
+            person_index: PersonAliasIndex::from_profiles(person_profiles),
+            company_index: CompanyAliasIndex::from_profiles(company_profiles),
+            dismissed_filing_suggestions,
+            dismissed_rule_offers,
+            dismissed_person_links,
+        })
+    }
+
+    pub fn load_from_store(store: &DataStore) -> Result<Self, OrganizationError> {
+        let person_profiles = store
+            .list_person_profiles()
+            .map_err(|_| OrganizationError::SaveFailed)?;
+        let company_profiles = store
+            .list_company_profiles()
+            .map_err(|_| OrganizationError::SaveFailed)?;
+        let dismissed_filing_suggestions = store
+            .list_dismissed_filing_suggestions()
+            .map_err(|_| OrganizationError::SaveFailed)?;
+        let dismissed_rule_offers = store
+            .list_dismissed_rule_offers()
+            .map_err(|_| OrganizationError::SaveFailed)?;
+        let dismissed_person_links = store
+            .list_dismissed_person_links()
+            .map_err(|_| OrganizationError::SaveFailed)?;
+        Ok(Self {
+            person_index: PersonAliasIndex::from_profiles(person_profiles),
+            company_index: CompanyAliasIndex::from_profiles(company_profiles),
+            dismissed_filing_suggestions,
+            dismissed_rule_offers,
+            dismissed_person_links,
+        })
+    }
 }
 
 /// WebUI `TagSummary` DTO matching `WebUI/src/bridge.ts:139`.
@@ -304,6 +523,10 @@ pub struct Item {
     pub has_notes: bool,
     #[serde(default)]
     pub has_transcript: bool,
+    #[serde(rename = "calendarEventID", skip_serializing_if = "Option::is_none")]
+    pub calendar_event_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_continue: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -552,6 +775,17 @@ pub fn canonical_company_id(domain: &str) -> String {
     format!("co_dom_{}", domain.trim().to_ascii_lowercase())
 }
 
+pub fn normalize_or_canonical_company_id(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        String::new()
+    } else if trimmed.starts_with("co_") {
+        trimmed
+    } else {
+        canonical_company_id(&trimmed)
+    }
+}
+
 fn normalize_company_rule_key(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("co_dom_") {
@@ -582,6 +816,35 @@ fn rule_matches_entity(rule: &FilingRuleRecord, kind: &str, norm_value: &str) ->
     false
 }
 
+fn rule_matches_entity_with_graph(
+    rule: &FilingRuleRecord,
+    kind: &str,
+    norm_value: &str,
+    person_index: &PersonAliasIndex,
+    company_index: &CompanyAliasIndex,
+) -> bool {
+    if rule.kind != kind {
+        return false;
+    }
+    if rule_matches_entity(rule, kind, norm_value) {
+        return true;
+    }
+    match kind {
+        "person" => {
+            let target_keys = person_index.all_identity_keys(norm_value);
+            let rule_keys = person_index.all_identity_keys(&rule.value);
+            (!target_keys.is_empty() && !target_keys.is_disjoint(&rule_keys))
+                || person_index.canonical_key(&rule.value) == person_index.canonical_key(norm_value)
+        }
+        "company" => {
+            let target_keys = company_index.all_identity_keys(norm_value);
+            let rule_keys = company_index.all_identity_keys(&rule.value);
+            !target_keys.is_empty() && !target_keys.is_disjoint(&rule_keys)
+        }
+        _ => false,
+    }
+}
+
 fn normalize_rule_input(kind: &str, raw_value: &str) -> Result<String, OrganizationError> {
     if !matches!(kind, "person" | "company" | "series" | "titleContains") {
         return Err(OrganizationError::InvalidRule);
@@ -597,27 +860,38 @@ fn normalize_rule_input(kind: &str, raw_value: &str) -> Result<String, Organizat
     })
 }
 
-fn person_keys(people: &[Person]) -> Vec<String> {
-    people
-        .iter()
-        .filter_map(|p| {
-            let key = p.key();
-            (!key.is_empty()).then_some(key)
-        })
-        .collect()
-}
-
 fn apply_entity_rule_vec(
     rules: &mut Vec<FilingRuleRecord>,
     kind: &str,
     norm_value: &str,
     folder_id: Option<&str>,
 ) {
+    apply_entity_rule_vec_with_graph(
+        rules,
+        kind,
+        norm_value,
+        folder_id,
+        &PersonAliasIndex::default(),
+        &CompanyAliasIndex::default(),
+    );
+}
+
+fn apply_entity_rule_vec_with_graph(
+    rules: &mut Vec<FilingRuleRecord>,
+    kind: &str,
+    norm_value: &str,
+    folder_id: Option<&str>,
+    person_index: &PersonAliasIndex,
+    company_index: &CompanyAliasIndex,
+) {
     let target = folder_id.map(str::trim).filter(|s| !s.is_empty());
     let matching_indices: Vec<usize> = rules
         .iter()
         .enumerate()
-        .filter_map(|(idx, r)| rule_matches_entity(r, kind, norm_value).then_some(idx))
+        .filter_map(|(idx, r)| {
+            rule_matches_entity_with_graph(r, kind, norm_value, person_index, company_index)
+                .then_some(idx)
+        })
         .collect();
     if let Some(target_folder) = target {
         if let Some(&first_idx) = matching_indices.first() {
@@ -704,7 +978,7 @@ pub fn set_entity_rule(
     max_affected_count: Option<usize>,
     user_email: Option<&str>,
 ) -> Result<SetEntityRuleOutcome, OrganizationError> {
-    let norm_value = normalize_rule_input(kind, value)?;
+    let base_norm = normalize_rule_input(kind, value)?;
     let (mut outcome, final_rev) =
         store.run_org_tx(|_| OrganizationError::SaveFailed, |tx, _| {
             let folders = ensure_built_in_folders_conn(tx)?;
@@ -716,11 +990,41 @@ pub fn set_entity_rule(
                 }
             }
 
+            let person_index = PersonAliasIndex::from_profiles(
+                list_person_profiles_conn(tx).map_err(|_| OrganizationError::SaveFailed)?,
+            );
+            let company_index = CompanyAliasIndex::from_profiles(
+                list_company_profiles_conn(tx).map_err(|_| OrganizationError::SaveFailed)?,
+            );
+            let norm_value = match kind {
+                "person" => {
+                    let canonical = person_index.canonical_key(&base_norm);
+                    if canonical.is_empty() {
+                        base_norm.clone()
+                    } else {
+                        canonical
+                    }
+                }
+                "company" => company_index
+                    .profile_for(&base_norm)
+                    .map(|p| p.canonical_id.clone())
+                    .unwrap_or_else(|| base_norm.clone()),
+                _ => base_norm.clone(),
+            };
+
             let rules = list_filing_rules_conn(tx).map_err(|_| OrganizationError::SaveFailed)?;
             let previous_rules: Vec<PreviousRuleSnapshot> = rules
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| rule_matches_entity(r, kind, &norm_value))
+                .filter(|(_, r)| {
+                    rule_matches_entity_with_graph(
+                        r,
+                        kind,
+                        &norm_value,
+                        &person_index,
+                        &company_index,
+                    )
+                })
                 .map(|(index, r)| PreviousRuleSnapshot {
                     index,
                     rule: r.clone(),
@@ -733,7 +1037,14 @@ pub fn set_entity_rule(
                 .map(|snap| snap.rule.folder_id.clone());
 
             let mut next_rules = rules.clone();
-            apply_entity_rule_vec(&mut next_rules, kind, &norm_value, target_folder);
+            apply_entity_rule_vec_with_graph(
+                &mut next_rules,
+                kind,
+                &norm_value,
+                target_folder,
+                &person_index,
+                &company_index,
+            );
             let rules_changed = next_rules != rules;
 
             let Some(apply) = apply_to_existing else {
@@ -858,26 +1169,43 @@ pub fn set_entity_rule(
                     r.kind == "person"
                         && live_folder_ids.contains(r.folder_id.as_str())
                         && r.folder_id != target
-                        && !(kind == "person" && rule_matches_entity(r, "person", &norm_value))
+                        && !(kind == "person"
+                            && rule_matches_entity_with_graph(
+                                r,
+                                "person",
+                                &norm_value,
+                                &person_index,
+                                &company_index,
+                            ))
                 })
                 .collect();
 
+            let norm_company_keys = if kind == "company" {
+                company_index.all_identity_keys(&norm_value)
+            } else {
+                HashSet::new()
+            };
             let matching: Vec<_> = meetings
                 .into_iter()
                 .filter(|mtg| {
-                    let pkeys = person_keys(&mtg.people);
                     if conflicting_person_rules.iter().any(|r| {
-                        let rv = r.value.trim().to_ascii_lowercase();
-                        pkeys.iter().any(|k| k == &rv)
+                        mtg.people
+                            .iter()
+                            .any(|p| person_index.matches_person(&r.value, p))
                     }) {
                         return false;
                     }
                     if kind == "person" {
-                        pkeys.iter().any(|k| k == &norm_value)
-                    } else {
-                        company_domains(&mtg.people, &own)
+                        mtg.people
                             .iter()
-                            .any(|dom| company_matches_rule_value(dom, &norm_value))
+                            .any(|p| person_index.matches_person(&norm_value, p))
+                    } else {
+                        company_domains(&mtg.people, &own).iter().any(|dom| {
+                            company_matches_rule_value(dom, &norm_value)
+                                || !company_index
+                                    .all_identity_keys(dom)
+                                    .is_disjoint(&norm_company_keys)
+                        })
                     }
                 })
                 .collect();
@@ -1252,6 +1580,12 @@ pub fn auto_file_meetings(
             list_meetings_conn(tx, true, None).map_err(|_| OrganizationError::SaveFailed)?;
         let meta_map =
             list_meeting_autofile_meta_conn(tx).map_err(|_| OrganizationError::SaveFailed)?;
+        let person_index = PersonAliasIndex::from_profiles(
+            list_person_profiles_conn(tx).map_err(|_| OrganizationError::SaveFailed)?,
+        );
+        let company_index = CompanyAliasIndex::from_profiles(
+            list_company_profiles_conn(tx).map_err(|_| OrganizationError::SaveFailed)?,
+        );
         let people_refs: Vec<&[Person]> =
             meetings.iter().map(|m| m.people.as_slice()).collect();
         let own = own_domains(user_email, &people_refs);
@@ -1275,19 +1609,25 @@ pub fn auto_file_meetings(
             if has_live_folder || meta_map.get(&mtg.id).is_some_and(|m| m.handled) {
                 continue;
             }
-            let pkeys = person_keys(&mtg.people);
             let mut target = person_rules
                 .iter()
                 .find(|r| {
-                    let rv = r.value.trim().to_ascii_lowercase();
-                    pkeys.iter().any(|k| k == &rv)
+                    mtg.people
+                        .iter()
+                        .any(|p| person_index.matches_person(&r.value, p))
                 })
                 .map(|r| r.folder_id.clone());
             if target.is_none() {
                 let doms = company_domains(&mtg.people, &own);
                 target = company_rules
                     .iter()
-                    .find(|r| doms.iter().any(|d| company_matches_rule_value(d, &r.value)))
+                    .find(|r| {
+                        let rkeys = company_index.all_identity_keys(&r.value);
+                        doms.iter().any(|d| {
+                            company_matches_rule_value(d, &r.value)
+                                || !company_index.all_identity_keys(d).is_disjoint(&rkeys)
+                        })
+                    })
                     .map(|r| r.folder_id.clone());
             }
             if target.is_none() {
@@ -1460,6 +1800,140 @@ pub fn delete_tag(store: &DataStore, name: &str) -> Result<(), OrganizationError
     Ok(())
 }
 
+fn normalize_single_tag(raw: &str) -> String {
+    let mut tag = collapse_whitespace(raw);
+    while let Some(stripped) = tag.strip_prefix('#') {
+        tag = collapse_whitespace(stripped);
+    }
+    tag
+}
+
+/// Renames a tag across dictations, memos, meetings, and `sidebar_order` in one SQLite transaction.
+/// Matches Mac `TagStore.renameTagOrThrow`, merging cleanly when the target casing already exists.
+pub fn rename_tag(
+    store: &DataStore,
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), OrganizationError> {
+    let old_clean = normalize_single_tag(old_name);
+    let mut target = normalize_single_tag(new_name);
+    if old_clean.is_empty() {
+        return Err(OrganizationError::UnknownTag);
+    }
+    if target.is_empty() {
+        return Err(OrganizationError::EmptyName);
+    }
+    if target.chars().count() > 40 {
+        return Err(OrganizationError::InvalidSidebarOrder);
+    }
+    if old_clean == target {
+        return Ok(());
+    }
+
+    store.run_org_tx(|_| OrganizationError::SaveFailed, |tx, _| {
+        let mut tables_rows: [(&str, Vec<(String, Vec<String>)>); 3] = [
+            (
+                "dictations",
+                list_table_item_tags_conn(tx, "dictations")
+                    .map_err(|_| OrganizationError::SaveFailed)?,
+            ),
+            (
+                "memos",
+                list_table_item_tags_conn(tx, "memos").map_err(|_| OrganizationError::SaveFailed)?,
+            ),
+            (
+                "meetings",
+                list_table_item_tags_conn(tx, "meetings")
+                    .map_err(|_| OrganizationError::SaveFailed)?,
+            ),
+        ];
+
+        // Reuse canonical casing of an existing distinct tag when renaming creates a case collision.
+        'outer: for (_, rows) in &tables_rows {
+            for (_, tags) in rows {
+                for existing in tags {
+                    if existing.eq_ignore_ascii_case(&target)
+                        && !existing.eq_ignore_ascii_case(&old_clean)
+                    {
+                        target = existing.clone();
+                        break 'outer;
+                    }
+                }
+            }
+        }
+
+        let mut changed = false;
+        for (table, rows) in &mut tables_rows {
+            for (id, existing_tags) in rows {
+                if !existing_tags
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(&old_clean))
+                {
+                    continue;
+                }
+                let mut rebuilt: Vec<String> = Vec::with_capacity(existing_tags.len());
+                for t in existing_tags.iter() {
+                    let cand = if t.eq_ignore_ascii_case(&old_clean) {
+                        target.clone()
+                    } else {
+                        t.clone()
+                    };
+                    if !rebuilt.iter().any(|r| r.eq_ignore_ascii_case(&cand)) {
+                        rebuilt.push(cand);
+                    }
+                }
+                if &rebuilt != existing_tags {
+                    update_table_item_tags_conn(tx, table, id, &rebuilt)
+                        .map_err(|_| OrganizationError::SaveFailed)?;
+                    changed = true;
+                }
+            }
+        }
+
+        if let Some(row) = list_sidebar_order_rows_conn(tx)
+            .map_err(|_| OrganizationError::SaveFailed)?
+            .into_iter()
+            .find(|r| r.section == SidebarSection::Tags.as_str())
+        {
+            if row
+                .custom_order
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&old_clean))
+            {
+                let mut next_order: Vec<String> = Vec::with_capacity(row.custom_order.len());
+                for item in &row.custom_order {
+                    let cand = if item.eq_ignore_ascii_case(&old_clean) {
+                        target.clone()
+                    } else {
+                        item.clone()
+                    };
+                    if !next_order.iter().any(|x| x.eq_ignore_ascii_case(&cand)) {
+                        next_order.push(cand);
+                    }
+                }
+                if next_order != row.custom_order {
+                    upsert_sidebar_order_row_conn(
+                        tx,
+                        &SidebarOrderRow {
+                            section: row.section,
+                            sort_mode: row.sort_mode,
+                            custom_order: next_order,
+                        },
+                    )
+                    .map_err(|_| OrganizationError::SaveFailed)?;
+                    changed = true;
+                }
+            }
+        }
+
+        if !changed {
+            return Err(OrganizationError::UnknownTag);
+        }
+        Ok(((), false))
+    })?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // SidebarOrder persistence & sorting (SidebarOrderStore.swift)
 // ---------------------------------------------------------------------------
@@ -1526,6 +2000,7 @@ pub fn set_sidebar_order(
 }
 
 /// Hides or unhides companies or people in the sidebar (`org.setHidden`).
+/// When unhiding (`hidden == false`), also clears any merged alias keys resolving to the same entity.
 pub fn set_hidden(
     store: &DataStore,
     section: SidebarSection,
@@ -1536,18 +2011,369 @@ pub fn set_hidden(
     if cleaned.is_empty() {
         return Err(OrganizationError::InvalidSidebarOrder);
     }
+    if hidden {
+        match section {
+            SidebarSection::People => store
+                .set_hidden_people(&cleaned, true)
+                .map_err(|_| OrganizationError::SaveFailed)?,
+            SidebarSection::Companies => store
+                .set_hidden_companies(&cleaned, true)
+                .map_err(|_| OrganizationError::SaveFailed)?,
+            SidebarSection::Folders | SidebarSection::Tags => {
+                return Err(OrganizationError::InvalidSidebarOrder);
+            }
+        }
+        return load_sidebar_order(store);
+    }
+
+    let mut expanded = cleaned.clone();
     match section {
-        SidebarSection::People => store
-            .set_hidden_people(&cleaned, hidden)
-            .map_err(|_| OrganizationError::SaveFailed)?,
-        SidebarSection::Companies => store
-            .set_hidden_companies(&cleaned, hidden)
-            .map_err(|_| OrganizationError::SaveFailed)?,
+        SidebarSection::People => {
+            let profiles = store
+                .list_person_profiles()
+                .map_err(|_| OrganizationError::SaveFailed)?;
+            let idx = PersonAliasIndex::from_profiles(profiles);
+            for k in &cleaned {
+                for alias in idx.all_identity_keys(k) {
+                    if !expanded.iter().any(|x| x.eq_ignore_ascii_case(&alias)) {
+                        expanded.push(alias);
+                    }
+                }
+            }
+            store
+                .set_hidden_people(&expanded, false)
+                .map_err(|_| OrganizationError::SaveFailed)?;
+        }
+        SidebarSection::Companies => {
+            let profiles = store
+                .list_company_profiles()
+                .map_err(|_| OrganizationError::SaveFailed)?;
+            let idx = CompanyAliasIndex::from_profiles(profiles);
+            for k in &cleaned {
+                for alias in idx.all_identity_keys(k) {
+                    if !expanded.iter().any(|x| x.eq_ignore_ascii_case(&alias)) {
+                        expanded.push(alias);
+                    }
+                }
+            }
+            store
+                .set_hidden_companies(&expanded, false)
+                .map_err(|_| OrganizationError::SaveFailed)?;
+        }
         SidebarSection::Folders | SidebarSection::Tags => {
             return Err(OrganizationError::InvalidSidebarOrder);
         }
     }
     load_sidebar_order(store)
+}
+
+fn extract_company_domain_candidate(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let dom = trimmed.strip_prefix("co_dom_").unwrap_or(trimmed.as_str());
+    if !dom.is_empty() && !dom.starts_with("co_") && dom.contains('.') {
+        Some(dom.to_string())
+    } else {
+        None
+    }
+}
+
+/// Merges `from_id` into `into_id` in one SQLite transaction (`org.mergeCompanies`).
+/// Persists combined domains/aliases in `company_profiles` and migrates rules,
+/// dismissed offers/links, sidebar order, and hidden flags.
+pub fn merge_companies(
+    store: &DataStore,
+    from_id: &str,
+    into_id: &str,
+) -> Result<(), OrganizationError> {
+    let from_key = from_id.trim().to_ascii_lowercase();
+    let into_key = into_id.trim().to_ascii_lowercase();
+    if from_key.is_empty() || into_key.is_empty() {
+        return Err(OrganizationError::InvalidSidebarOrder);
+    }
+    if from_key == into_key {
+        return Ok(());
+    }
+
+    store.run_org_tx(|_| OrganizationError::SaveFailed, |tx, _| {
+        let profiles =
+            list_company_profiles_conn(tx).map_err(|_| OrganizationError::SaveFailed)?;
+        let index = CompanyAliasIndex::from_profiles(profiles);
+        let into_prof = index.profile_for(&into_key).cloned();
+        let from_prof = index.profile_for(&from_key).cloned();
+
+        let into_canonical = into_prof
+            .as_ref()
+            .map(|p| p.canonical_id.clone())
+            .unwrap_or_else(|| normalize_or_canonical_company_id(&into_key));
+        let from_canonical = from_prof
+            .as_ref()
+            .map(|p| p.canonical_id.clone())
+            .unwrap_or_else(|| normalize_or_canonical_company_id(&from_key));
+        if into_canonical == from_canonical {
+            return Ok(((), false));
+        }
+
+        let mut domains: Vec<String> = Vec::new();
+        let mut push_domain = |d: String| {
+            if !d.is_empty() && !domains.contains(&d) {
+                domains.push(d);
+            }
+        };
+        if let Some(ref p) = into_prof {
+            if let Some(d) = extract_company_domain_candidate(&p.primary_domain) {
+                push_domain(d);
+            }
+            for d in &p.domains {
+                if let Some(dom) = extract_company_domain_candidate(d) {
+                    push_domain(dom);
+                }
+            }
+        }
+        if let Some(d) = extract_company_domain_candidate(&into_canonical) {
+            push_domain(d);
+        }
+        if let Some(d) = extract_company_domain_candidate(&into_key) {
+            push_domain(d);
+        }
+        if let Some(ref p) = from_prof {
+            if let Some(d) = extract_company_domain_candidate(&p.primary_domain) {
+                push_domain(d);
+            }
+            for d in &p.domains {
+                if let Some(dom) = extract_company_domain_candidate(d) {
+                    push_domain(dom);
+                }
+            }
+        }
+        if let Some(d) = extract_company_domain_candidate(&from_canonical) {
+            push_domain(d);
+        }
+        if let Some(d) = extract_company_domain_candidate(&from_key) {
+            push_domain(d);
+        }
+
+        let primary_domain = into_prof
+            .as_ref()
+            .map(|p| p.primary_domain.trim().to_ascii_lowercase())
+            .filter(|d| !d.is_empty())
+            .or_else(|| domains.first().cloned())
+            .unwrap_or_default();
+
+        let mut alias_ids: Vec<String> = Vec::new();
+        let mut push_alias = |raw: String| {
+            let norm = raw.trim().to_ascii_lowercase();
+            if !norm.is_empty() && norm != into_canonical && !alias_ids.contains(&norm) {
+                alias_ids.push(norm);
+            }
+        };
+        if let Some(ref p) = into_prof {
+            for a in &p.alias_ids {
+                push_alias(a.clone());
+            }
+        }
+        push_alias(from_canonical.clone());
+        if from_key != primary_domain && from_key != into_canonical {
+            push_alias(from_key.clone());
+        }
+        if let Some(ref p) = from_prof {
+            for a in &p.alias_ids {
+                push_alias(a.clone());
+            }
+            for d in &p.domains {
+                push_alias(d.clone());
+                push_alias(canonical_company_id(d));
+            }
+        }
+        if let Some(d) = extract_company_domain_candidate(&from_canonical) {
+            push_alias(d.clone());
+            push_alias(canonical_company_id(&d));
+        }
+        alias_ids.sort();
+
+        let preferred_name = into_prof
+            .as_ref()
+            .map(|p| p.preferred_name.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
+
+        if from_prof.is_some() {
+            delete_company_profile_conn(tx, &from_canonical)
+                .map_err(|_| OrganizationError::SaveFailed)?;
+        }
+        upsert_company_profile_conn(
+            tx,
+            &CompanyProfileRecord {
+                canonical_id: into_canonical.clone(),
+                preferred_name,
+                primary_domain,
+                domains,
+                alias_ids,
+                updated_at: Utc::now().to_rfc3339(),
+            },
+        )
+        .map_err(|_| OrganizationError::SaveFailed)?;
+
+        // Collect every key belonging solely to the consumed `from` company.
+        let mut into_own_keys = index.all_identity_keys(&into_canonical);
+        into_own_keys.extend(index.all_identity_keys(&into_key));
+        let mut from_keys = index.all_identity_keys(&from_canonical);
+        from_keys.extend(index.all_identity_keys(&from_key));
+        from_keys.retain(|k| !into_own_keys.contains(k));
+
+        // 1. Migrate `company` filing rules onto `into_canonical`, deduplicating collisions.
+        let rules = list_filing_rules_conn(tx).map_err(|_| OrganizationError::SaveFailed)?;
+        let mut has_into_rule = rules.iter().any(|r| {
+            r.kind == "company"
+                && into_own_keys.contains(&r.value.trim().to_ascii_lowercase())
+        });
+        let mut next_rules = Vec::with_capacity(rules.len());
+        for mut r in rules.iter().cloned() {
+            if r.kind == "company" {
+                let rv = r.value.trim().to_ascii_lowercase();
+                if from_keys.contains(&rv) {
+                    if has_into_rule {
+                        continue;
+                    }
+                    r.value = into_canonical.clone();
+                    has_into_rule = true;
+                }
+            }
+            next_rules.push(r);
+        }
+        if next_rules != rules {
+            replace_filing_rules_conn(tx, &next_rules).map_err(|_| OrganizationError::SaveFailed)?;
+        }
+
+        // 2. Migrate dismissed_rule_offers onto `into_canonical`.
+        let offers =
+            list_dismissed_rule_offers_conn(tx).map_err(|_| OrganizationError::SaveFailed)?;
+        let mut migrated_offer = false;
+        for offer in offers {
+            if from_keys.contains(&offer.to_ascii_lowercase()) {
+                remove_dismissed_rule_offer_conn(tx, &offer)
+                    .map_err(|_| OrganizationError::SaveFailed)?;
+                migrated_offer = true;
+            }
+        }
+        if migrated_offer {
+            add_dismissed_rule_offer_conn(tx, &into_canonical)
+                .map_err(|_| OrganizationError::SaveFailed)?;
+        }
+
+        // 3. Migrate dismissed_person_links onto `into_canonical`.
+        let links =
+            list_dismissed_person_links_conn(tx).map_err(|_| OrganizationError::SaveFailed)?;
+        for (cid, pk) in links {
+            if from_keys.contains(&cid.to_ascii_lowercase()) {
+                remove_dismissed_person_link_conn(tx, &cid, &pk)
+                    .map_err(|_| OrganizationError::SaveFailed)?;
+                add_dismissed_person_link_conn(tx, &into_canonical, &pk)
+                    .map_err(|_| OrganizationError::SaveFailed)?;
+            }
+        }
+
+        // 4. Rewrite `sidebar_order` for `companies`, replacing consumed keys with `into_canonical`.
+        if let Some(row) = list_sidebar_order_rows_conn(tx)
+            .map_err(|_| OrganizationError::SaveFailed)?
+            .into_iter()
+            .find(|r| r.section == SidebarSection::Companies.as_str())
+        {
+            let mut next_order = Vec::with_capacity(row.custom_order.len());
+            let mut seen_canon = HashSet::new();
+            for item in &row.custom_order {
+                let norm = item.trim().to_ascii_lowercase();
+                let replacement = if from_keys.contains(&norm) || into_own_keys.contains(&norm) {
+                    into_canonical.clone()
+                } else {
+                    item.clone()
+                };
+                let canon_dedup = normalize_or_canonical_company_id(&replacement);
+                if seen_canon.insert(canon_dedup) {
+                    next_order.push(replacement);
+                }
+            }
+            if next_order != row.custom_order {
+                upsert_sidebar_order_row_conn(
+                    tx,
+                    &SidebarOrderRow {
+                        section: row.section,
+                        sort_mode: row.sort_mode,
+                        custom_order: next_order,
+                    },
+                )
+                .map_err(|_| OrganizationError::SaveFailed)?;
+            }
+        }
+
+        // 5. Strip consumed keys from `hidden_companies` while preserving destination's hidden state.
+        let hidden_companies =
+            list_hidden_companies_conn(tx).map_err(|_| OrganizationError::SaveFailed)?;
+        let next_hidden: Vec<String> = hidden_companies
+            .iter()
+            .filter(|h| !from_keys.contains(&h.trim().to_ascii_lowercase()))
+            .cloned()
+            .collect();
+        if next_hidden != hidden_companies {
+            replace_hidden_companies_conn(tx, &next_hidden)
+                .map_err(|_| OrganizationError::SaveFailed)?;
+        }
+
+        Ok(((), true))
+    })?;
+    Ok(())
+}
+
+/// Persists dismissal of a meeting's smart folder suggestion (`org.dismissFilingSuggestion`).
+pub fn dismiss_filing_suggestion(
+    store: &DataStore,
+    meeting_id: &str,
+) -> Result<(), OrganizationError> {
+    let trimmed = meeting_id.trim();
+    if trimmed.is_empty() {
+        return Err(OrganizationError::NotAMeeting);
+    }
+    store
+        .add_dismissed_filing_suggestion(trimmed)
+        .map_err(|_| OrganizationError::SaveFailed)
+}
+
+/// Persists dismissal of a company rule offer (`org.dismissRuleOffer`).
+pub fn dismiss_rule_offer(store: &DataStore, company_id: &str) -> Result<(), OrganizationError> {
+    let trimmed = company_id.trim();
+    if trimmed.is_empty() {
+        return Err(OrganizationError::InvalidRule);
+    }
+    let idx = CompanyAliasIndex::from_profiles(
+        store
+            .list_company_profiles()
+            .map_err(|_| OrganizationError::SaveFailed)?,
+    );
+    let canonical = idx.canonical_id(trimmed);
+    store
+        .add_dismissed_rule_offer(&canonical)
+        .map_err(|_| OrganizationError::SaveFailed)
+}
+
+/// Persists dismissal of a cross-domain person-company link suggestion (`org.dismissPersonLink`).
+pub fn dismiss_person_link(
+    store: &DataStore,
+    company_id: &str,
+    email: &str,
+) -> Result<(), OrganizationError> {
+    let cid_trimmed = company_id.trim();
+    let email_norm = email.trim().to_ascii_lowercase();
+    if cid_trimmed.is_empty() || email_norm.is_empty() {
+        return Err(OrganizationError::InvalidRule);
+    }
+    let idx = CompanyAliasIndex::from_profiles(
+        store
+            .list_company_profiles()
+            .map_err(|_| OrganizationError::SaveFailed)?,
+    );
+    let canonical = idx.canonical_id(cid_trimmed);
+    store
+        .add_dismissed_person_link(&canonical, &email_norm)
+        .map_err(|_| OrganizationError::SaveFailed)
 }
 
 fn remove_custom_sidebar_item(
@@ -1803,6 +2629,432 @@ pub fn company_name_for_domain(domain: &str) -> String {
         .join(" ")
 }
 
+fn company_bucket_matches_keys(
+    canonical_id: &str,
+    primary_domain: &str,
+    domains: &[String],
+    keys: &HashSet<String>,
+    company_index: &CompanyAliasIndex,
+) -> bool {
+    let cid_lower = canonical_id.to_ascii_lowercase();
+    if keys.contains(&cid_lower) {
+        return true;
+    }
+    if !primary_domain.is_empty()
+        && (keys.contains(&primary_domain.to_ascii_lowercase())
+            || keys.contains(&canonical_company_id(primary_domain)))
+    {
+        return true;
+    }
+    for dom in domains {
+        let d = dom.to_ascii_lowercase();
+        if keys.contains(&d) || keys.contains(&canonical_company_id(&d)) {
+            return true;
+        }
+    }
+    if let Some(prof) = company_index.profile_for(canonical_id) {
+        if prof
+            .alias_ids
+            .iter()
+            .any(|a| keys.contains(&a.trim().to_ascii_lowercase()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Aggregates external companies across meetings, resolving merged company & person profiles.
+pub fn aggregate_companies_with_context(
+    items: &[Item],
+    own: &HashSet<String>,
+    rules: &[FilingRuleRecord],
+    folders: &[FolderRecord],
+    excluding_email: Option<&str>,
+    hidden_people: &HashSet<String>,
+    limit: Option<usize>,
+    mode: SidebarSortMode,
+    custom_order: &[String],
+    hidden: &HashSet<String>,
+    only: Option<&HashSet<String>>,
+    ctx: &OrgGraphContext,
+) -> Vec<CompanySummary> {
+    let live_folders: HashMap<&str, &str> = folders
+        .iter()
+        .map(|f| (f.id.as_str(), f.name.as_str()))
+        .collect();
+    let mut company_rule_keys: HashSet<String> = HashSet::new();
+    for r in rules {
+        if r.kind == "company" && live_folders.contains_key(r.folder_id.as_str()) {
+            company_rule_keys.extend(ctx.company_index.all_identity_keys(&r.value));
+        }
+    }
+    let me = excluding_email
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty());
+
+    let mut hidden_keys: HashSet<String> = HashSet::new();
+    for h in hidden {
+        let lower = h.trim().to_ascii_lowercase();
+        if !lower.is_empty() {
+            hidden_keys.insert(lower);
+            hidden_keys.extend(ctx.company_index.all_identity_keys(h));
+        }
+    }
+    let only_keys: Option<HashSet<String>> = only.map(|set| {
+        let mut expanded = HashSet::new();
+        for k in set {
+            let lower = k.trim().to_ascii_lowercase();
+            if !lower.is_empty() {
+                expanded.insert(lower);
+                expanded.extend(ctx.company_index.all_identity_keys(k));
+            }
+        }
+        expanded
+    });
+    let mut hidden_people_keys: HashSet<String> = HashSet::new();
+    for hp in hidden_people {
+        hidden_people_keys.extend(ctx.person_index.all_identity_keys(hp));
+    }
+
+    struct MemberAcc {
+        best_person: Person,
+        primary_person: Option<Person>,
+        count: usize,
+    }
+    struct Bucket {
+        id: String,
+        primary_domain: String,
+        domains: HashSet<String>,
+        name: String,
+        count: usize,
+        members: HashMap<String, MemberAcc>,
+        last: String,
+        folder_counts: HashMap<String, usize>,
+        unfiled_count: usize,
+    }
+    struct LinkStat {
+        name: String,
+        email: String,
+        company_counts: HashMap<String, usize>,
+        saw_other_company: bool,
+    }
+
+    let mut by_company: HashMap<String, Bucket> = HashMap::new();
+    let mut link_stats: HashMap<String, LinkStat> = HashMap::new();
+
+    for item in items.iter().filter(|i| i.kind == "meeting") {
+        let ext_domains = company_domains(&item.people, own);
+        let mut domains_by_cid: HashMap<String, Vec<String>> = HashMap::new();
+        for dom in ext_domains {
+            let cid = ctx.company_index.canonical_id_for_domain(&dom);
+            domains_by_cid.entry(cid).or_default().push(dom);
+        }
+        let meeting_company_ids: Vec<String> = domains_by_cid.keys().cloned().collect();
+
+        for (cid, doms) in &domains_by_cid {
+            let prof = ctx.company_index.profile_for(cid);
+            let mut sorted_doms = doms.clone();
+            sorted_doms.sort();
+            let primary_domain = prof
+                .map(|p| p.primary_domain.trim().to_ascii_lowercase())
+                .filter(|d| !d.is_empty())
+                .or_else(|| sorted_doms.first().cloned())
+                .unwrap_or_default();
+            let mut all_doms: Vec<String> = sorted_doms.clone();
+            if let Some(p) = prof {
+                for pd in &p.domains {
+                    let norm = pd.trim().to_ascii_lowercase();
+                    if !norm.is_empty() && !all_doms.contains(&norm) {
+                        all_doms.push(norm);
+                    }
+                }
+            }
+            if company_bucket_matches_keys(
+                cid,
+                &primary_domain,
+                &all_doms,
+                &hidden_keys,
+                &ctx.company_index,
+            ) {
+                continue;
+            }
+            if let Some(ref filter) = only_keys {
+                if !company_bucket_matches_keys(
+                    cid,
+                    &primary_domain,
+                    &all_doms,
+                    filter,
+                    &ctx.company_index,
+                ) {
+                    continue;
+                }
+            }
+
+            let entry = by_company.entry(cid.clone()).or_insert_with(|| {
+                let name = prof
+                    .map(|p| p.preferred_name.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| company_name_for_domain(&primary_domain));
+                Bucket {
+                    id: cid.clone(),
+                    primary_domain: primary_domain.clone(),
+                    domains: HashSet::new(),
+                    name,
+                    count: 0,
+                    members: HashMap::new(),
+                    last: item.date.clone(),
+                    folder_counts: HashMap::new(),
+                    unfiled_count: 0,
+                }
+            });
+            for d in &all_doms {
+                entry.domains.insert(d.clone());
+            }
+            entry.count += 1;
+
+            let mut seen_members_in_meeting = HashSet::new();
+            for p in &item.people {
+                let Some(pd) = p.domain() else { continue };
+                if ctx.company_index.canonical_id_for_domain(&pd) != *cid {
+                    continue;
+                }
+                let canon_pk = ctx.person_index.canonical_person_key(p);
+                if canon_pk.is_empty() || !seen_members_in_meeting.insert(canon_pk.clone()) {
+                    continue;
+                }
+                let raw_pk = p.key();
+                let mem = entry.members.entry(canon_pk.clone()).or_insert_with(|| MemberAcc {
+                    best_person: p.clone(),
+                    primary_person: (raw_pk == canon_pk).then(|| p.clone()),
+                    count: 0,
+                });
+                mem.count += 1;
+                if mem.best_person.name.is_none() && p.name.is_some() {
+                    mem.best_person = p.clone();
+                }
+                if mem.primary_person.is_none() && raw_pk == canon_pk {
+                    mem.primary_person = Some(p.clone());
+                } else if raw_pk == canon_pk
+                    && mem.primary_person.as_ref().is_some_and(|x| x.name.is_none())
+                    && p.name.is_some()
+                {
+                    mem.primary_person = Some(p.clone());
+                }
+            }
+            if item.date > entry.last {
+                entry.last = item.date.clone();
+            }
+            if let Some(fid) = item
+                .folder_ids
+                .first()
+                .filter(|fid| live_folders.contains_key(fid.as_str()))
+            {
+                *entry.folder_counts.entry(fid.clone()).or_default() += 1;
+            } else {
+                entry.unfiled_count += 1;
+            }
+        }
+
+        // Cross-domain link stats for generic-domain attendees co-occurring with companies.
+        let mut seen_generic_in_meeting = HashSet::new();
+        for p in &item.people {
+            let Some(ref raw_email) = p.email else {
+                continue;
+            };
+            let email_norm = raw_email.trim().to_ascii_lowercase();
+            if email_norm.is_empty() || me.as_deref() == Some(email_norm.as_str()) {
+                continue;
+            }
+            let Some(dom) = p.domain() else { continue };
+            if !is_personal_domain(&dom) {
+                continue;
+            }
+            let canon_pk = ctx.person_index.canonical_person_key(p);
+            if hidden_people_keys.contains(&canon_pk) || hidden_people_keys.contains(&email_norm) {
+                continue;
+            }
+            if !seen_generic_in_meeting.insert(email_norm.clone()) {
+                continue;
+            }
+            let stat = link_stats.entry(email_norm.clone()).or_insert_with(|| LinkStat {
+                name: p.display_name(),
+                email: email_norm.clone(),
+                company_counts: HashMap::new(),
+                saw_other_company: false,
+            });
+            if stat.name == "Unknown" && p.name.is_some() {
+                stat.name = p.display_name();
+            }
+            if meeting_company_ids.len() > 1 {
+                stat.saw_other_company = true;
+            } else if meeting_company_ids.len() == 1 {
+                *stat
+                    .company_counts
+                    .entry(meeting_company_ids[0].clone())
+                    .or_default() += 1;
+            }
+        }
+    }
+
+    let mut best_link_for_company: HashMap<String, CompanyLinkSuggestionDTO> = HashMap::new();
+    for stat in link_stats.into_values().filter(|_| COMPANY_LINKING_AVAILABLE) {
+        if stat.saw_other_company || stat.company_counts.len() != 1 {
+            continue;
+        }
+        let Some((cid, cnt)) = stat.company_counts.into_iter().next() else {
+            continue;
+        };
+        if cnt < 2 {
+            continue;
+        }
+        let Some(bucket) = by_company.get(&cid) else {
+            continue;
+        };
+        let is_dismissed = ctx.dismissed_person_links.contains(&(
+            cid.to_ascii_lowercase(),
+            stat.email.clone(),
+        )) || ctx.dismissed_person_links.contains(&(
+            canonical_company_id(&bucket.primary_domain),
+            stat.email.clone(),
+        ));
+        if is_dismissed {
+            continue;
+        }
+        let cand = CompanyLinkSuggestionDTO {
+            email: stat.email.clone(),
+            name: stat.name.clone(),
+            count: cnt,
+            reason: format!("{} ({}) is in {cnt} meetings with {}", stat.name, stat.email, bucket.name),
+        };
+        match best_link_for_company.get(&cid) {
+            Some(prev) if cand.count <= prev.count => {}
+            _ => {
+                best_link_for_company.insert(cid, cand);
+            }
+        }
+    }
+
+    let summaries: Vec<CompanySummary> = by_company
+        .into_values()
+        .map(|b| {
+            let mut domains_vec: Vec<String> = b.domains.into_iter().collect();
+            domains_vec.sort();
+            let offer_dismissed = ctx.dismissed_rule_offers.contains(&b.id.to_ascii_lowercase())
+                || ctx
+                    .dismissed_rule_offers
+                    .contains(&canonical_company_id(&b.primary_domain))
+                || ctx
+                    .dismissed_rule_offers
+                    .contains(&b.primary_domain.to_ascii_lowercase());
+            let mut rule_offer = None;
+            if !company_rule_keys.contains(&b.id.to_ascii_lowercase())
+                && !offer_dismissed
+                && b.unfiled_count >= 1
+            {
+                if let Some((top_fid, _)) = b
+                    .folder_counts
+                    .iter()
+                    .filter(|(_, c)| **c >= 2)
+                    .max_by(|(fid_a, cnt_a), (fid_b, cnt_b)| {
+                        cnt_a.cmp(cnt_b).then_with(|| fid_b.cmp(fid_a))
+                    })
+                {
+                    if let Some(&fname) = live_folders.get(top_fid.as_str()) {
+                        rule_offer = Some(RuleOfferDTO {
+                            folder_id: top_fid.clone(),
+                            folder_name: fname.to_string(),
+                            unfiled_count: b.unfiled_count,
+                        });
+                    }
+                }
+            }
+
+            let mut members: Vec<CompanyMemberSummary> = b
+                .members
+                .into_iter()
+                .map(|(canon_key, acc)| {
+                    let prof = ctx.person_index.profile_for(&canon_key);
+                    let canon_email = prof
+                        .and_then(|p| p.emails.iter().find(|e| !e.trim().is_empty()).cloned())
+                        .or_else(|| crate::person_merges::is_email_identity(&canon_key).then(|| canon_key.clone()))
+                        .or_else(|| acc.best_person.email.clone());
+                    let canon_name = prof
+                        .map(|p| p.preferred_name.trim().to_string())
+                        .filter(|n| !n.is_empty())
+                        .or_else(|| acc.primary_person.as_ref().and_then(|p| p.name.clone()))
+                        .or_else(|| acc.best_person.name.clone())
+                        .unwrap_or_else(|| {
+                            Person {
+                                name: None,
+                                email: canon_email.clone(),
+                            }
+                            .display_name()
+                        });
+                    let canon_dom = canon_email
+                        .as_deref()
+                        .and_then(|e| {
+                            Person {
+                                name: None,
+                                email: Some(e.to_string()),
+                            }
+                            .domain()
+                        })
+                        .or_else(|| acc.best_person.domain());
+                    let via_link = canon_dom
+                        .as_deref()
+                        .is_some_and(|d| !domains_vec.iter().any(|cd| cd == d));
+                    CompanyMemberSummary {
+                        key: canon_key,
+                        name: canon_name,
+                        email: canon_email,
+                        domain: canon_dom,
+                        via_link,
+                        count: acc.count,
+                    }
+                })
+                .collect();
+            members.sort_by(|a, c| {
+                c.count
+                    .cmp(&a.count)
+                    .then_with(|| compare_name(&a.name, &c.name))
+                    .then_with(|| a.key.cmp(&c.key))
+            });
+
+            let link_suggestion = best_link_for_company.remove(&b.id);
+            let people_count = members.len();
+            CompanySummary {
+                id: b.id,
+                domain: b.primary_domain,
+                domains: domains_vec,
+                name: b.name,
+                count: b.count,
+                people: people_count,
+                members,
+                last_at: b.last,
+                rule_offer,
+                link_suggestion,
+            }
+        })
+        .collect();
+
+    let canonical_custom_order: Vec<String> = custom_order
+        .iter()
+        .map(|raw| ctx.company_index.canonical_id(raw))
+        .collect();
+
+    sort_sidebar_items(
+        summaries,
+        mode,
+        &canonical_custom_order,
+        limit,
+        |c| c.id.as_str(),
+        |c| c.name.as_str(),
+        |c| c.count,
+        |c| Some(c.last_at.as_str()),
+    )
+}
+
 /// Aggregates external companies across meetings, respecting `hidden` and `only` filters.
 pub fn aggregate_companies(
     items: &[Item],
@@ -1813,71 +3065,278 @@ pub fn aggregate_companies(
     hidden: &HashSet<String>,
     only: Option<&HashSet<String>>,
 ) -> Vec<CompanySummary> {
+    aggregate_companies_with_context(
+        items,
+        own,
+        &[],
+        &[],
+        None,
+        &HashSet::new(),
+        limit,
+        mode,
+        custom_order,
+        hidden,
+        only,
+        &OrgGraphContext::default(),
+    )
+}
+
+fn person_matches_key_set(canonical_key: &str, set: &HashSet<String>, index: &PersonAliasIndex) -> bool {
+    if set.is_empty() {
+        return false;
+    }
+    let vars = index.all_identity_keys(canonical_key);
+    if vars.iter().any(|v| set.contains(v)) {
+        return true;
+    }
+    false
+}
+
+/// Aggregates people across meetings with merged profile resolution (`emails`, `aliasKeys`, preferred name).
+pub fn aggregate_people_with_context(
+    items: &[Item],
+    excluding_email: Option<&str>,
+    limit: Option<usize>,
+    mode: SidebarSortMode,
+    custom_order: &[String],
+    hidden: &HashSet<String>,
+    only: Option<&HashSet<String>>,
+    ctx: &OrgGraphContext,
+) -> Vec<PersonSummary> {
+    let me = excluding_email
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty());
+    let mut expanded_hidden: HashSet<String> = HashSet::new();
+    for h in hidden {
+        expanded_hidden.extend(ctx.person_index.all_identity_keys(h));
+    }
+    let expanded_only: Option<HashSet<String>> = only.map(|set| {
+        let mut out = HashSet::new();
+        for k in set {
+            out.extend(ctx.person_index.all_identity_keys(k));
+        }
+        out
+    });
+
     struct Bucket {
+        canonical_key: String,
+        best_person: Person,
+        primary_person: Option<Person>,
+        discovered_emails: HashSet<String>,
+        discovered_keys: HashSet<String>,
         count: usize,
-        people: HashSet<String>,
         last: String,
     }
-    let mut by_domain: HashMap<String, Bucket> = HashMap::new();
+
+    let mut by_key: HashMap<String, Bucket> = HashMap::new();
     for item in items.iter().filter(|i| i.kind == "meeting") {
-        let unique_people: Vec<&Person> = {
-            let mut seen = HashSet::new();
-            item.people
-                .iter()
-                .filter(|p| seen.insert(p.key()))
-                .collect()
-        };
-        let owned_people: Vec<Person> = unique_people.iter().map(|p| (*p).clone()).collect();
-        for domain in company_domains(&owned_people, own) {
-            if hidden.contains(&domain) {
+        let mut seen_in_meeting = HashSet::new();
+        for p in &item.people {
+            let raw_key = p.key();
+            if raw_key.is_empty() {
                 continue;
             }
-            if let Some(filter) = only {
-                if !filter.contains(&domain) {
+            let canon_key = ctx.person_index.canonical_person_key(p);
+            if canon_key.is_empty() || !seen_in_meeting.insert(canon_key.clone()) {
+                continue;
+            }
+            if let Some(ref my_email) = me {
+                if p.email
+                    .as_deref()
+                    .map(|e| e.trim().eq_ignore_ascii_case(my_email))
+                    .unwrap_or(false)
+                    || ctx.person_index.all_identity_keys(&canon_key).contains(my_email)
+                {
                     continue;
                 }
             }
-            let entry = by_domain.entry(domain.clone()).or_insert_with(|| Bucket {
+            if person_matches_key_set(&canon_key, &expanded_hidden, &ctx.person_index) {
+                continue;
+            }
+            if let Some(ref filter) = expanded_only {
+                if !person_matches_key_set(&canon_key, filter, &ctx.person_index) {
+                    continue;
+                }
+            }
+
+            let entry = by_key.entry(canon_key.clone()).or_insert_with(|| Bucket {
+                canonical_key: canon_key.clone(),
+                best_person: p.clone(),
+                primary_person: (raw_key == canon_key).then(|| p.clone()),
+                discovered_emails: HashSet::new(),
+                discovered_keys: HashSet::new(),
                 count: 0,
-                people: HashSet::new(),
                 last: item.date.clone(),
             });
             entry.count += 1;
-            for p in &unique_people {
-                if p.domain().as_deref() == Some(domain.as_str()) {
-                    let k = p.key();
-                    if !k.is_empty() {
-                        entry.people.insert(k);
-                    }
+            if let Some(ref em) = p.email {
+                let norm_em = normalized_person_key(em);
+                if !norm_em.is_empty() {
+                    entry.discovered_emails.insert(norm_em);
                 }
             }
+            entry.discovered_keys.insert(raw_key.clone());
             if item.date > entry.last {
                 entry.last = item.date.clone();
+            }
+            if entry.best_person.name.is_none() && p.name.is_some() {
+                entry.best_person = p.clone();
+            }
+            if entry.primary_person.is_none() && raw_key == canon_key {
+                entry.primary_person = Some(p.clone());
+            } else if raw_key == canon_key
+                && entry
+                    .primary_person
+                    .as_ref()
+                    .is_some_and(|x| x.name.is_none())
+                && p.name.is_some()
+            {
+                entry.primary_person = Some(p.clone());
             }
         }
     }
 
-    let summaries: Vec<CompanySummary> = by_domain
-        .into_iter()
-        .map(|(domain, b)| CompanySummary {
-            id: canonical_company_id(&domain),
-            name: company_name_for_domain(&domain),
-            domain,
-            count: b.count,
-            people: b.people.len(),
-            last_at: b.last,
+    let summaries: Vec<PersonSummary> = by_key
+        .into_values()
+        .map(|b| {
+            let prof = ctx.person_index.profile_for(&b.canonical_key);
+            let primary_variants: HashSet<String> =
+                person_key_variants(&b.canonical_key).into_iter().collect();
+
+            let mut primary_email: Option<String> =
+                if crate::person_merges::is_email_identity(&b.canonical_key) {
+                    Some(b.canonical_key.clone())
+                } else {
+                    None
+                };
+            if primary_email.is_none() {
+                if let Some(p) = prof {
+                    primary_email = p
+                        .emails
+                        .iter()
+                        .map(|e| normalized_person_key(e))
+                        .find(|e| crate::person_merges::is_email_identity(e));
+                }
+            }
+            if primary_email.is_none() {
+                primary_email = b
+                    .primary_person
+                    .as_ref()
+                    .and_then(|p| p.email.as_deref())
+                    .or(b.best_person.email.as_deref())
+                    .map(normalized_person_key)
+                    .filter(|e| !e.is_empty());
+            }
+
+            let mut extra_emails: Vec<String> = Vec::new();
+            let mut push_extra_email = |e: String| {
+                if !e.is_empty()
+                    && primary_email.as_deref() != Some(e.as_str())
+                    && !extra_emails.contains(&e)
+                {
+                    extra_emails.push(e);
+                }
+            };
+            if let Some(p) = prof {
+                for e in &p.emails {
+                    push_extra_email(normalized_person_key(e));
+                }
+                for a in &p.alias_keys {
+                    let na = normalized_person_key(a);
+                    if crate::person_merges::is_email_identity(&na) {
+                        push_extra_email(na);
+                    }
+                }
+            }
+            for e in &b.discovered_emails {
+                push_extra_email(e.clone());
+            }
+            extra_emails.sort();
+
+            let mut emails = Vec::new();
+            if let Some(ref pe) = primary_email {
+                emails.push(pe.clone());
+            }
+            emails.extend(extra_emails);
+
+            let mut alias_keys: Vec<String> = Vec::new();
+            let mut push_alias = |raw: String| {
+                let norm = normalized_person_key(&raw);
+                if !norm.is_empty()
+                    && !primary_variants.contains(&norm)
+                    && !alias_keys.contains(&norm)
+                {
+                    alias_keys.push(norm);
+                }
+            };
+            if let Some(p) = prof {
+                for a in &p.alias_keys {
+                    push_alias(a.clone());
+                }
+                for e in &p.emails {
+                    push_alias(e.clone());
+                }
+            }
+            for k in &b.discovered_keys {
+                push_alias(k.clone());
+            }
+            for e in &b.discovered_emails {
+                push_alias(e.clone());
+            }
+            alias_keys.sort();
+
+            let display_name = prof
+                .map(|p| p.preferred_name.trim().to_string())
+                .filter(|n| !n.is_empty())
+                .or_else(|| {
+                    b.primary_person
+                        .as_ref()
+                        .filter(|p| p.name.is_some())
+                        .map(|p| p.display_name())
+                })
+                .or_else(|| b.best_person.name.clone())
+                .unwrap_or_else(|| {
+                    Person {
+                        name: None,
+                        email: primary_email.clone(),
+                    }
+                    .display_name()
+                });
+            let domain = primary_email.as_deref().and_then(|e| {
+                Person {
+                    name: None,
+                    email: Some(e.to_string()),
+                }
+                .domain()
+            });
+
+            PersonSummary {
+                key: b.canonical_key,
+                name: display_name,
+                email: primary_email,
+                domain,
+                emails,
+                alias_keys,
+                count: b.count,
+                last_at: b.last,
+            }
         })
+        .collect();
+
+    let canonical_custom_order: Vec<String> = custom_order
+        .iter()
+        .map(|raw| ctx.person_index.canonical_key(raw))
         .collect();
 
     sort_sidebar_items(
         summaries,
         mode,
-        custom_order,
+        &canonical_custom_order,
         limit,
-        |c| c.domain.as_str(),
-        |c| c.name.as_str(),
-        |c| c.count,
-        |c| Some(c.last_at.as_str()),
+        |p| p.key.as_str(),
+        |p| p.name.as_str(),
+        |p| p.count,
+        |p| Some(p.last_at.as_str()),
     )
 }
 
@@ -1891,79 +3350,15 @@ pub fn aggregate_people(
     hidden: &HashSet<String>,
     only: Option<&HashSet<String>>,
 ) -> Vec<PersonSummary> {
-    let me = excluding_email.map(|e| e.trim().to_lowercase());
-    struct Bucket {
-        person: Person,
-        count: usize,
-        last: String,
-    }
-    let mut by_key: HashMap<String, Bucket> = HashMap::new();
-    for item in items.iter().filter(|i| i.kind == "meeting") {
-        let mut seen_in_meeting = HashSet::new();
-        for p in &item.people {
-            let k = p.key();
-            if k.is_empty() || !seen_in_meeting.insert(k.clone()) {
-                continue;
-            }
-            if let Some(ref my_email) = me {
-                if p.email
-                    .as_deref()
-                    .map(|e| e.trim().to_lowercase() == *my_email)
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-            }
-            if hidden.contains(&k) {
-                continue;
-            }
-            if let Some(filter) = only {
-                if !filter.contains(&k) {
-                    continue;
-                }
-            }
-            if let Some(entry) = by_key.get_mut(&k) {
-                entry.count += 1;
-                if item.date > entry.last {
-                    entry.last = item.date.clone();
-                }
-                if entry.person.name.is_none() && p.name.is_some() {
-                    entry.person = p.clone();
-                }
-            } else {
-                by_key.insert(
-                    k,
-                    Bucket {
-                        person: p.clone(),
-                        count: 1,
-                        last: item.date.clone(),
-                    },
-                );
-            }
-        }
-    }
-
-    let summaries: Vec<PersonSummary> = by_key
-        .into_values()
-        .map(|b| PersonSummary {
-            key: b.person.key(),
-            name: b.person.display_name(),
-            email: b.person.email.clone(),
-            domain: b.person.domain(),
-            count: b.count,
-            last_at: b.last,
-        })
-        .collect();
-
-    sort_sidebar_items(
-        summaries,
+    aggregate_people_with_context(
+        items,
+        excluding_email,
+        limit,
         mode,
         custom_order,
-        limit,
-        |p| p.key.as_str(),
-        |p| p.name.as_str(),
-        |p| p.count,
-        |p| Some(p.last_at.as_str()),
+        hidden,
+        only,
+        &OrgGraphContext::default(),
     )
 }
 
@@ -1984,13 +3379,39 @@ pub fn suggest_folders_for_meeting(
     own: &HashSet<String>,
     limit: usize,
 ) -> Vec<Suggestion> {
-    let emails: HashSet<String> = people
+    suggest_folders_for_meeting_with_index(
+        item_id,
+        people,
+        folders,
+        people_by_item,
+        own,
+        limit,
+        &PersonAliasIndex::default(),
+        &CompanyAliasIndex::default(),
+    )
+}
+
+fn suggest_folders_for_meeting_with_index(
+    item_id: &str,
+    people: &[Person],
+    folders: &[FolderMembers],
+    people_by_item: &HashMap<String, Vec<Person>>,
+    own: &HashSet<String>,
+    limit: usize,
+    person_index: &PersonAliasIndex,
+    company_index: &CompanyAliasIndex,
+) -> Vec<Suggestion> {
+    let external_person_keys: HashSet<String> = people
         .iter()
-        .filter_map(|p| p.email.as_deref().map(|e| e.trim().to_lowercase()))
-        .filter(|e| !e.is_empty())
+        .filter(|p| !p.domain().is_some_and(|d| own.contains(&d)))
+        .map(|p| person_index.canonical_person_key(p))
+        .filter(|k| !k.is_empty())
         .collect();
-    let domains = company_domains(people, own);
-    if emails.is_empty() && domains.is_empty() {
+    let company_cids: HashMap<String, String> = company_domains(people, own)
+        .into_iter()
+        .map(|d| (company_index.canonical_id_for_domain(&d), d))
+        .collect();
+    if external_person_keys.is_empty() && company_cids.is_empty() {
         return Vec::new();
     }
 
@@ -2020,22 +3441,30 @@ pub fn suggest_folders_for_meeting(
                 continue;
             }
             if let Some(shared) = other_people.iter().find(|p| {
-                let email_match = p
-                    .email
-                    .as_deref()
-                    .map(|e| emails.contains(&e.trim().to_lowercase()))
-                    .unwrap_or(false);
-                let is_own = p.domain().map(|d| own.contains(&d)).unwrap_or(false);
-                email_match && !is_own
+                let is_own = p.domain().is_some_and(|d| own.contains(&d));
+                let ck = person_index.canonical_person_key(p);
+                !is_own && !ck.is_empty() && external_person_keys.contains(&ck)
             }) {
                 s.points += 2;
                 if s.shared_person.is_none() {
-                    s.shared_person = Some(shared.display_name());
+                    let ck = person_index.canonical_person_key(shared);
+                    let display = person_index
+                        .profile_for(&ck)
+                        .map(|pr| pr.preferred_name.trim().to_string())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| shared.display_name());
+                    s.shared_person = Some(display);
                 }
             }
-            for d in company_domains(other_people, own).intersection(&domains) {
-                s.points += 1;
-                *s.domain_hits.entry(d.clone()).or_default() += 1;
+            let mut matched_cids = HashSet::new();
+            for d in company_domains(other_people, own) {
+                let cid = company_index.canonical_id_for_domain(&d);
+                if let Some(label_dom) = company_cids.get(&cid) {
+                    if matched_cids.insert(cid) {
+                        s.points += 1;
+                        *s.domain_hits.entry(label_dom.clone()).or_default() += 1;
+                    }
+                }
             }
         }
         if s.points > 0 {
@@ -2549,10 +3978,11 @@ const TOPIC_AUTO_TAG_RULES: &[(&str, &[&str])] = &[
 
 /// Organizes feed items in-place (pruning deleted folder IDs, attaching smart folder suggestions)
 /// and computes the sorted sidebar summaries (`folders`, `people`, `companies`, `tags`, hidden sets).
-fn aggregated_project_meetings<'a>(
+fn aggregated_project_meetings_with_context<'a>(
     folder_id: &str,
     items: &'a [Item],
     rules: &[FilingRuleRecord],
+    ctx: &OrgGraphContext,
 ) -> Vec<&'a Item> {
     let mut target_company_keys: HashSet<String> = HashSet::new();
     let mut target_person_keys: HashSet<String> = HashSet::new();
@@ -2568,13 +3998,14 @@ fn aggregated_project_meetings<'a>(
         }
         match r.kind.as_str() {
             "company" => {
+                target_company_keys.extend(ctx.company_index.all_identity_keys(trimmed));
                 let key = normalize_company_rule_key(trimmed);
                 if !key.is_empty() {
                     target_company_keys.insert(key);
                 }
             }
             "person" => {
-                target_person_keys.insert(trimmed.to_lowercase());
+                target_person_keys.extend(ctx.person_index.all_identity_keys(trimmed));
             }
             "titleContains" => {
                 title_needles.push(trimmed.to_lowercase());
@@ -2594,16 +4025,26 @@ fn aggregated_project_meetings<'a>(
             }
             if !target_company_keys.is_empty()
                 && item.company_ids.iter().any(|cid| {
-                    let key = normalize_company_rule_key(cid);
-                    !key.is_empty() && target_company_keys.contains(&key)
+                    !ctx.company_index
+                        .all_identity_keys(cid)
+                        .is_disjoint(&target_company_keys)
+                        || {
+                            let key = normalize_company_rule_key(cid);
+                            !key.is_empty() && target_company_keys.contains(&key)
+                        }
                 })
             {
                 return true;
             }
             if !target_person_keys.is_empty()
                 && item.people.iter().any(|p| {
-                    let key = p.key();
-                    (!key.is_empty() && target_person_keys.contains(&key))
+                    let canon = ctx.person_index.canonical_person_key(p);
+                    (!canon.is_empty() && target_person_keys.contains(&canon))
+                        || (!p.key().is_empty()
+                            && !ctx
+                                .person_index
+                                .all_identity_keys(&p.key())
+                                .is_disjoint(&target_person_keys))
                         || p.email
                             .as_deref()
                             .map(|e| e.trim().to_lowercase())
@@ -2633,6 +4074,30 @@ pub fn organize_feed_items(
     people_limit: usize,
     company_limit: Option<usize>,
 ) -> OrganizedSidebar {
+    organize_feed_items_with_context(
+        items,
+        folders,
+        rules,
+        meta_by_meeting,
+        user_email,
+        sidebar_order,
+        people_limit,
+        company_limit,
+        &OrgGraphContext::default(),
+    )
+}
+
+pub fn organize_feed_items_with_context(
+    items: &mut [Item],
+    folders: &[FolderRecord],
+    rules: &[FilingRuleRecord],
+    meta_by_meeting: &HashMap<String, MeetingAutoFileMeta>,
+    user_email: Option<&str>,
+    sidebar_order: SidebarOrderSnapshot,
+    people_limit: usize,
+    company_limit: Option<usize>,
+    ctx: &OrgGraphContext,
+) -> OrganizedSidebar {
     let meeting_people: Vec<&[Person]> = items
         .iter()
         .filter(|i| i.kind == "meeting")
@@ -2647,21 +4112,29 @@ pub fn organize_feed_items(
         item.folder_ids
             .retain(|fid| live_folder_ids.contains(fid.as_str()));
         if item.kind == "meeting" {
-            let mut by_domain: HashMap<String, HashSet<String>> = HashMap::new();
+            let mut by_cid: HashMap<String, (HashSet<String>, String)> = HashMap::new();
             for p in &item.people {
                 if let Some(d) = p.domain() {
                     if !is_personal_domain(&d) && !own.contains(&d) {
-                        by_domain.entry(d).or_default().insert(p.key());
+                        let cid = ctx.company_index.canonical_id_for_domain(&d);
+                        let cname = ctx
+                            .company_index
+                            .profile_for(&cid)
+                            .map(|pr| pr.preferred_name.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| company_name_for_domain(&d))
+                            .to_ascii_lowercase();
+                        let canon_pk = ctx.person_index.canonical_person_key(p);
+                        let entry = by_cid.entry(cid).or_insert_with(|| (HashSet::new(), cname));
+                        if !canon_pk.is_empty() {
+                            entry.0.insert(canon_pk);
+                        }
                     }
                 }
             }
-            let mut ranked: Vec<(String, usize, String)> = by_domain
+            let mut ranked: Vec<(String, usize, String)> = by_cid
                 .into_iter()
-                .map(|(dom, keys)| {
-                    let cid = canonical_company_id(&dom);
-                    let name = company_name_for_domain(&dom).to_ascii_lowercase();
-                    (cid, keys.len(), name)
-                })
+                .map(|(cid, (keys, name))| (cid, keys.len(), name))
                 .collect();
             ranked.sort_by(|a, b| {
                 b.1.cmp(&a.1)
@@ -2719,14 +4192,19 @@ pub fn organize_feed_items(
         .collect();
 
     for item in items.iter_mut() {
-        if item.kind == "meeting" && item.folder_ids.is_empty() {
-            item.suggestions = suggest_folders_for_meeting(
+        if item.kind == "meeting"
+            && item.folder_ids.is_empty()
+            && !ctx.dismissed_filing_suggestions.contains(&item.id)
+        {
+            item.suggestions = suggest_folders_for_meeting_with_index(
                 &item.id,
                 &item.people,
                 &members,
                 &people_by_item,
                 &own,
                 2,
+                &ctx.person_index,
+                &ctx.company_index,
             );
         } else {
             item.suggestions.clear();
@@ -2742,7 +4220,7 @@ pub fn organize_feed_items(
     let raw_folders: Vec<FolderSummary> = folders
         .iter()
         .map(|f| {
-            let agg = aggregated_project_meetings(&f.id, items, &live_rules);
+            let agg = aggregated_project_meetings_with_context(&f.id, items, &live_rules, ctx);
             let last_at = agg.iter().map(|i| i.date.as_str()).max().map(str::to_string);
             FolderSummary {
                 id: f.id.clone(),
@@ -2788,7 +4266,7 @@ pub fn organize_feed_items(
     let hidden_companies_set: HashSet<String> =
         sidebar_order.hidden.companies.iter().cloned().collect();
 
-    let people = aggregate_people(
+    let people = aggregate_people_with_context(
         items,
         user_email,
         Some(people_limit),
@@ -2796,20 +4274,26 @@ pub fn organize_feed_items(
         &sidebar_order.custom_order.people,
         &hidden_people_set,
         None,
+        ctx,
     );
-    let companies = aggregate_companies(
+    let companies = aggregate_companies_with_context(
         items,
         &own,
+        &live_rules,
+        folders,
+        user_email,
+        &hidden_people_set,
         company_limit,
         sidebar_order.sort.companies,
         &sidebar_order.custom_order.companies,
         &hidden_companies_set,
         None,
+        ctx,
     );
     let hidden_people = if hidden_people_set.is_empty() {
         Vec::new()
     } else {
-        aggregate_people(
+        aggregate_people_with_context(
             items,
             user_email,
             None,
@@ -2817,19 +4301,25 @@ pub fn organize_feed_items(
             &[],
             &HashSet::new(),
             Some(&hidden_people_set),
+            ctx,
         )
     };
     let hidden_companies = if hidden_companies_set.is_empty() {
         Vec::new()
     } else {
-        aggregate_companies(
+        aggregate_companies_with_context(
             items,
             &own,
+            &live_rules,
+            folders,
+            user_email,
+            &hidden_people_set,
             None,
             SidebarSortMode::Az,
             &[],
             &HashSet::new(),
             Some(&hidden_companies_set),
+            ctx,
         )
     };
 
@@ -2903,48 +4393,50 @@ fn compare_recent(lhs: Option<&str>, rhs: Option<&str>) -> Ordering {
 }
 
 #[cfg(test)]
+pub(crate) fn make_meeting_record(id: &str, folder_id: Option<&str>) -> crate::db::MeetingRecord {
+    crate::db::MeetingRecord {
+        id: id.to_string(),
+        title: "Sync".to_string(),
+        started_at: "2026-12-01T10:00:00Z".to_string(),
+        ended_at: None,
+        scheduled_start: None,
+        scheduled_end: None,
+        duration_seconds: 600.0,
+        word_count: 100,
+        app_name: Some("Zoom".to_string()),
+        conferencing_url: None,
+        organizer: None,
+        calendar_name: None,
+        location: None,
+        calendar_account: None,
+        is_recurring: false,
+        summary: None,
+        enhanced_notes: None,
+        user_notes: None,
+        post_meeting_notes: None,
+        action_items: vec![],
+        bookmarks: vec![],
+        people: vec![],
+        transcript_md: None,
+        refined_transcript_md: None,
+        speaker_aliases: HashMap::new(),
+        has_audio: false,
+        audio_path: None,
+        folder_id: folder_id.map(str::to_string),
+        pinned: false,
+        template_id: None,
+        active_jsonl_path: None,
+        tags: vec![],
+        enhanced_notes_engine: None,
+        screen_scenes: Vec::new(),
+        calendar_event_id: None,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::MeetingRecord;
     use tempfile::TempDir;
-
-    fn make_meeting_record(id: &str, folder_id: Option<&str>) -> MeetingRecord {
-        MeetingRecord {
-            id: id.to_string(),
-            title: "Sync".to_string(),
-            started_at: "2026-12-01T10:00:00Z".to_string(),
-            ended_at: None,
-            scheduled_start: None,
-            scheduled_end: None,
-            duration_seconds: 600.0,
-            word_count: 100,
-            app_name: Some("Zoom".to_string()),
-            conferencing_url: None,
-            organizer: None,
-            calendar_name: None,
-            location: None,
-            calendar_account: None,
-            is_recurring: false,
-            summary: None,
-            enhanced_notes: None,
-            user_notes: None,
-            post_meeting_notes: None,
-            action_items: vec![],
-            bookmarks: vec![],
-            people: vec![],
-            transcript_md: None,
-            refined_transcript_md: None,
-            speaker_aliases: HashMap::new(),
-            has_audio: false,
-            audio_path: None,
-            folder_id: folder_id.map(str::to_string),
-            pinned: false,
-            template_id: None,
-            active_jsonl_path: None,
-            tags: vec![],
-            enhanced_notes_engine: None,
-        }
-    }
 
     #[test]
     fn folder_crud_and_exact_error_messages() {
@@ -3038,6 +4530,8 @@ mod tests {
                 notes_preview: None,
                 has_notes: false,
                 has_transcript: false,
+                calendar_event_id: None,
+                can_continue: None,
                 reply_text: None,
                 command_steps: None,
             },
@@ -3065,6 +4559,8 @@ mod tests {
                 notes_preview: None,
                 has_notes: false,
                 has_transcript: false,
+                calendar_event_id: None,
+                can_continue: None,
                 reply_text: None,
                 command_steps: None,
             },
@@ -3189,6 +4685,8 @@ mod tests {
             notes_preview: None,
             has_notes: false,
             has_transcript: false,
+            calendar_event_id: None,
+            can_continue: None,
             reply_text: None,
             command_steps: None,
         };
@@ -3253,5 +4751,364 @@ mod tests {
         assert_eq!(items[2].company_ids, vec!["co_dom_beta.com", "co_dom_acme.com"]);
         assert_eq!(items[5].company_ids, vec!["co_dom_alpha.com", "co_dom_zeta.com"]);
         assert_eq!(organized.own_domains, vec!["resonant.ai"]);
+    }
+
+    #[test]
+    fn rename_tag_updates_all_item_tables_and_sidebar_with_case_collision_merge() {
+        let tmp = TempDir::new().unwrap();
+        let store = DataStore::open(tmp.path().join("tags.db")).unwrap();
+
+        let dict = crate::db::DictationRecord {
+            id: "d-tag".into(),
+            title: "Note".into(),
+            text: "Test".into(),
+            raw_text: None,
+            created_at: "2026-12-01T10:00:00Z".into(),
+            app_name: None,
+            bundle_id: None,
+            url: None,
+            duration_seconds: 1.0,
+            word_count: 1,
+            folder_path: None,
+            audio_path: None,
+            tags: vec!["Alpha".into(), "Beta".into()],
+            context_json: None,
+            mode: "dictation".into(),
+            external_id: None,
+        };
+        store.insert_dictation(&dict).unwrap();
+
+        let memo = crate::db::MemoRecord {
+            id: "mem-tag".into(),
+            title: "Memo".into(),
+            text: "Memo body".into(),
+            created_at: "2026-12-01T11:00:00Z".into(),
+            duration_seconds: 2.0,
+            word_count: 2,
+            audio_path: None,
+            tags: vec!["alpha".into()],
+        };
+        store.insert_memo(&memo).unwrap();
+
+        let mut mtg = make_meeting_record("mtg-tag", None);
+        mtg.tags = vec!["Alpha".into(), "ExistingTarget".into()];
+        store.insert_meeting(&mtg).unwrap();
+
+        set_sidebar_order(
+            &store,
+            SidebarSection::Tags,
+            Some(SidebarSortMode::Custom),
+            Some(&["Alpha".into(), "ExistingTarget".into(), "Beta".into()]),
+        )
+        .unwrap();
+
+        // Case-only rename without existing distinct tag updates casing across all tables + sidebar.
+        rename_tag(&store, "Beta", "beta").unwrap();
+        let dicts_mid = store.list_dictations(None).unwrap();
+        assert_eq!(dicts_mid[0].tags, vec!["Alpha", "beta"]);
+
+        // Renaming "Alpha" -> "existingtarget" reuses existing canonical spelling "ExistingTarget" and deduplicates.
+        rename_tag(&store, "Alpha", "existingtarget").unwrap();
+
+        let dicts = store.list_dictations(None).unwrap();
+        assert_eq!(dicts[0].tags, vec!["ExistingTarget", "beta"]);
+        let memos = store.list_memos(None).unwrap();
+        assert_eq!(memos[0].tags, vec!["ExistingTarget"]);
+        let mtgs = store.list_meetings(None).unwrap();
+        assert_eq!(mtgs[0].tags, vec!["ExistingTarget"]);
+
+        let sb = load_sidebar_order(&store).unwrap();
+        assert_eq!(sb.custom_order.tags, vec!["ExistingTarget", "beta"]);
+    }
+
+    #[test]
+    fn merge_companies_and_dismissals_persist_and_filter_suggestions() {
+        let tmp = TempDir::new().unwrap();
+        let store = DataStore::open(tmp.path().join("org.db")).unwrap();
+
+        let folder = FolderRecord {
+            id: "f-acme".into(),
+            name: "Acme Folder".into(),
+            built_in: false,
+            created_at: "2026-12-01T00:00:00Z".into(),
+        };
+        store.insert_folder(&folder).unwrap();
+        add_rule(&store, "f-acme", "company", "subsidiary.io").unwrap();
+        set_sidebar_order(
+            &store,
+            SidebarSection::Companies,
+            Some(SidebarSortMode::Custom),
+            Some(&[
+                "co_dom_subsidiary.io".into(),
+                "co_dom_acme.com".into(),
+                "co_dom_other.org".into(),
+            ]),
+        )
+        .unwrap();
+        set_hidden(
+            &store,
+            SidebarSection::Companies,
+            &["co_dom_subsidiary.io".into()],
+            true,
+        )
+        .unwrap();
+        dismiss_rule_offer(&store, "co_dom_subsidiary.io").unwrap();
+        dismiss_person_link(&store, "co_dom_subsidiary.io", "sara@gmail.com").unwrap();
+
+        merge_companies(&store, "co_dom_subsidiary.io", "co_dom_acme.com").unwrap();
+
+        let profiles = store.list_company_profiles().unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].canonical_id, "co_dom_acme.com");
+        assert_eq!(profiles[0].domains, vec!["acme.com", "subsidiary.io"]);
+
+        let rules = store.list_filing_rules().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].value, "co_dom_acme.com");
+
+        let sb = load_sidebar_order(&store).unwrap();
+        assert_eq!(
+            sb.custom_order.companies,
+            vec!["co_dom_acme.com", "co_dom_other.org"]
+        );
+        assert!(sb.hidden.companies.is_empty());
+
+        // Dismissed rule offer & person link migrated onto canonical acme company ID!
+        assert!(store.list_dismissed_rule_offers().unwrap().contains("co_dom_acme.com"));
+        assert!(
+            store
+                .list_dismissed_person_links()
+                .unwrap()
+                .contains(&("co_dom_acme.com".into(), "sara@gmail.com".into()))
+        );
+
+        // Dismissing a filing suggestion removes smart suggestions on that unfiled meeting.
+        dismiss_filing_suggestion(&store, "m-unfiled").unwrap();
+        // Build another unlinked company Beta that would have rule_offer + link_suggestion until dismissed.
+        store
+            .insert_folder(&FolderRecord {
+                id: "f-beta".into(),
+                name: "Beta Project".into(),
+                built_in: false,
+                created_at: "2026-12-01T00:00:00Z".into(),
+            })
+            .unwrap();
+        let make_m = |id: &str, fids: Vec<&str>, people: Vec<Person>| Item {
+            calendar_event_id: None,
+            can_continue: None,
+            id: id.into(),
+            kind: "meeting".into(),
+            title: id.into(),
+            text: String::new(),
+            date: "2026-12-05T10:00:00Z".into(),
+            app_name: None,
+            bundle_id: None,
+            url: None,
+            duration_seconds: Some(60.0),
+            word_count: Some(10),
+            folder_path: None,
+            people,
+            company_ids: vec![],
+            folder_ids: fids.into_iter().map(str::to_string).collect(),
+            tags: vec![],
+            suggestions: vec![],
+            filed_reason: None,
+            notes_preview: None,
+            has_notes: false,
+            has_transcript: false,
+            reply_text: None,
+            command_steps: None,
+        };
+        let sara = Person {
+            name: Some("Sara".into()),
+            email: Some("sara@gmail.com".into()),
+        };
+        let mut items = vec![
+            make_m(
+                "m-acme-1",
+                vec!["f-acme"],
+                vec![
+                    Person {
+                        name: Some("Sam".into()),
+                        email: Some("sam@subsidiary.io".into()),
+                    },
+                    sara.clone(),
+                ],
+            ),
+            make_m(
+                "m-unfiled",
+                vec![],
+                vec![
+                    Person {
+                        name: Some("Amy".into()),
+                        email: Some("amy@acme.com".into()),
+                    },
+                    sara.clone(),
+                ],
+            ),
+            make_m(
+                "m-beta-1",
+                vec!["f-beta"],
+                vec![Person {
+                    name: Some("Bob".into()),
+                    email: Some("bob@beta.io".into()),
+                }],
+            ),
+            make_m(
+                "m-beta-2",
+                vec!["f-beta"],
+                vec![Person {
+                    name: Some("Bob".into()),
+                    email: Some("bob@beta.io".into()),
+                }],
+            ),
+            make_m(
+                "m-beta-unfiled",
+                vec![],
+                vec![Person {
+                    name: Some("Bob".into()),
+                    email: Some("bob@beta.io".into()),
+                }],
+            ),
+        ];
+
+        let all_folders = store.list_folders().unwrap();
+        let all_rules = store.list_filing_rules().unwrap();
+        let ctx1 = OrgGraphContext::load_from_store(&store).unwrap();
+        let org1 = organize_feed_items_with_context(
+            &mut items,
+            &all_folders,
+            &all_rules,
+            &HashMap::new(),
+            Some("me@resonant.ai"),
+            sb.clone(),
+            20,
+            None,
+            &ctx1,
+        );
+        // m-unfiled suggestion was dismissed -> empty.
+        assert!(items[1].suggestions.is_empty());
+        // Acme merged subsidiary.io + acme.com into one company!
+        let acme = org1.companies.iter().find(|c| c.id == "co_dom_acme.com").unwrap();
+        assert_eq!(acme.count, 2);
+        assert_eq!(acme.domains, vec!["acme.com", "subsidiary.io"]);
+        assert!(acme.rule_offer.is_none());
+        assert!(acme.link_suggestion.is_none());
+        // Beta receives a ruleOffer for f-beta!
+        let beta = org1.companies.iter().find(|c| c.id == "co_dom_beta.io").unwrap();
+        assert_eq!(
+            beta.rule_offer.as_ref().map(|o| (o.folder_id.as_str(), o.unfiled_count)),
+            Some(("f-beta", 1))
+        );
+
+        dismiss_rule_offer(&store, "co_dom_beta.io").unwrap();
+        let ctx2 = OrgGraphContext::load_from_store(&store).unwrap();
+        let org2 = organize_feed_items_with_context(
+            &mut items,
+            &all_folders,
+            &all_rules,
+            &HashMap::new(),
+            Some("me@resonant.ai"),
+            sb,
+            20,
+            None,
+            &ctx2,
+        );
+        let beta_after = org2.companies.iter().find(|c| c.id == "co_dom_beta.io").unwrap();
+        assert!(beta_after.rule_offer.is_none());
+    }
+
+    #[test]
+    fn aggregate_people_keeps_distinct_email_attendee_separate_from_same_name_alias() {
+        let tmp = TempDir::new().unwrap();
+        let store = DataStore::open(tmp.path().join("org_people.db")).unwrap();
+        store
+            .run_org_tx(
+                |e| e,
+                |tx, _| {
+                    crate::db::upsert_person_profile_conn(
+                        tx,
+                        &crate::db::PersonProfileRecord {
+                            canonical_key: "alex@acme.com".into(),
+                            preferred_name: "Alex Acme".into(),
+                            emails: vec!["alex@acme.com".into()],
+                            alias_keys: vec!["name:alex".into()],
+                            updated_at: "2026-12-10T00:00:00Z".into(),
+                        },
+                    )?;
+                    Ok(((), false))
+                },
+            )
+            .unwrap();
+
+        let make_meeting = |id: &str, person: Person| Item {
+            calendar_event_id: None,
+            can_continue: None,
+            id: id.into(),
+            kind: "meeting".into(),
+            title: id.into(),
+            text: String::new(),
+            date: "2026-12-10T10:00:00Z".into(),
+            app_name: None,
+            bundle_id: None,
+            url: None,
+            duration_seconds: None,
+            word_count: None,
+            folder_path: None,
+            people: vec![person],
+            company_ids: vec![],
+            folder_ids: vec![],
+            tags: vec![],
+            suggestions: vec![],
+            filed_reason: None,
+            notes_preview: None,
+            has_notes: false,
+            has_transcript: false,
+            reply_text: None,
+            command_steps: None,
+        };
+
+        let items = vec![
+            make_meeting(
+                "m-acme",
+                Person {
+                    name: Some("Alex".into()),
+                    email: Some("alex@acme.com".into()),
+                },
+            ),
+            make_meeting(
+                "m-name-only",
+                Person {
+                    name: Some("Alex".into()),
+                    email: None,
+                },
+            ),
+            make_meeting(
+                "m-other",
+                Person {
+                    name: Some("Alex".into()),
+                    email: Some("alex@other.com".into()),
+                },
+            ),
+        ];
+
+        let ctx = OrgGraphContext::load_from_store(&store).unwrap();
+        let sb = SidebarOrderSnapshot::default();
+        let hidden = HashSet::new();
+        let people = aggregate_people_with_context(
+            &items,
+            None,
+            None,
+            sb.sort.people,
+            &sb.custom_order.people,
+            &hidden,
+            None,
+            &ctx,
+        );
+        assert_eq!(people.len(), 2);
+        let acme = people.iter().find(|p| p.key == "alex@acme.com").unwrap();
+        assert_eq!(acme.count, 2);
+        let other = people.iter().find(|p| p.key == "alex@other.com").unwrap();
+        assert_eq!(other.count, 1);
     }
 }

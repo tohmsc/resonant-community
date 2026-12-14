@@ -41,7 +41,7 @@ const SECTIONS: { title: string; sub: string; frames: Frame[] }[] = [
       { id: "mp-rec", label: "Side panel · recording", tag: "light", w: 1200, h: 760, q: "theme=light&live=recording" },
       { id: "mp-proc", label: "Side panel · writing up", tag: "dark", w: 1200, h: 760, q: "theme=dark&live=processing" },
       { id: "dock", label: "Floating pill", tag: "light", w: 264, h: 44, q: "theme=light&view=companion&mode=dock&live=recording" },
-      { id: "detect", label: "Meeting detected", tag: "light", w: 340, h: 96, q: "theme=light&view=companion&mode=detect&live=detecting" },
+      { id: "detect", label: "Meeting detected", tag: "light", w: 200, h: 244, q: "theme=light&view=companion&mode=detect&live=detecting" },
       { id: "float-panel", label: "Controls popover", tag: "dark", w: 280, h: 220, q: "theme=dark&view=companion&mode=panel&live=recording" },
     ],
   },

@@ -16,12 +16,13 @@ use windows::Win32::Media::Audio::{
     eConsole, eRender,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_MEDIA_PLAY_PAUSE,
 };
-use windows::core::{GUID, HRESULT, Interface};
+use windows::core::{GUID, HRESULT, Interface, PWSTR};
 
 use crate::audio::ComGuard;
 
@@ -423,60 +424,154 @@ fn with_render_sessions<T>(
     result
 }
 
-/// Enumerates process IDs owning active WASAPI audio sessions on the default console or
-/// communications endpoint for `flow` (`eCapture` or `eRender`), excluding this process.
-pub fn active_audio_session_pids(flow: EDataFlow) -> Result<std::collections::HashSet<u32>> {
+/// Stable identifier tuple `(capture_console, capture_comms, render_console, render_comms)`
+/// of the current default Windows audio endpoints, used to distinguish headset/Bluetooth
+/// switches from an intentional call end.
+pub type AudioEndpointFingerprint = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// Combined snapshot from a single COM/WASAPI pass over default capture/render endpoints.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AudioSessionEndpointProbe {
+    pub capture_pids: Option<std::collections::HashSet<u32>>,
+    pub render_pids: Option<std::collections::HashSet<u32>>,
+    pub endpoint_fingerprint: Option<AudioEndpointFingerprint>,
+}
+
+fn collect_active_session_pids(
+    device: &IMMDevice,
+    my_pid: u32,
+    pids: &mut std::collections::HashSet<u32>,
+) {
+    let Ok(manager) = activate_device_interface::<IAudioSessionManager2>(device) else {
+        return;
+    };
+    let Ok(session_enum) = (unsafe { manager.GetSessionEnumerator() }) else {
+        return;
+    };
+    let count = unsafe { session_enum.GetCount() }.unwrap_or(0);
+    for idx in 0..count {
+        let Ok(ctrl) = (unsafe { session_enum.GetSession(idx) }) else {
+            continue;
+        };
+        let state = unsafe { ctrl.GetState() }.ok();
+        if state != Some(AudioSessionStateActive) {
+            continue;
+        }
+        let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+            continue;
+        };
+        if let Ok(pid) = unsafe { ctrl2.GetProcessId() } {
+            if pid != 0 && pid != my_pid {
+                pids.insert(pid);
+            }
+        }
+    }
+}
+
+fn inspect_flow_endpoints_and_pids(
+    enumerator: &IMMDeviceEnumerator,
+    flow: EDataFlow,
+    my_pid: u32,
+    need_pids: bool,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<std::collections::HashSet<u32>>,
+) {
+    let console_dev = unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }.ok();
+    let comms_dev = unsafe { enumerator.GetDefaultAudioEndpoint(flow, eCommunications) }.ok();
+    let console_id = console_dev
+        .as_ref()
+        .and_then(|dev| unsafe { device_id_string(dev) });
+    let comms_id = comms_dev
+        .as_ref()
+        .and_then(|dev| unsafe { device_id_string(dev) });
+
+    if !need_pids || (console_dev.is_none() && comms_dev.is_none()) {
+        return (console_id, comms_id, None);
+    }
+
+    let mut pids = std::collections::HashSet::new();
+    if let Some(dev) = console_dev.as_ref() {
+        collect_active_session_pids(dev, my_pid, &mut pids);
+    }
+    let same_endpoint = console_id.is_some() && console_id == comms_id;
+    if !same_endpoint {
+        if let Some(dev) = comms_dev.as_ref() {
+            collect_active_session_pids(dev, my_pid, &mut pids);
+        }
+    }
+    (console_id, comms_id, Some(pids))
+}
+
+/// Inspects active WASAPI session PIDs and/or default endpoint IDs in a single COM pass,
+/// deduplicating session enumeration when Console and Communications point to the same device.
+pub fn inspect_audio_sessions_and_endpoints(
+    need_capture_pids: bool,
+    need_render_pids: bool,
+    need_fingerprint: bool,
+) -> AudioSessionEndpointProbe {
+    if !need_capture_pids && !need_render_pids && !need_fingerprint {
+        return AudioSessionEndpointProbe::default();
+    }
+
     let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let should_uninit = hr.is_ok();
     let my_pid = std::process::id();
 
-    let result = (|| -> Result<std::collections::HashSet<u32>> {
+    let result = (|| -> Option<AudioSessionEndpointProbe> {
         let enumerator: IMMDeviceEnumerator =
-            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
-                .map_err(|e| anyhow!("CoCreateInstance(MMDeviceEnumerator): {e}"))?;
-        let mut pids = std::collections::HashSet::new();
-        let mut saw_device = false;
-        for role in [eConsole, eCommunications] {
-            let Ok(device) = (unsafe { enumerator.GetDefaultAudioEndpoint(flow, role) }) else {
-                continue;
-            };
-            saw_device = true;
-            let Ok(manager) = activate_device_interface::<IAudioSessionManager2>(&device) else {
-                continue;
-            };
-            let Ok(session_enum) = (unsafe { manager.GetSessionEnumerator() }) else {
-                continue;
-            };
-            let count = unsafe { session_enum.GetCount() }.unwrap_or(0);
-            for idx in 0..count {
-                let Ok(ctrl) = (unsafe { session_enum.GetSession(idx) }) else {
-                    continue;
-                };
-                let state = unsafe { ctrl.GetState() }.ok();
-                if state != Some(AudioSessionStateActive) {
-                    continue;
-                }
-                let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
-                    continue;
-                };
-                if let Ok(pid) = unsafe { ctrl2.GetProcessId() } {
-                    if pid != 0 && pid != my_pid {
-                        pids.insert(pid);
-                    }
-                }
-            }
-        }
-        if !saw_device {
-            return Err(anyhow!("No default audio endpoint for flow {}", flow.0));
-        }
-        Ok(pids)
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?;
+
+        let (cap_console, cap_comms, capture_pids) = if need_capture_pids || need_fingerprint {
+            inspect_flow_endpoints_and_pids(&enumerator, eCapture, my_pid, need_capture_pids)
+        } else {
+            (None, None, None)
+        };
+
+        let (ren_console, ren_comms, render_pids) = if need_render_pids || need_fingerprint {
+            inspect_flow_endpoints_and_pids(&enumerator, eRender, my_pid, need_render_pids)
+        } else {
+            (None, None, None)
+        };
+
+        let endpoint_fingerprint = if need_fingerprint {
+            Some((cap_console, cap_comms, ren_console, ren_comms))
+        } else {
+            None
+        };
+
+        Some(AudioSessionEndpointProbe {
+            capture_pids,
+            render_pids,
+            endpoint_fingerprint,
+        })
     })();
 
     if should_uninit {
         unsafe { CoUninitialize() };
     }
 
-    result
+    result.unwrap_or_default()
+}
+
+/// Enumerates process IDs owning active WASAPI audio sessions on the default console or
+/// communications endpoint for `flow` (`eCapture` or `eRender`), excluding this process.
+pub fn active_audio_session_pids(flow: EDataFlow) -> Result<std::collections::HashSet<u32>> {
+    let probe = inspect_audio_sessions_and_endpoints(flow == eCapture, flow == eRender, false);
+    let pids = if flow == eCapture {
+        probe.capture_pids
+    } else if flow == eRender {
+        probe.render_pids
+    } else {
+        None
+    };
+    pids.ok_or_else(|| anyhow!("No default audio endpoint for flow {}", flow.0))
 }
 
 /// Returns `(active_capture_pids, active_render_pids)` across default Windows audio endpoints.
@@ -485,10 +580,30 @@ pub fn active_capture_and_render_pids(
     Option<std::collections::HashSet<u32>>,
     Option<std::collections::HashSet<u32>>,
 ) {
-    (
-        active_audio_session_pids(eCapture).ok(),
-        active_audio_session_pids(eRender).ok(),
-    )
+    let probe = inspect_audio_sessions_and_endpoints(true, true, false);
+    (probe.capture_pids, probe.render_pids)
+}
+
+unsafe fn device_id_string(device: &IMMDevice) -> Option<String> {
+    let raw: PWSTR = unsafe { device.GetId() }.ok()?;
+    if raw.0.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *raw.0.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(raw.0, len);
+        let id = String::from_utf16_lossy(slice);
+        CoTaskMemFree(Some(raw.0.cast()));
+        Some(id)
+    }
+}
+
+/// Returns the current default capture/render endpoint IDs across Console and Communications roles.
+pub fn default_audio_endpoint_fingerprint() -> Option<AudioEndpointFingerprint> {
+    inspect_audio_sessions_and_endpoints(false, false, true).endpoint_fingerprint
 }
 
 /// Calls `IMMDevice::Activate(iid, CLSCTX_ALL, NULL, &out)` directly via COM vtable slot 3

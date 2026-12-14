@@ -18,6 +18,9 @@ use crate::ai::{
 use crate::analytics::{build_props, AnalyticsManager, AnalyticsSanitizer};
 use crate::api::http_server::{start_local_api_server, LocalApiConfig, LocalApiHandle};
 use crate::api::mcp_manager::MCPManager;
+use crate::api::mcp_tunnel::{
+    RemoteMCPManager, RemoteMCPMode, RemoteMCPStatusDTO, RemoteMCPSyncConfig,
+};
 use crate::archive::ArchiveWriter;
 use crate::audio::{
     enumerate_capture_devices, play_cue, resolve_microphone_routing, toggle_media_play_pause,
@@ -38,12 +41,21 @@ use crate::db::{
 };
 use crate::importers::AudioFormat;
 use crate::meetings::{
-    detect_running_meeting, inspect_tracked_app_audio_activity, parse_transcript_markdown,
-    AskCitation, AskResult, CalendarProvider, CompanionMode, CompanionState, ExtractedActionItem,
-    LocalMeetingNoteSynthesizer, LocalMeetingQAEngine, MeetingAskRecipe, MeetingAskTemplateStore,
-    MeetingPhase, MeetingQAContext, MeetingRecorderState, MeetingSummaryStyle, MeetingTemplate,
-    MeetingTemplateStore, MeetingTranscriptLine, MicSummary, SynthesizedNotes,
-    TrackedAppAudioActivity, WebhookDispatcher,
+    assess_transcript_closure, call_identity_key, decide_windows_meeting_entry,
+    detect_running_meeting,
+    inspect_tracked_app_audio_and_endpoints, inspect_tracked_app_mic_activity,
+    inspect_two_apps_mic_activity, match_calendar_event, merge_continued_transcript,
+    merge_stereo_wav_segments, parse_transcript_markdown, parse_utc,
+    should_handoff_windows_call, windows_meeting_poll_interval,
+    AskCitation, AskResult, CalendarProvider, CompanionMode, CompanionState, ContinuableMeetingDTO,
+    ContinuationCandidate, ContinuationTarget, ExtractedActionItem, InterruptedMeetingMarkerStore,
+    LocalMeetingNoteSynthesizer, LocalMeetingQAEngine, MatchStrength, MeetingAskRecipe,
+    MeetingAskTemplateStore, MeetingContinuationMatcher, MeetingContinuationSeed, MeetingPhase,
+    MeetingQAContext, MeetingRecorderState, MeetingSummaryStyle, MeetingTemplate,
+    MeetingTemplateStore, MeetingTranscriptLine, MicSummary, PendingMeetingRetry, SynthesizedNotes,
+    WebhookDispatcher, WinEventWakeup, WindowsMeetingEntryAction,
+    WindowsMeetingEntryInput, WindowsNetworkDropMonitor, INTERRUPTED_WINDOW_SECS, MEETING_POLL_FAST,
+    MEETING_POLL_IDLE, NETWORK_DROP_HOLD_WINDOW, RECENT_CONTINUABLE_MAX_AGE_SECS,
 };
 use crate::memory::{MemoryIndexManager, MemoryStatusDTO};
 use crate::models::{
@@ -67,7 +79,8 @@ use crate::text_processing::{
 };
 use crate::ui::tray::TrayVisualState;
 use crate::win32::context::{
-    active_caret_point, active_window_rect, capture_active_window_context, ActiveWindowContext,
+    active_caret_point, active_window_rect, capture_active_window_context, capture_trigger_target,
+    trigger_target_matches, ActiveWindowContext, TriggerTarget,
     AmbientCollectorHandle, IndicatorPoint, IndicatorRect,
 };
 use crate::win32::hotkeys::{
@@ -81,6 +94,7 @@ use crate::win32::shell::send_windows_toast;
 pub const SECRET_BYOK_API_KEY: &str = "aiByokApiKey";
 pub const SECRET_LOCAL_AI_API_KEY: &str = "localAiApiKey";
 pub const SECRET_CONVEX_TOKEN: &str = "convexAuthToken";
+pub const SECRET_REMOTE_MCP_CF_TOKEN: &str = "communityRemoteMcpCloudflareToken";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Surface {
@@ -104,6 +118,19 @@ pub struct IndicatorMicOption {
     pub is_default: bool,
 }
 
+/// One row of the Glass Pill's model menu.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndicatorModelOption {
+    pub id: String,
+    pub name: String,
+    pub maker: String,
+    pub is_active: bool,
+    pub is_downloaded: bool,
+    pub size_label: String,
+    pub status_text: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct IndicatorModelTransferState {
@@ -116,6 +143,32 @@ pub struct IndicatorModelTransferState {
     pub is_loading: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct PasteRecoveryState {
+    pub text: String,
+    pub reason: String,
+    pub copied: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IndicatorPasteRecovery {
+    pub reason: String,
+    pub snippet: String,
+    pub copied: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct IndicatorModelStatus {
+    pub kind: String,
+    pub model_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_model_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IndicatorVisualState {
@@ -125,6 +178,8 @@ pub struct IndicatorVisualState {
     pub level: f64,
     pub hue: f64,
     pub bottom_pill_layout: String,
+    /// Who made the active speech model: the Glass Pill shows their mark.
+    pub model_maker: String,
     pub glass_orb_size: String,
     pub glass_orb_tint: String,
     pub glass_orb_opacity: f64,
@@ -186,6 +241,9 @@ pub struct IndicatorVisualState {
     pub mic_selection: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub available_mics: Option<Vec<IndicatorMicOption>>,
+    /// A microphone was picked that this recording is not using; the next one will.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mic_pending: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub word_learn_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -195,7 +253,31 @@ pub struct IndicatorVisualState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notch_idle_visible: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottom_pill_position_x: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottom_pill_position_y: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pill_menu_below: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glass_circle_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glass_circle_hide_when_idle: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glass_circle_position_x: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub glass_circle_position_y: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_model_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_model_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available_models: Option<Vec<IndicatorModelOption>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model_transfer: Option<IndicatorModelTransferState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paste_recovery: Option<IndicatorPasteRecovery>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_status: Option<IndicatorModelStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command_agent_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -212,6 +294,14 @@ pub struct IndicatorVisualState {
     pub command_item_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command_run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runaway_warning_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice_detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice_saved: Option<bool>,
 }
 
 impl Default for IndicatorVisualState {
@@ -222,7 +312,8 @@ impl Default for IndicatorVisualState {
             state: "idle".to_string(),
             level: 0.0,
             hue: 0.60,
-            bottom_pill_layout: "classic".to_string(),
+            bottom_pill_layout: "glass".to_string(),
+            model_maker: String::new(),
             glass_orb_size: "medium".to_string(),
             glass_orb_tint: "clear".to_string(),
             glass_orb_opacity: 0.88,
@@ -256,11 +347,24 @@ impl Default for IndicatorVisualState {
             mic_unavailable_name: None,
             mic_selection: None,
             available_mics: None,
+            mic_pending: None,
             word_learn_kind: None,
             word_learn_duration_ms: None,
             paste_hint_kind: None,
             notch_idle_visible: None,
+            bottom_pill_position_x: None,
+            bottom_pill_position_y: None,
+            pill_menu_below: None,
+            glass_circle_enabled: None,
+            glass_circle_hide_when_idle: None,
+            glass_circle_position_x: None,
+            glass_circle_position_y: None,
+            active_model_id: None,
+            active_model_name: None,
+            available_models: None,
             model_transfer: None,
+            paste_recovery: None,
+            model_status: None,
             command_agent_name: None,
             command_agent_preset: None,
             command_step_note: None,
@@ -269,6 +373,10 @@ impl Default for IndicatorVisualState {
             command_reply_is_long: None,
             command_item_id: None,
             command_run_id: None,
+            runaway_warning_hint: None,
+            notice_title: None,
+            notice_detail: None,
+            notice_saved: None,
         }
     }
 }
@@ -283,6 +391,8 @@ pub enum HostEvent {
     },
     SyncGeneration(u64),
     IndicatorUpdate(IndicatorVisualState),
+    IndicatorModels(Vec<IndicatorModelOption>),
+    CloseIndicatorMenu,
     TrayState(TrayVisualState),
     RefreshTrayMenu,
     RefreshIndicator,
@@ -352,6 +462,34 @@ impl DownloadTrackingState {
             }
         }
         attempt_id
+    }
+
+    /// Drops what a load nobody waits for any more left on `model_id`: its place as the loading
+    /// model, and its error. Returns whether anything changed.
+    fn forget_abandoned_load(&mut self, model_id: &str, is_active: impl Fn(u64) -> bool) -> bool {
+        let is_loading = self
+            .dictation_loading
+            .as_ref()
+            .is_some_and(|(cur, _)| cur == model_id);
+        if self.dictation_active.contains_key(model_id)
+            || (is_loading && self.dictation_loading_attempt.is_some_and(is_active))
+        {
+            return false;
+        }
+        let mut changed = is_loading;
+        if is_loading {
+            self.dictation_loading = None;
+            self.dictation_loading_attempt = None;
+            self.dictation_source.remove(model_id);
+        }
+        if let Some(st) = self.dictation_status.get_mut(model_id) {
+            changed |= st.error.take().is_some();
+            if st.status_text.as_deref() == Some(onboarding_gate::LOADING_MODEL_STATUS) {
+                st.status_text = None;
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn set_dictation_loading_state(
@@ -440,6 +578,20 @@ enum SpawnPreloadPlan {
     Failed(String),
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct StopDictationOptions {
+    pub expected_session_id: Option<String>,
+    pub suppress_auto_paste: bool,
+    pub suppress_selection_transform: bool,
+    pub suppress_done_indicator: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct StopDictationOutcome {
+    pub payload: Value,
+    pub saved_to_history: bool,
+}
+
 pub struct DictationRuntimeState {
     pub phase: String, // "idle" | "starting" | "recording" | "transcribing" | "error"
     pub is_recording: bool,
@@ -453,12 +605,85 @@ pub struct DictationRuntimeState {
     pub mic_fallback: bool,
     pub mic_unavailable_name: Option<String>,
     pub available_mics: Vec<IndicatorMicOption>,
+    pub mic_pending: bool,
+    /// The speech model this recording started with, kept as the fallback if another is
+    /// picked before it ends.
+    pub model_id: Option<String>,
     pub session: Option<AudioCaptureSession>,
     pub ducker: Option<SystemAudioDucker>,
     pub target_context: Option<ActiveWindowContext>,
     pub target_caret: Option<IndicatorPoint>,
     pub target_window_rect: Option<IndicatorRect>,
+    /// Window and field focused at trigger press; auto-send only presses Enter there.
+    pub trigger_target: Option<TriggerTarget>,
+    /// [`RunawayGuardRuntime::lifecycle_epoch`] when this recording began.
+    ///
+    /// [`RunawayGuardRuntime::lifecycle_epoch`]: crate::runaway_guard::RunawayGuardRuntime::lifecycle_epoch
+    pub lifecycle_epoch: u64,
     pub last_live_text: Option<String>,
+}
+
+/// Whether `picked` is a different microphone from `live`, each an `(id, name)`.
+fn is_other_microphone(
+    live: (Option<&str>, Option<&str>),
+    picked: (Option<&str>, Option<&str>),
+) -> bool {
+    match (live.0.filter(|id| !id.is_empty()), picked.0) {
+        (Some(live_id), Some(picked_id)) => live_id != picked_id,
+        _ => live.1 != picked.1,
+    }
+}
+
+impl DictationRuntimeState {
+    /// A running capture keeps its device, so the pill goes on naming that one and says the
+    /// pick is for the next recording.
+    fn apply_microphone_pick(
+        &mut self,
+        routing: crate::audio::MicrophoneRoutingResult,
+        available: Vec<IndicatorMicOption>,
+    ) {
+        self.available_mics = available;
+        if self.is_recording {
+            // Two endpoints can share a name, so go by id whenever both are known.
+            let live_id = self.session.as_ref().map(|s| s.device_id());
+            let picked_id = routing.resolved_device.as_ref().map(|d| d.id.as_str());
+            self.mic_pending = is_other_microphone(
+                (live_id.as_deref(), self.active_mic_name.as_deref()),
+                (picked_id, routing.resolved_device_name.as_deref()),
+            );
+            return;
+        }
+        self.mic_fallback = routing.is_fallback;
+        self.mic_unavailable_name = routing.unavailable_name;
+        if routing.resolved_device_name.is_some() {
+            self.active_mic_name = routing.resolved_device_name;
+        }
+    }
+
+    pub(crate) fn detach_active_for_cancel(
+        &mut self,
+    ) -> (
+        u64,
+        Option<String>,
+        Option<AudioCaptureSession>,
+        Option<SystemAudioDucker>,
+    ) {
+        self.is_recording = false;
+        self.locked = false;
+        self.phase = "idle".to_string();
+        let sid = self.session_id.take();
+        self.started_at_iso = None;
+        self.started_instant = None;
+        self.target_context = None;
+        self.target_caret = None;
+        self.target_window_rect = None;
+        self.trigger_target = None;
+        let sess = self.session.take();
+        if let Some(ref s) = sess {
+            s.signal_stop();
+        }
+        (self.capture_generation, sid, sess, self.ducker.take())
+    }
 }
 
 impl Default for DictationRuntimeState {
@@ -476,11 +701,15 @@ impl Default for DictationRuntimeState {
             mic_fallback: false,
             mic_unavailable_name: None,
             available_mics: Vec::new(),
+            mic_pending: false,
+            model_id: None,
             session: None,
             ducker: None,
             target_context: None,
             target_caret: None,
             target_window_rect: None,
+            trigger_target: None,
+            lifecycle_epoch: 0,
             last_live_text: None,
         }
     }
@@ -704,6 +933,41 @@ pub mod indicator_policy {
         has_loaded_local_model || active_model_loaded || has_user_triggered_overlay
     }
 
+    /// Determines whether the indicator overlay window should be shown on Windows,
+    /// including optional Glass Circle beta mode overrides.
+    #[allow(clippy::too_many_arguments)]
+    pub fn should_show_indicator_with_options(
+        kind: &str,
+        state: &str,
+        style: &str,
+        notch_hidden: bool,
+        notch_idle_visible: bool,
+        overlay_ready: bool,
+        has_model_transfer: bool,
+        glass_circle_enabled: bool,
+        glass_circle_hide_when_idle: bool,
+    ) -> bool {
+        match kind {
+            "hidden" => false,
+            "meeting" | "wordLearn" | "pasteHint" | "commandReply" | "notice" => true,
+            _ => {
+                if state != "idle" {
+                    return true;
+                }
+                if has_model_transfer {
+                    return glass_circle_enabled || !(style == "notch" && notch_hidden);
+                }
+                if !overlay_ready || notch_hidden {
+                    return false;
+                }
+                if glass_circle_enabled {
+                    return !glass_circle_hide_when_idle;
+                }
+                style == "glassOrb" || (style == "bottomPill" && notch_idle_visible)
+            }
+        }
+    }
+
     /// Determines whether the indicator overlay window should be shown on Windows.
     /// Active states and transient cards always show; idle overlays wait until
     /// `overlay_ready` unless an active model transfer is in progress.
@@ -716,22 +980,36 @@ pub mod indicator_policy {
         overlay_ready: bool,
         has_model_transfer: bool,
     ) -> bool {
-        match kind {
-            "hidden" => false,
-            "meeting" | "wordLearn" | "pasteHint" | "commandReply" => true,
-            _ => {
-                if state != "idle" {
-                    return true;
-                }
-                if has_model_transfer {
-                    return !(style == "notch" && notch_hidden);
-                }
-                if !overlay_ready || notch_hidden {
-                    return false;
-                }
-                style == "glassOrb" || (style == "bottomPill" && notch_idle_visible)
+        should_show_indicator_with_options(
+            kind,
+            state,
+            style,
+            notch_hidden,
+            notch_idle_visible,
+            overlay_ready,
+            has_model_transfer,
+            false,
+            false,
+        )
+    }
+
+    /// Which models to try on a recording that just ended, best first. A model picked while it
+    /// ran is used if it is ready by now. Otherwise the recording keeps the one it started with.
+    pub fn models_for_finished_recording(
+        selected: &str,
+        started_with: Option<&str>,
+        selected_is_loaded: bool,
+        is_downloaded: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
+        let original = started_with.unwrap_or(selected);
+        let order = if selected_is_loaded { [selected, original] } else { [original, selected] };
+        let mut out: Vec<String> = Vec::new();
+        for id in order {
+            if is_downloaded(id) && !out.iter().any(|seen| seen == id) {
+                out.push(id.to_string());
             }
         }
+        out
     }
 
     /// Guards delayed transient auto-dismiss timers against dismissing newer
@@ -940,6 +1218,37 @@ pub struct CliTranscriptionReport {
     pub saved_id: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+enum ScreenWorkerGate {
+    Active(crate::settings::PersistedSettings),
+    Paused,
+    Stop,
+}
+
+#[derive(Clone, Copy)]
+enum ScreenCaptureGuard<'a> {
+    Auto {
+        session_id: &'a str,
+        stop_flag: &'a AtomicBool,
+    },
+    Manual {
+        session_id: &'a str,
+    },
+}
+
+fn mode_allows_screen_capture(
+    mode_wire: &str,
+    cue: &crate::meetings::screen_context::ScreenShareCue,
+) -> bool {
+    use crate::meetings::screen_context::ScreenContextMode;
+    match ScreenContextMode::from_wire(mode_wire) {
+        ScreenContextMode::Manual => false,
+        ScreenContextMode::RemoteOnly => cue.is_sharing && !cue.is_local_share,
+        ScreenContextMode::AutoShare => cue.is_sharing,
+        ScreenContextMode::CallWindow => true,
+    }
+}
+
 pub struct AppState {
     pub paths: AppPaths,
     pub settings: SettingsManager,
@@ -956,6 +1265,7 @@ pub struct AppState {
     pub active_command_run: Mutex<Option<ActiveCommandRunState>>,
     pub last_command_reply: Mutex<Option<(String, String)>>,
     pub mcp_manager: MCPManager,
+    pub remote_mcp: Arc<RemoteMCPManager>,
     pub convex: ConvexClient,
     pub local_api: Mutex<Option<LocalApiHandle>>,
 
@@ -965,6 +1275,8 @@ pub struct AppState {
     pub voice_enrollment: VoiceEnrollmentManager,
     pub mic_monitor: Mutex<MicLevelMonitor>,
     pub hotkey_handle: Mutex<Option<HotkeyListenerHandle>>,
+    /// The pointer or focus is on a problem the Glass Pill is showing.
+    pub indicator_in_use: AtomicBool,
     pub ambient_handle: Mutex<Option<AmbientCollectorHandle>>,
     pub stt_lock: Mutex<()>,
 
@@ -973,6 +1285,7 @@ pub struct AppState {
     pub dictation: Mutex<DictationRuntimeState>,
     pub meeting: Mutex<MeetingRecorderState>,
     pub meeting_loopback: Mutex<Option<MeetingLoopbackSession>>,
+    pub meeting_screen_stop: Mutex<Option<(String, Arc<AtomicBool>, Arc<tokio::sync::Notify>)>>,
     pub auto_stop_shadow: Mutex<WindowsAutoStopShadowTracker>,
     pub companion: Mutex<CompanionState>,
     pub onboarding: Mutex<OnboardingRuntimeState>,
@@ -980,6 +1293,9 @@ pub struct AppState {
     pub auth_lifecycle: Mutex<AuthLifecycleState>,
     pub auth_pending_email: Mutex<Option<String>>,
     pub dismissed_meeting_keys: Mutex<Vec<String>>,
+    pub last_auto_stopped_meeting_id: Mutex<Option<String>>,
+    pub app_terminating: AtomicBool,
+    pub last_note_autosave_at: Mutex<Option<Instant>>,
     pub voice_enroll_push_running: AtomicBool,
     pub has_loaded_local_model: AtomicBool,
     pub has_user_triggered_overlay: AtomicBool,
@@ -987,13 +1303,42 @@ pub struct AppState {
     pub pending_main_route: Mutex<Option<Value>>,
     pub indicator_epoch: AtomicU64,
     pub indicator_showing_transient: AtomicBool,
+    pub paste_recovery: Mutex<Option<PasteRecoveryState>>,
+    pub has_any_dictation: AtomicBool,
+    pub runaway_guard: crate::runaway_guard::RunawayGuardRuntime,
+    pub person_merges: crate::person_merges::PersonMergeCoordinator,
 
     pub analytics: Arc<AnalyticsManager>,
     pub tokio_rt: tokio::runtime::Handle,
 }
 
+struct PreparedScreenCandidate {
+    analysis: crate::meetings::screen_context::ScreenFrameAnalysis,
+    visual_summary: Option<String>,
+    thumb_bytes: Option<Vec<u8>>,
+}
+
+fn vision_prompt_for_scene(
+    window_title: &str,
+    presenter: Option<&str>,
+    kind: crate::meetings::screen_context::ScreenSceneKind,
+    ocr_text: &str,
+) -> (String, String) {
+    let sys = "You analyze shared meeting screens. Respond ONLY with a compact JSON object having keys: visualSummary (string, 1-2 sentences explaining charts/diagrams/UI/code shown without repeating chrome buttons), kind (one of: slide, code, document, spreadsheet, diagram, dashboard, browser, terminal, screen), and keyPoints (array of up to 4 concise concrete bullet strings). No markdown fences."
+        .to_string();
+    let ocr_excerpt: String = ocr_text.chars().take(1200).collect();
+    let prompt = format!(
+        "Window: {window_title}\nPresenter: {}\nInitial classification: {}\nExtracted OCR text:\n{}",
+        presenter.unwrap_or("Unknown"),
+        kind.display_label(),
+        ocr_excerpt
+    );
+    (sys, prompt)
+}
+
 struct FinalizableMeetingJob {
     id: String,
+    screen_scenes: Vec<crate::meetings::screen_context::MeetingScreenScene>,
     title: String,
     app_name: Option<String>,
     started_at: String,
@@ -1003,6 +1348,14 @@ struct FinalizableMeetingJob {
     bookmarks_vec: Vec<crate::meetings::MeetingBookmark>,
     event_id: Option<String>,
     detect_url: Option<String>,
+    scheduled_start: Option<String>,
+    scheduled_end: Option<String>,
+    organizer: Option<String>,
+    calendar_name: Option<String>,
+    location: Option<String>,
+    people: Vec<Person>,
+    continuation_seed: Option<MeetingContinuationSeed>,
+    auto_stopped: bool,
     retry_mixed: Option<Vec<f32>>,
     retry_wav: Option<std::path::PathBuf>,
     loopback: Option<MeetingLoopbackSession>,
@@ -1014,7 +1367,9 @@ pub const WINDOWS_EXTENDED_SILENCE_SECS: f64 = 900.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowsAutoStopSource {
     WindowGone,
+    WindowGoneFarewell,
     TrackedAppAudioEnded,
+    TrackedAppAudioEndedFarewell,
     ExtendedSilence,
 }
 
@@ -1022,7 +1377,9 @@ impl WindowsAutoStopSource {
     pub fn reason_str(self) -> &'static str {
         match self {
             Self::WindowGone => "window_gone",
+            Self::WindowGoneFarewell => "window_gone_farewell",
             Self::TrackedAppAudioEnded => "tracked_app_audio_ended",
+            Self::TrackedAppAudioEndedFarewell => "tracked_app_audio_ended_farewell",
             Self::ExtendedSilence => "extended_silence",
         }
     }
@@ -1030,9 +1387,54 @@ impl WindowsAutoStopSource {
     pub fn countdown_secs(self) -> i64 {
         match self {
             Self::WindowGone => 15,
+            Self::WindowGoneFarewell => 2,
             Self::TrackedAppAudioEnded => 30,
+            Self::TrackedAppAudioEndedFarewell => 5,
             Self::ExtendedSilence => 60,
         }
+    }
+
+    pub fn downgrade_for_reconnecting_hold(self) -> Self {
+        match self {
+            Self::WindowGoneFarewell => Self::WindowGone,
+            Self::TrackedAppAudioEndedFarewell => Self::TrackedAppAudioEnded,
+            other => other,
+        }
+    }
+
+    pub fn effective_countdown_secs(
+        self,
+        smart_auto_stop_enabled: bool,
+        has_glitch_veto: bool,
+        recent_network_drop: bool,
+    ) -> i64 {
+        let base = self.countdown_secs();
+        if smart_auto_stop_enabled && (has_glitch_veto || recent_network_drop) {
+            base.max(60)
+        } else {
+            base
+        }
+    }
+}
+
+/// Upgrades an already-armed auto-stop to a 60s reconnecting hold when a glitch veto
+/// or recent network drop arrives mid-countdown, downgrading accelerated farewell reasons.
+pub fn reconnecting_hold_upgrade(
+    pending_source: WindowsAutoStopSource,
+    pending_started_utc: chrono::DateTime<Utc>,
+    existing_deadline: chrono::DateTime<Utc>,
+    smart_auto_stop_enabled: bool,
+    has_glitch_veto: bool,
+    recent_network_drop: bool,
+    already_applied: bool,
+) -> Option<(WindowsAutoStopSource, chrono::DateTime<Utc>)> {
+    if smart_auto_stop_enabled && (has_glitch_veto || recent_network_drop) && !already_applied {
+        let downgraded = pending_source.downgrade_for_reconnecting_hold();
+        let held_deadline =
+            (pending_started_utc + chrono::Duration::seconds(60)).max(existing_deadline);
+        Some((downgraded, held_deadline))
+    } else {
+        None
     }
 }
 
@@ -1041,7 +1443,9 @@ pub enum WindowsAutoStopDecision {
     NoChange,
     ClearPending,
     ArmWindowGone,
+    ArmWindowGoneFarewell,
     ArmTrackedAppAudioEnded,
+    ArmTrackedAppAudioEndedFarewell,
     ArmExtendedSilence,
     TriggerStop,
 }
@@ -1063,6 +1467,10 @@ pub struct WindowsAutoStopInput {
     pub mic_silent_secs: f64,
     pub any_audio_silent_secs: f64,
     pub elapsed_secs: f64,
+    pub recent_audio_device_switch: bool,
+    pub recent_network_drop: bool,
+    pub has_mutual_farewell: bool,
+    pub has_glitch_veto: bool,
 }
 
 pub fn evaluate_windows_auto_stop_v2(input: WindowsAutoStopInput) -> WindowsAutoStopDecision {
@@ -1099,11 +1507,25 @@ pub fn evaluate_windows_auto_stop_v2(input: WindowsAutoStopInput) -> WindowsAuto
                     || input.any_audio_silent_secs < 5.0
                     || (input.smart_auto_stop_enabled && input.tracked_app_mic_active == Some(true))
             }
+            WindowsAutoStopSource::WindowGoneFarewell => {
+                input.app_detected
+                    || input.tracked_app_mic_active == Some(true)
+                    || input.tracked_app_output_active == Some(true)
+                    || input.mic_silent_secs < 1.5
+            }
             WindowsAutoStopSource::TrackedAppAudioEnded => {
                 input.app_detected
                     || input.tracked_app_mic_active == Some(true)
                     || input.tracked_app_output_active == Some(true)
                     || input.mic_silent_secs < 5.0
+                    || (input.smart_auto_stop_enabled && input.recent_audio_device_switch)
+            }
+            WindowsAutoStopSource::TrackedAppAudioEndedFarewell => {
+                input.app_detected
+                    || input.tracked_app_mic_active == Some(true)
+                    || input.tracked_app_output_active == Some(true)
+                    || input.mic_silent_secs < 2.0
+                    || (input.smart_auto_stop_enabled && input.recent_audio_device_switch)
             }
             WindowsAutoStopSource::ExtendedSilence => {
                 if input.smart_auto_stop_enabled
@@ -1126,14 +1548,42 @@ pub fn evaluate_windows_auto_stop_v2(input: WindowsAutoStopInput) -> WindowsAuto
         return WindowsAutoStopDecision::NoChange;
     }
 
+    if input.smart_auto_stop_enabled && input.recent_audio_device_switch {
+        return WindowsAutoStopDecision::NoChange;
+    }
+
+    let reconnecting_hold = input.has_glitch_veto || input.recent_network_drop;
+
     if input.smart_auto_stop_enabled
         && input.has_tracked_app
         && !input.app_detected
         && input.tracked_app_mic_active == Some(false)
         && input.tracked_app_output_active == Some(false)
-        && input.mic_silent_secs >= 30.0
     {
-        return WindowsAutoStopDecision::ArmTrackedAppAudioEnded;
+        if input.has_mutual_farewell && !reconnecting_hold {
+            if input.any_audio_silent_secs >= 2.0 && input.mic_silent_secs >= 2.0 {
+                return WindowsAutoStopDecision::ArmWindowGoneFarewell;
+            }
+            if input.mic_silent_secs >= 3.0 {
+                return WindowsAutoStopDecision::ArmTrackedAppAudioEndedFarewell;
+            }
+        }
+        if input.mic_silent_secs >= 30.0 {
+            return WindowsAutoStopDecision::ArmTrackedAppAudioEnded;
+        }
+    }
+
+    if input.smart_auto_stop_enabled
+        && input.has_tracked_app
+        && !input.app_detected
+        && input.has_mutual_farewell
+        && !reconnecting_hold
+        && input.tracked_app_mic_active != Some(true)
+        && input.tracked_app_output_active != Some(true)
+        && input.any_audio_silent_secs >= 2.0
+        && input.mic_silent_secs >= 2.0
+    {
+        return WindowsAutoStopDecision::ArmWindowGoneFarewell;
     }
 
     if input.has_tracked_app
@@ -1187,6 +1637,10 @@ pub fn evaluate_windows_auto_stop(
         mic_silent_secs: any_audio_silent_secs,
         any_audio_silent_secs,
         elapsed_secs,
+        recent_audio_device_switch: false,
+        recent_network_drop: false,
+        has_mutual_farewell: false,
+        has_glitch_veto: false,
     })
 }
 
@@ -1265,34 +1719,35 @@ impl WindowsAutoStopShadowTracker {
         input.pending_source = self.pending_source;
         input.pending_deadline_reached = self.pending_deadline.is_some_and(|d| now_utc >= d);
 
+        let arm_source = |source: WindowsAutoStopSource, this: &mut Self| {
+            let secs = source.effective_countdown_secs(
+                true,
+                input.has_glitch_veto,
+                input.recent_network_drop,
+            );
+            this.pending_source = Some(source);
+            this.pending_deadline = Some(now_utc + chrono::Duration::seconds(secs));
+        };
+
         match evaluate_windows_auto_stop_v2(input) {
             WindowsAutoStopDecision::ClearPending => {
                 self.pending_source = None;
                 self.pending_deadline = None;
             }
             WindowsAutoStopDecision::ArmWindowGone => {
-                self.pending_source = Some(WindowsAutoStopSource::WindowGone);
-                self.pending_deadline = Some(
-                    now_utc + chrono::Duration::seconds(WindowsAutoStopSource::WindowGone.countdown_secs()),
-                );
+                arm_source(WindowsAutoStopSource::WindowGone, self);
+            }
+            WindowsAutoStopDecision::ArmWindowGoneFarewell => {
+                arm_source(WindowsAutoStopSource::WindowGoneFarewell, self);
             }
             WindowsAutoStopDecision::ArmTrackedAppAudioEnded => {
-                self.pending_source = Some(WindowsAutoStopSource::TrackedAppAudioEnded);
-                self.pending_deadline = Some(
-                    now_utc
-                        + chrono::Duration::seconds(
-                            WindowsAutoStopSource::TrackedAppAudioEnded.countdown_secs(),
-                        ),
-                );
+                arm_source(WindowsAutoStopSource::TrackedAppAudioEnded, self);
+            }
+            WindowsAutoStopDecision::ArmTrackedAppAudioEndedFarewell => {
+                arm_source(WindowsAutoStopSource::TrackedAppAudioEndedFarewell, self);
             }
             WindowsAutoStopDecision::ArmExtendedSilence => {
-                self.pending_source = Some(WindowsAutoStopSource::ExtendedSilence);
-                self.pending_deadline = Some(
-                    now_utc
-                        + chrono::Duration::seconds(
-                            WindowsAutoStopSource::ExtendedSilence.countdown_secs(),
-                        ),
-                );
+                arm_source(WindowsAutoStopSource::ExtendedSilence, self);
             }
             WindowsAutoStopDecision::TriggerStop => {
                 self.first_would_stop_at = Some(now_instant);
@@ -1378,6 +1833,15 @@ pub struct AuthLifecycleState {
 pub struct ActiveCommandRunState {
     pub run_id: String,
     pub cancel_tx: tokio::sync::watch::Sender<bool>,
+    /// The agent accepted the command and will answer later. A newer command then leaves it be.
+    pub awaiting_callback: bool,
+}
+
+/// Resolves once the run is cancelled, and never if its sender just goes away.
+async fn command_cancelled(cancel: &mut tokio::sync::watch::Receiver<bool>) {
+    if cancel.wait_for(|cancelled| *cancelled).await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 impl AppState {
@@ -1413,6 +1877,12 @@ impl AppState {
         let command_webhooks = CommandWebhookSender::default();
         let command_pairing = Arc::new(CommandCallbackCoordinator::new(paths.user_dir.clone()));
         let mcp_manager = MCPManager::for_current_exe();
+        let remote_mcp_dir = paths.user_dir.join("community");
+        std::fs::create_dir_all(&remote_mcp_dir).context("create community remote MCP dir")?;
+        let remote_mcp = Arc::new(
+            RemoteMCPManager::new(&remote_mcp_dir, tokio_rt.clone())
+                .context("init remote MCP manager")?,
+        );
 
         let downloader =
             ModelDownloader::new(paths.models_dir.clone()).context("init model downloader")?;
@@ -1437,6 +1907,7 @@ impl AppState {
             active_command_run: Mutex::new(None),
             last_command_reply: Mutex::new(None),
             mcp_manager,
+            remote_mcp,
             convex,
             local_api: Mutex::new(None),
             downloader,
@@ -1445,6 +1916,7 @@ impl AppState {
             voice_enrollment,
             mic_monitor: Mutex::new(MicLevelMonitor::new()),
             hotkey_handle: Mutex::new(None),
+            indicator_in_use: AtomicBool::new(false),
             ambient_handle: Mutex::new(None),
             stt_lock: Mutex::new(()),
             host_sink: RwLock::new(None),
@@ -1452,6 +1924,7 @@ impl AppState {
             dictation: Mutex::new(DictationRuntimeState::default()),
             meeting: Mutex::new(MeetingRecorderState::default()),
             meeting_loopback: Mutex::new(None),
+            meeting_screen_stop: Mutex::new(None),
             auto_stop_shadow: Mutex::new(WindowsAutoStopShadowTracker::default()),
             companion: Mutex::new(CompanionState::default()),
             onboarding: Mutex::new(OnboardingRuntimeState::default()),
@@ -1459,6 +1932,9 @@ impl AppState {
             auth_lifecycle: Mutex::new(AuthLifecycleState::default()),
             auth_pending_email: Mutex::new(None),
             dismissed_meeting_keys: Mutex::new(Vec::new()),
+            last_auto_stopped_meeting_id: Mutex::new(None),
+            app_terminating: AtomicBool::new(false),
+            last_note_autosave_at: Mutex::new(None),
             voice_enroll_push_running: AtomicBool::new(false),
             has_loaded_local_model: AtomicBool::new(false),
             has_user_triggered_overlay: AtomicBool::new(false),
@@ -1466,6 +1942,10 @@ impl AppState {
             pending_main_route: Mutex::new(None),
             indicator_epoch: AtomicU64::new(0),
             indicator_showing_transient: AtomicBool::new(false),
+            paste_recovery: Mutex::new(None),
+            has_any_dictation: AtomicBool::new(false),
+            runaway_guard: crate::runaway_guard::RunawayGuardRuntime::new(),
+            person_merges: crate::person_merges::PersonMergeCoordinator::new(),
             analytics,
             tokio_rt,
         });
@@ -1474,6 +1954,8 @@ impl AppState {
         if retention_days > 0 {
             let _ = state.store.prune_by_retention(retention_days as i64);
         }
+        state.refresh_has_any_dictation();
+        state.recover_interrupted_meetings_on_startup();
         let _ = state.memory.reconcile_if_ready(&state.store);
 
         let weak_for_pair = Arc::downgrade(&state);
@@ -1489,8 +1971,29 @@ impl AppState {
             }
         }));
 
+        let weak_for_remote_mcp = Arc::downgrade(&state);
+        state.remote_mcp.set_on_changed(Arc::new(move || {
+            if let Some(st) = weak_for_remote_mcp.upgrade() {
+                let st_bg = Arc::clone(&st);
+                st.tokio_rt.spawn_blocking(move || {
+                    let payload = st_bg.remote_mcp_status_value();
+                    st_bg.push("mcp.remoteChanged", payload);
+                });
+            }
+        }));
+
         state.sync_local_api_server();
+        state.sync_remote_mcp();
         Ok(state)
+    }
+
+    pub fn refresh_has_any_dictation(&self) {
+        let has_any = self
+            .store
+            .list_dictations(Some(1))
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        self.has_any_dictation.store(has_any, Ordering::Relaxed);
     }
 
     pub fn begin_gui_analytics_session(&self) {
@@ -1673,6 +2176,20 @@ impl AppState {
         )
     }
 
+    /// `model_id` just transcribed, so whatever an abandoned load of it left behind is out of
+    /// date. A load that is still wanted keeps its place.
+    fn clear_stale_load_failure(&self, model_id: &str) {
+        let changed = self.downloads.lock().is_ok_and(|mut dl| {
+            dl.forget_abandoned_load(model_id, |attempt| self.stt.is_attempt_active(attempt))
+        });
+        if changed {
+            self.push(
+                "models.changed",
+                serde_json::to_value(self.models_snapshot()).unwrap_or(Value::Null),
+            );
+        }
+    }
+
     pub fn mark_local_model_loaded(&self) {
         let prev = self.has_loaded_local_model.swap(true, Ordering::SeqCst);
         if !prev {
@@ -1684,7 +2201,8 @@ impl AppState {
         self.has_user_triggered_overlay.store(true, Ordering::SeqCst);
     }
 
-    fn emit_indicator(&self, vis: IndicatorVisualState, transient: bool) -> u64 {
+    fn emit_indicator(&self, mut vis: IndicatorVisualState, transient: bool) -> u64 {
+        vis.model_maker = crate::models::catalog::model_maker(&self.active_dictation_model_id()).to_string();
         self.indicator_showing_transient.store(transient, Ordering::SeqCst);
         let epoch = self
             .indicator_epoch
@@ -1692,6 +2210,25 @@ impl AppState {
             .wrapping_add(1);
         self.emit_host(HostEvent::IndicatorUpdate(vis));
         epoch
+    }
+
+    /// Sends the speech models to the Glass Pill, for the menu over its logo.
+    pub fn show_indicator_models(&self) {
+        let options = self
+            .models_snapshot()
+            .dictation
+            .into_iter()
+            .map(|m| IndicatorModelOption {
+                id: m.id,
+                name: m.display_name,
+                maker: m.maker,
+                is_active: m.is_active,
+                is_downloaded: m.is_downloaded,
+                size_label: m.size_label,
+                status_text: m.status_text.filter(|_| m.is_downloading),
+            })
+            .collect();
+        self.emit_host(HostEvent::IndicatorModels(options));
     }
 
     pub fn dismiss_error_immediately(&self) {
@@ -1858,12 +2395,143 @@ impl AppState {
         }
     }
 
-    pub fn update_indicator_from_settings(
+    fn indicator_model_options(&self) -> (String, String, Vec<IndicatorModelOption>) {
+        let active_id = self.active_dictation_model_id();
+        let catalog = dictation_model_catalog();
+        let active_name = catalog
+            .iter()
+            .find(|m| m.id == active_id)
+            .and_then(|m| {
+                indicator_policy::clean_model_name(Some(m.display_name))
+                    .or_else(|| Some(m.display_name.to_string()))
+            })
+            .unwrap_or_else(|| active_id.clone());
+        let opts = catalog
+            .into_iter()
+            .map(|spec| {
+                let downloaded =
+                    is_dictation_model_downloaded(&self.paths.models_dir, spec.id);
+                let clean = indicator_policy::clean_model_name(Some(spec.display_name))
+                    .unwrap_or_else(|| spec.display_name.to_string());
+                IndicatorModelOption {
+                    is_active: spec.id == active_id,
+                    id: spec.id.to_string(),
+                    name: clean,
+                    maker: crate::models::catalog::model_maker(spec.id).to_string(),
+                    is_downloaded: downloaded,
+                    size_label: String::new(),
+                    status_text: None,
+                }
+            })
+            .collect();
+        (active_id, active_name, opts)
+    }
+
+    fn apply_indicator_layout_defaults(
+        &self,
+        vis: &mut IndicatorVisualState,
+        s: &crate::settings::PersistedSettings,
+        include_models: bool,
+    ) {
+        vis.bottom_pill_position_x = s.bottom_pill_position_x;
+        vis.bottom_pill_position_y = s.bottom_pill_position_y;
+        vis.glass_circle_enabled = Some(s.glass_circle_enabled);
+        vis.glass_circle_hide_when_idle = Some(s.glass_circle_hide_when_idle);
+        vis.glass_circle_position_x = s.glass_circle_position_x;
+        vis.glass_circle_position_y = s.glass_circle_position_y;
+        if include_models {
+            let (active_id, active_name, models) = self.indicator_model_options();
+            vis.active_model_id = Some(active_id);
+            vis.active_model_name = Some(active_name);
+            vis.available_models = Some(models);
+        }
+    }
+
+    pub fn update_indicator_from_settings(&self,
+        kind: &str,
+        state: &str,
+        level: f64,
+        preview_text: Option<String>,
+    ) {
+        self.update_indicator_from_settings_with_stage(kind, state, level, preview_text, None);
+    }
+
+    fn current_model_status(&self, state: &str) -> Option<IndicatorModelStatus> {
+        if !matches!(
+            state,
+            "recording" | "listening" | "transcribing" | "processing"
+        ) {
+            return None;
+        }
+        let active_id = self.active_dictation_model_id();
+        let active_name = dictation_model_spec(&active_id)
+            .and_then(|m| {
+                indicator_policy::clean_model_name(Some(m.display_name))
+                    .or_else(|| Some(m.display_name.to_string()))
+            })
+            .unwrap_or_else(|| active_id.clone());
+
+        let (is_downloading, download_progress, is_loading) = self
+            .downloads
+            .try_lock()
+            .map(|dl| {
+                let downloading = dl.dictation_active.contains_key(&active_id);
+                let prog = dl.dictation_status.get(&active_id).map(|st| st.progress);
+                let loading = dl
+                    .dictation_loading
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &active_id);
+                (downloading, prog, loading)
+            })
+            .unwrap_or((false, None, false));
+
+        let is_loaded = self.stt.is_loaded(&active_id);
+        let at_stop = matches!(state, "transcribing" | "processing");
+        let kind = if is_downloading {
+            if at_stop {
+                "bufferingAtStop"
+            } else {
+                "downloadingForNext"
+            }
+        } else if is_loading || !is_loaded {
+            if at_stop {
+                "bufferingAtStop"
+            } else {
+                "warmingWhileListening"
+            }
+        } else {
+            return None;
+        };
+
+        let catalog = dictation_model_catalog();
+        let fallback_model_name = catalog
+            .iter()
+            .find(|m| m.id != active_id && self.stt.is_loaded(m.id))
+            .or_else(|| {
+                catalog.iter().find(|m| {
+                    m.id != active_id && is_dictation_model_downloaded(&self.paths.models_dir, m.id)
+                })
+            })
+            .and_then(|m| {
+                indicator_policy::clean_model_name(Some(m.display_name))
+                    .or_else(|| Some(m.display_name.to_string()))
+            });
+
+        Some(IndicatorModelStatus {
+            kind: kind.to_string(),
+            model_name: active_name,
+            fallback_model_name,
+            progress: if is_downloading { download_progress } else { None },
+        })
+    }
+
+    pub fn update_indicator_from_settings_with_stage(
         &self,
         kind: &str,
         state: &str,
         level: f64,
         preview_text: Option<String>,
+        processing_stage_override: Option<String>,
     ) {
         let s = self.settings.snapshot();
         let (
@@ -1876,6 +2544,8 @@ impl AppState {
             mic_fallback,
             mic_unavailable_name,
             available_mics,
+            stored_preview,
+            mic_pending,
         ) = if kind == "dictation" {
             self.dictation
                 .try_lock()
@@ -1898,17 +2568,26 @@ impl AppState {
                         } else {
                             Some(g.available_mics.clone())
                         },
+                        if state == "recording" || state == "listening" {
+                            g.last_live_text.clone()
+                        } else {
+                            None
+                        },
+                        g.mic_pending.then_some(true),
                     )
                 })
-                .unwrap_or((None, None, None, None, None, None, None, None, None))
+                .unwrap_or((None, None, None, None, None, None, None, None, None, None, None))
         } else {
-            (None, None, None, None, None, None, None, None, None)
+            (None, None, None, None, None, None, None, None, None, None, None)
         };
-        let processing_stage = if state == "transcribing" {
-            Some("Transcribing…".to_string())
-        } else {
-            None
-        };
+        let resolved_preview = preview_text.or(stored_preview);
+        let processing_stage = processing_stage_override.or_else(|| {
+            if state == "transcribing" {
+                Some("Transcribing…".to_string())
+            } else {
+                None
+            }
+        });
         let hotkey_label = Some(hotkey_trigger_display_name(&s.hotkey_trigger));
         let hotkey_mode = Some(s.hotkey_mode.clone());
         let mic_selection = Some(s.microphone_selection.clone());
@@ -1917,7 +2596,17 @@ impl AppState {
         } else {
             None
         };
-        let vis = IndicatorVisualState {
+        let model_status = if kind == "dictation" {
+            self.current_model_status(state)
+        } else {
+            None
+        };
+        let runaway_warning_hint = if kind == "dictation" && state == "recording" {
+            self.runaway_guard.warning_hint()
+        } else {
+            None
+        };
+        let mut vis = IndicatorVisualState {
             kind: kind.to_string(),
             style: if kind == "meeting" {
                 s.meeting_indicator_style.clone()
@@ -1933,7 +2622,7 @@ impl AppState {
             glass_orb_opacity: s.glass_orb_opacity,
             glass_orb_position_x: s.glass_orb_position_x,
             glass_orb_position_y: s.glass_orb_position_y,
-            preview_text,
+            preview_text: resolved_preview,
             caret,
             window_rect,
             mode,
@@ -1947,10 +2636,15 @@ impl AppState {
             mic_unavailable_name,
             mic_selection,
             available_mics,
-            notch_idle_visible: Some(s.notch_idle_visible),
+            mic_pending,
+            // The Glass Pill comes out to work and leaves again, as on the Mac.
+            notch_idle_visible: Some(s.notch_idle_visible && s.bottom_pill_layout != "glass"),
             model_transfer,
+            model_status,
+            runaway_warning_hint,
             ..Default::default()
         };
+        self.apply_indicator_layout_defaults(&mut vis, &s, kind == "dictation");
         self.emit_indicator(vis, false);
     }
 
@@ -2022,12 +2716,7 @@ impl AppState {
             })
             .collect();
         if let Ok(mut g) = self.dictation.lock() {
-            g.mic_fallback = routing.is_fallback;
-            g.mic_unavailable_name = routing.unavailable_name;
-            g.available_mics = mic_opts;
-            if let Some(name) = routing.resolved_device_name {
-                g.active_mic_name = Some(name);
-            }
+            g.apply_microphone_pick(routing, mic_opts);
         }
         self.push("settings.changed", serde_json::to_value(self.full_settings_dto()).unwrap_or(Value::Null));
         self.emit_host(HostEvent::RefreshTrayMenu);
@@ -2035,7 +2724,34 @@ impl AppState {
         Ok(())
     }
 
+    pub fn reset_indicator_position(&self) -> Result<()> {
+        self.settings.update(|s| {
+            s.bottom_pill_position_x = None;
+            s.bottom_pill_position_y = None;
+            s.glass_circle_position_x = None;
+            s.glass_circle_position_y = None;
+            s.glass_orb_position_x = 0.5;
+            s.glass_orb_position_y = 0.0;
+        })?;
+        if let Ok(dto) = serde_json::to_value(self.full_settings_dto()) {
+            self.push("settings.changed", dto);
+        }
+        self.emit_host(HostEvent::RefreshTrayMenu);
+        self.refresh_active_indicator();
+        Ok(())
+    }
+
     pub fn lock_dictation_hands_free(&self) {
+        let is_recording = || self.dictation.lock().is_ok_and(|g| g.is_recording);
+        if !is_recording() {
+            return;
+        }
+        // The keyboard hook has to agree, or letting go of the trigger would still stop it.
+        if let Ok(hh) = self.hotkey_handle.lock() {
+            if hh.as_ref().is_some_and(|h| !h.lock_hands_free()) {
+                return;
+            }
+        }
         let should_refresh = if let Ok(mut g) = self.dictation.lock() {
             if g.is_recording {
                 g.locked = true;
@@ -2047,6 +2763,7 @@ impl AppState {
             false
         };
         if should_refresh {
+            self.runaway_guard.set_hands_free_locked(true);
             self.refresh_active_indicator();
         }
     }
@@ -2102,20 +2819,21 @@ impl AppState {
 
     pub fn show_dictation_done(self: &Arc<Self>, label: String) {
         let s = self.settings.snapshot();
-        let vis = IndicatorVisualState {
+        let mut vis = IndicatorVisualState {
             kind: "dictation".to_string(),
-            style: s.dictation_indicator_style,
+            style: s.dictation_indicator_style.clone(),
             state: "done".to_string(),
             hue: s.dictation_orb_hue,
-            bottom_pill_layout: s.bottom_pill_layout,
-            glass_orb_size: s.glass_orb_size,
-            glass_orb_tint: s.glass_orb_tint,
+            bottom_pill_layout: s.bottom_pill_layout.clone(),
+            glass_orb_size: s.glass_orb_size.clone(),
+            glass_orb_tint: s.glass_orb_tint.clone(),
             glass_orb_opacity: s.glass_orb_opacity,
             glass_orb_position_x: s.glass_orb_position_x,
             glass_orb_position_y: s.glass_orb_position_y,
             done_text: Some(label),
             ..Default::default()
         };
+        self.apply_indicator_layout_defaults(&mut vis, &s, false);
         let epoch = self.emit_indicator(vis, true);
         let clear_state = Arc::clone(self);
         self.tokio_rt.spawn(async move {
@@ -2138,7 +2856,14 @@ impl AppState {
     pub fn show_dictation_error(self: &Arc<Self>, message: String) {
         let s = self.settings.snapshot();
         let lower = message.to_ascii_lowercase();
-        let (title, action_label, action_kind) = if lower.contains("model") || lower.contains("download") {
+        let (title, action_label, action_kind) = if lower.contains("locked or sleeping") {
+            // The microphone is fine, so don't send the user to pick another one.
+            (
+                "Dictation paused".to_string(),
+                "Try again".to_string(),
+                "retry".to_string(),
+            )
+        } else if lower.contains("model") || lower.contains("download") {
             (
                 "Speech model needed".to_string(),
                 "Open speech models".to_string(),
@@ -2157,7 +2882,7 @@ impl AppState {
                 "retry".to_string(),
             )
         };
-        let vis = IndicatorVisualState {
+        let mut vis = IndicatorVisualState {
             kind: "dictation".to_string(),
             style: s.dictation_indicator_style.clone(),
             state: "error".to_string(),
@@ -2175,10 +2900,21 @@ impl AppState {
             error_action_kind: Some(action_kind),
             ..Default::default()
         };
+        self.apply_indicator_layout_defaults(&mut vis, &s, false);
         let epoch = self.emit_indicator(vis, true);
         let clear_state = Arc::clone(self);
         self.tokio_rt.spawn(async move {
             tokio::time::sleep(Duration::from_millis(4500)).await;
+            // Its buttons stay put while the pointer is on them, and for a moment after.
+            // Capped, so a lost "pointer left" message cannot pin it to the screen.
+            for _ in 0..60 {
+                if clear_state.indicator_epoch.load(Ordering::SeqCst) != epoch
+                    || !clear_state.indicator_in_use.load(Ordering::SeqCst)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
             let phase = clear_state
                 .dictation
                 .lock()
@@ -2202,6 +2938,170 @@ impl AppState {
             state: "active".to_string(),
             text: Some(text),
             paste_hint_kind: Some("clipboard".to_string()),
+            ..Default::default()
+        };
+        let epoch = self.emit_indicator(vis, true);
+        let clear_state = Arc::clone(self);
+        self.tokio_rt.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let phase = clear_state
+                .dictation
+                .lock()
+                .map(|g| g.phase.clone())
+                .unwrap_or_default();
+            if indicator_policy::should_auto_dismiss_transient(
+                clear_state.indicator_epoch.load(Ordering::SeqCst),
+                epoch,
+                &phase,
+            ) {
+                clear_state.restore_indicator_after_transient();
+            }
+        });
+    }
+
+    pub fn format_recovery_snippet(text: &str) -> String {
+        let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut chars = normalized.chars();
+        let taken: String = chars.by_ref().take(71).collect();
+        if chars.next().is_some() {
+            format!("{taken}…")
+        } else {
+            normalized
+        }
+    }
+
+    fn emit_paste_recovery_state(&self, reason: &str, text: &str, copied: bool) {
+        let s = self.settings.snapshot();
+        let mut vis = IndicatorVisualState {
+            kind: "dictation".to_string(),
+            style: s.dictation_indicator_style.clone(),
+            state: "pasteRecovery".to_string(),
+            hue: s.dictation_orb_hue,
+            bottom_pill_layout: s.bottom_pill_layout.clone(),
+            glass_orb_size: s.glass_orb_size.clone(),
+            glass_orb_tint: s.glass_orb_tint.clone(),
+            glass_orb_opacity: s.glass_orb_opacity,
+            glass_orb_position_x: s.glass_orb_position_x,
+            glass_orb_position_y: s.glass_orb_position_y,
+            paste_recovery: Some(IndicatorPasteRecovery {
+                reason: reason.to_string(),
+                snippet: Self::format_recovery_snippet(text),
+                copied,
+            }),
+            ..Default::default()
+        };
+        self.apply_indicator_layout_defaults(&mut vis, &s, false);
+        self.emit_indicator(vis, true);
+    }
+
+    pub fn show_paste_recovery(&self, reason: &str, text: String, copied: bool) {
+        if let Ok(mut g) = self.paste_recovery.lock() {
+            *g = Some(PasteRecoveryState {
+                text: text.clone(),
+                reason: reason.to_string(),
+                copied,
+            });
+        }
+        self.emit_paste_recovery_state(reason, &text, copied);
+    }
+
+    pub fn copy_active_paste_recovery(&self) -> bool {
+        let updated = if let Ok(mut g) = self.paste_recovery.lock() {
+            if let Some(ref mut rec) = *g {
+                let ok = copy_to_clipboard(&rec.text).is_ok();
+                if ok {
+                    rec.copied = true;
+                }
+                Some((rec.reason.clone(), rec.text.clone(), rec.copied, ok))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((reason, text, copied, ok)) = updated {
+            self.emit_paste_recovery_state(&reason, &text, copied);
+            ok
+        } else {
+            false
+        }
+    }
+
+    pub fn retry_active_paste_recovery(self: &Arc<Self>) -> bool {
+        let snapshot = self
+            .paste_recovery
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let Some(rec) = snapshot else {
+            return false;
+        };
+        let s = self.settings.snapshot();
+        let paste_mode = PasteDeliveryMode::from_wire(&s.paste_delivery_mode);
+        let outcome = deliver_text(
+            &rec.text,
+            true,
+            s.copy_to_clipboard_enabled,
+            s.auto_send_enabled,
+            paste_mode,
+        )
+        .ok();
+        let pasted = outcome.as_ref().is_some_and(|o| o.pasted);
+        if pasted {
+            if let Ok(mut g) = self.paste_recovery.lock() {
+                *g = None;
+            }
+            self.show_dictation_done("Pasted".to_string());
+        } else {
+            let copied = rec.copied
+                || outcome.as_ref().is_some_and(|o| o.copied_to_clipboard)
+                || copy_to_clipboard(&rec.text).is_ok();
+            if let Ok(mut g) = self.paste_recovery.lock() {
+                if let Some(ref mut cur) = *g {
+                    cur.copied = copied;
+                }
+            }
+            self.emit_paste_recovery_state(&rec.reason, &rec.text, copied);
+        }
+        pasted
+    }
+
+    pub fn dismiss_paste_recovery(&self) {
+        if let Ok(mut g) = self.paste_recovery.lock() {
+            *g = None;
+        }
+        self.restore_indicator_after_transient();
+    }
+
+    pub fn switch_to_fallback_dictation_model(self: &Arc<Self>) -> Result<()> {
+        let active_id = self.active_dictation_model_id();
+        let catalog = dictation_model_catalog();
+        let fallback = catalog
+            .iter()
+            .find(|m| m.id != active_id && self.stt.is_loaded(m.id))
+            .or_else(|| {
+                catalog.iter().find(|m| {
+                    m.id != active_id && is_dictation_model_downloaded(&self.paths.models_dir, m.id)
+                })
+            })
+            .ok_or_else(|| anyhow!("No downloaded fallback speech model available"))?;
+        self.select_dictation_model(fallback.id)
+    }
+
+    pub fn show_runaway_notice(
+        self: &Arc<Self>,
+        title: String,
+        detail: String,
+        saved_to_history: bool,
+    ) {
+        let s = self.settings.snapshot();
+        let vis = IndicatorVisualState {
+            kind: "notice".to_string(),
+            style: s.dictation_indicator_style,
+            state: "active".to_string(),
+            notice_title: Some(title),
+            notice_detail: Some(detail),
+            notice_saved: Some(saved_to_history),
             ..Default::default()
         };
         let epoch = self.emit_indicator(vis, true);
@@ -2475,6 +3375,12 @@ impl AppState {
         });
     }
 
+    pub fn enrich_meeting_detail(&self, detail: &mut crate::db::MeetingDetail) {
+        let s = self.settings.snapshot();
+        detail.meeting_tags_enabled = Some(s.labs_meeting_tags_enabled);
+        detail.voice_id_enabled = Some(s.meeting_voiceprint_learning_enabled);
+    }
+
     pub fn emit_meeting_indicator(&self, level: f64) {
         let s = self.settings.snapshot();
         if s.meeting_indicator_style == "screenEdge" {
@@ -2612,6 +3518,10 @@ impl AppState {
 
     pub fn ai_config(&self) -> AIEngineConfig {
         let s = self.settings.snapshot();
+        self.ai_config_from_settings(&s)
+    }
+
+    fn ai_config_from_settings(&self, s: &crate::settings::PersistedSettings) -> AIEngineConfig {
         let byok_api_key = self
             .settings
             .get_secret(SECRET_BYOK_API_KEY)
@@ -2628,14 +3538,14 @@ impl AppState {
             mode: AIProcessingMode::from_wire(&s.ai_processing_mode),
             dictation_cleanup_enabled: s.ai_dictation_cleanup_enabled,
             use_cli_in_auto: s.ai_use_cli_in_auto,
-            preferred_cli: s.ai_preferred_cli,
+            preferred_cli: s.ai_preferred_cli.clone(),
             byok_provider: AIBYOKProvider::from_wire(&s.ai_byok_provider),
-            byok_model: s.ai_byok_model,
-            byok_base_url: s.ai_byok_base_url,
+            byok_model: s.ai_byok_model.clone(),
+            byok_base_url: s.ai_byok_base_url.clone(),
             byok_api_key,
             local_preset: LocalAIProviderPreset::from_wire(&s.local_ai_provider_preset),
-            local_endpoint_url: s.local_ai_endpoint_url,
-            local_model_name: s.local_ai_model_name,
+            local_endpoint_url: s.local_ai_endpoint_url.clone(),
+            local_model_name: s.local_ai_model_name.clone(),
             local_api_key,
             hipaa_mode: s.hipaa_mode,
         }
@@ -2671,6 +3581,57 @@ impl AppState {
                 info!("Stopped Windows Local API server");
             }
         }
+    }
+
+    pub fn sync_remote_mcp(&self) {
+        let s = self.settings.snapshot();
+        let cf_token = self
+            .settings
+            .get_secret(SECRET_REMOTE_MCP_CF_TOKEN)
+            .ok()
+            .flatten()
+            .filter(|v| !v.trim().is_empty());
+        let mode = RemoteMCPMode::from_wire(&s.remote_mcp_mode);
+        self.remote_mcp.sync(RemoteMCPSyncConfig {
+            dot_resonant_dir: self.paths.user_dir.clone(),
+            db_path: self.paths.db_path.clone(),
+            archive_dir: self.paths.archive_dir.clone(),
+            enabled: s.remote_mcp_enabled,
+            mode,
+            custom_public_url: s.remote_mcp_custom_url,
+            cloudflare_tunnel_token: cf_token,
+            secret_path_enabled: s.remote_mcp_secret_path_enabled,
+            hipaa_mode: s.hipaa_mode,
+        });
+    }
+
+    pub fn remote_mcp_status_dto(&self) -> RemoteMCPStatusDTO {
+        let s = self.settings.snapshot();
+        let has_cf_token = self
+            .settings
+            .get_secret(SECRET_REMOTE_MCP_CF_TOKEN)
+            .ok()
+            .flatten()
+            .is_some_and(|v| !v.trim().is_empty());
+        self.remote_mcp.status_dto(
+            s.remote_mcp_enabled,
+            RemoteMCPMode::from_wire(&s.remote_mcp_mode),
+            &s.remote_mcp_custom_url,
+            s.remote_mcp_secret_path_enabled,
+            has_cf_token,
+            s.hipaa_mode,
+        )
+    }
+
+    pub fn remote_mcp_status_value(&self) -> Value {
+        serde_json::to_value(self.remote_mcp_status_dto()).unwrap_or_else(|_| json!({}))
+    }
+
+    pub async fn remote_mcp_status_value_async(self: &Arc<Self>) -> Value {
+        let st = Arc::clone(self);
+        tokio::task::spawn_blocking(move || st.remote_mcp_status_value())
+            .await
+            .unwrap_or_else(|_| json!({}))
     }
 
     pub fn models_snapshot(&self) -> ModelsSnapshot {
@@ -3384,6 +4345,12 @@ impl AppState {
         if !s.onboarding_completed {
             return;
         }
+        let ai_cfg = self.ai_config();
+        if ai_cfg.dictation_cleanup_enabled && ai_cfg.mode != AIProcessingMode::Offline {
+            self.tokio_rt.spawn(async move {
+                AIEngineService::prewarm_capabilities(&ai_cfg).await;
+            });
+        }
         let model_id = self.active_dictation_model_id();
         if !is_dictation_model_downloaded(&self.paths.models_dir, &model_id) {
             return;
@@ -3432,6 +4399,7 @@ impl AppState {
             self.push_onboarding_changed();
             self.refresh_idle_indicator_if_applicable();
         }
+        self.refresh_active_indicator();
         Ok(())
     }
 
@@ -3957,6 +4925,17 @@ impl AppState {
         ctx: Option<&ActiveWindowContext>,
         language: Option<&str>,
     ) -> crate::text_processing::PostProcessingResult {
+        self.run_post_processing_with_packet(raw_text, timings, ctx, None, language)
+    }
+
+    pub fn run_post_processing_with_packet(
+        &self,
+        raw_text: &str,
+        timings: &[TranscriptTokenTiming],
+        ctx: Option<&ActiveWindowContext>,
+        packet_override: Option<&ContextPacket>,
+        language: Option<&str>,
+    ) -> crate::text_processing::PostProcessingResult {
         let s = self.settings.snapshot();
         let cfg = PostProcessingConfiguration {
             remove_fillers_enabled: s.remove_fillers_enabled,
@@ -3995,10 +4974,12 @@ impl AppState {
         let mut full_cfg = cfg;
         full_cfg.smart_links = smart_links;
 
-        let packet = ctx.map(|c| ContextPacket {
-            app_name: Some(c.app_name.clone()),
-            window_title: Some(c.window_title.clone()),
-            entities: Vec::<ContextEntity>::new(),
+        let packet = packet_override.cloned().or_else(|| {
+            ctx.map(|c| ContextPacket {
+                app_name: Some(c.app_name.clone()),
+                window_title: Some(c.window_title.clone()),
+                entities: Vec::<ContextEntity>::new(),
+            })
         });
 
         PostProcessor::run(
@@ -4032,6 +5013,11 @@ impl AppState {
 
     /// Starts dictation or voice memo capture (`mode`: `"dictation" | "command" | "memo"`).
     pub fn start_dictation(self: Arc<Self>, mode: &str) -> Result<Value> {
+        if !self.runaway_guard.ensure_capture_allowed() {
+            return Err(anyhow!(
+                "Microphone capture is paused while Windows is locked or sleeping."
+            ));
+        }
         let mode_str = mode.to_string();
         let s = self.settings.snapshot();
         let new_session_id = Uuid::new_v4().to_string();
@@ -4046,6 +5032,7 @@ impl AppState {
                         .is_some_and(|t| t.elapsed() < Duration::from_millis(600))
                 {
                     guard.mode = "memo".to_string();
+                    let sid_upgrade = guard.session_id.clone();
                     let payload = json!({
                         "isRecording": guard.is_recording,
                         "startedAt": guard.started_at_iso,
@@ -4053,6 +5040,8 @@ impl AppState {
                         "micName": guard.active_mic_name,
                     });
                     drop(guard);
+                    self.runaway_guard
+                        .disarm_if_matching(None, sid_upgrade.as_deref(), false);
                     self.push("recording.changed", payload.clone());
                     self.refresh_active_indicator();
                     return Ok(payload);
@@ -4076,14 +5065,23 @@ impl AppState {
             guard.mic_fallback = false;
             guard.mic_unavailable_name = None;
             guard.available_mics.clear();
+            guard.mic_pending = false;
+            guard.model_id = Some(self.active_dictation_model_id());
             guard.target_context = None;
             guard.target_caret = None;
             guard.target_window_rect = None;
+            guard.trigger_target = capture_trigger_target();
+            guard.lifecycle_epoch = self.runaway_guard.lifecycle_epoch();
             guard.last_live_text = None;
+            self.runaway_guard
+                .note_capture_attempt_started(&new_session_id, &mode_str, &s.hotkey_mode);
         }
 
         // Show the recording pill/indicator at trigger press before UIA, mic routing,
         // cue playback, audio ducking, or WASAPI session startup, and dismiss any error.
+        if let Ok(mut pr) = self.paste_recovery.lock() {
+            *pr = None;
+        }
         self.mark_overlay_user_triggered();
         self.dismiss_error_immediately();
         if indicator_policy::shows_instant_trigger_overlay(&s.dictation_indicator_style) {
@@ -4093,7 +5091,7 @@ impl AppState {
         let target_context = if s.context_metadata_enabled && !s.hipaa_mode && mode_str != "memo" {
             Some(capture_active_window_context(
                 &s.ambient_excluded_bundle_ids,
-                s.selection_transform_enabled || mode_str == "command",
+                s.selection_transform_enabled || s.auto_send_enabled || mode_str == "command",
             ))
         } else {
             None
@@ -4123,16 +5121,58 @@ impl AppState {
                 is_default: d.is_default,
             })
             .collect();
-        if let Ok(mut guard) = self.dictation.lock() {
-            if guard.session_id.as_deref() == Some(&new_session_id) {
+        enum PreStartOwnership {
+            Proceed { meeting_active: bool },
+            LostOwnership,
+            Blocked,
+        }
+
+        let pre_start = {
+            let mut guard = self.dictation.lock().expect("dictation lock poisoned");
+            if guard.session_id.as_deref() != Some(&new_session_id) {
+                PreStartOwnership::LostOwnership
+            } else if !self.runaway_guard.ensure_capture_allowed() {
+                guard.phase = "idle".to_string();
+                guard.is_recording = false;
+                guard.session_id = None;
+                guard.started_at_iso = None;
+                guard.started_instant = None;
+                PreStartOwnership::Blocked
+            } else {
                 guard.active_mic_name = mic_name.clone();
                 guard.mic_fallback = mic_fallback;
                 guard.mic_unavailable_name = mic_unavailable_name;
                 guard.available_mics = mic_opts;
                 guard.target_caret = target_caret;
                 guard.target_window_rect = target_window_rect;
+                let meeting_active = self.is_meeting_recording();
+                if meeting_active {
+                    self.set_meeting_mic_muted(true);
+                }
+                PreStartOwnership::Proceed { meeting_active }
             }
-        }
+        };
+        let (meeting_active, did_mute_meeting) = match pre_start {
+            PreStartOwnership::Proceed { meeting_active } => (meeting_active, meeting_active),
+            PreStartOwnership::LostOwnership => {
+                self.runaway_guard
+                    .disarm_if_matching(None, Some(&new_session_id), false);
+                return Ok(json!({
+                    "isRecording": false,
+                    "startedAt": null,
+                    "source": null,
+                    "micName": null,
+                }));
+            }
+            PreStartOwnership::Blocked => {
+                self.runaway_guard
+                    .disarm_if_matching(None, Some(&new_session_id), false);
+                self.restore_indicator_after_transient();
+                return Err(anyhow!(
+                    "Microphone capture is paused while Windows is locked or sleeping."
+                ));
+            }
+        };
 
         let save_wav_path = if s.save_audio_enabled && !s.hipaa_mode {
             Some(self.paths.audio_dir.join(format!("dict_{new_session_id}.wav")))
@@ -4146,7 +5186,6 @@ impl AppState {
             s.sounds_volume as f32,
         );
 
-        let meeting_active = self.is_meeting_recording();
         let ducker = if s.duck_system_audio_while_recording && !meeting_active {
             let mut d = SystemAudioDucker::new();
             if d.duck(0.25).is_ok() {
@@ -4157,14 +5196,12 @@ impl AppState {
         } else {
             None
         };
-        if meeting_active {
-            self.set_meeting_mic_muted(true);
-        }
 
         let state_lvl = Arc::clone(&self);
         let mode_lvl = mode_str.clone();
         let mic_lvl = mic_name.clone();
         let on_level = Arc::new(move |snap: CaptureLevelSnapshot| {
+            state_lvl.runaway_guard.record_capture_level_db(snap.db);
             state_lvl.push(
                 "mic.level",
                 json!({
@@ -4189,14 +5226,15 @@ impl AppState {
                 device_uid,
                 save_wav_path,
                 level_push_hz: 15,
-                max_duration_secs: Some(300.0),
+                max_duration_secs: None,
             },
             Some(on_level),
             None,
         ) {
             Ok(sess) => sess,
             Err(err) => {
-                self.set_meeting_mic_muted(false);
+                self.runaway_guard
+                    .disarm_if_matching(None, Some(&new_session_id), false);
                 let mut cleared_current = false;
                 if let Ok(mut guard) = self.dictation.lock() {
                     if guard.session_id.as_deref() == Some(&new_session_id) {
@@ -4207,8 +5245,23 @@ impl AppState {
                         guard.started_instant = None;
                         cleared_current = true;
                     }
+                    if did_mute_meeting
+                        && !guard.is_recording
+                        && !matches!(guard.phase.as_str(), "starting" | "recording")
+                    {
+                        self.set_meeting_mic_muted(false);
+                    }
                 }
                 drop(ducker);
+                if cleared_current && self.is_dictation_idle() {
+                    // A click may have locked the hook while the microphone was still opening.
+                    // Left locked, the next press would ask to stop instead of start.
+                    if let Ok(hh) = self.hotkey_handle.lock() {
+                        if let Some(ref h) = *hh {
+                            h.sync_recording_active(false);
+                        }
+                    }
+                }
                 if cleared_current {
                     // The pill already shows "recording" from the trigger press. Go straight
                     // to the error state instead of idle: an idle refresh hides the window and
@@ -4242,31 +5295,126 @@ impl AppState {
         let resolved_mic_name = Some(session.device_name())
             .filter(|v| !v.is_empty())
             .or(mic_name);
+        let initial_peak_db = session.current_peak_db();
 
-        let committed = {
+        enum CommitOutcome {
+            Committed,
+            LostOwnership { abandoned_session: AudioCaptureSession, abandoned_ducker: Option<SystemAudioDucker> },
+            Blocked { abandoned_session: AudioCaptureSession, abandoned_ducker: Option<SystemAudioDucker> },
+        }
+
+        let commit_outcome = {
             let mut guard = self.dictation.lock().expect("dictation lock poisoned");
             if guard.session_id.as_deref() != Some(&new_session_id) {
-                false
+                if did_mute_meeting
+                    && !guard.is_recording
+                    && !matches!(guard.phase.as_str(), "starting" | "recording")
+                {
+                    self.set_meeting_mic_muted(false);
+                }
+                CommitOutcome::LostOwnership {
+                    abandoned_session: session,
+                    abandoned_ducker: ducker,
+                }
+            } else if !self.runaway_guard.ensure_capture_allowed() {
+                guard.phase = "idle".to_string();
+                guard.is_recording = false;
+                guard.session_id = None;
+                guard.started_at_iso = None;
+                guard.started_instant = None;
+                if did_mute_meeting {
+                    self.set_meeting_mic_muted(false);
+                }
+                CommitOutcome::Blocked {
+                    abandoned_session: session,
+                    abandoned_ducker: ducker,
+                }
             } else {
                 guard.phase = "recording".to_string();
                 guard.is_recording = true;
                 guard.active_mic_name = resolved_mic_name.clone();
+                let live_hint = guard.last_live_text.clone();
                 guard.session = Some(session);
                 guard.ducker = ducker;
                 guard.target_context = target_context;
                 guard.target_caret = target_caret;
                 guard.target_window_rect = target_window_rect;
-                true
+                if mode_str == "dictation" || mode_str == "command" {
+                    self.runaway_guard.arm_for_session(
+                        &self,
+                        &new_session_id,
+                        &mode_str,
+                        initial_peak_db,
+                        live_hint.as_deref(),
+                    );
+                } else {
+                    self.runaway_guard
+                        .disarm_if_matching(None, Some(&new_session_id), false);
+                }
+                CommitOutcome::Committed
             }
         };
-        if !committed {
-            self.set_meeting_mic_muted(false);
-            return Ok(json!({
-                "isRecording": false,
-                "startedAt": null,
-                "source": null,
-                "micName": null,
-            }));
+        match commit_outcome {
+            CommitOutcome::Committed => {}
+            CommitOutcome::LostOwnership {
+                abandoned_session,
+                abandoned_ducker,
+            } => {
+                self.runaway_guard
+                    .disarm_if_matching(None, Some(&new_session_id), false);
+                abandoned_session.cancel();
+                if let Some(mut dk) = abandoned_ducker {
+                    let _ = dk.restore();
+                }
+                return Ok(json!({
+                    "isRecording": false,
+                    "startedAt": null,
+                    "source": null,
+                    "micName": null,
+                }));
+            }
+            CommitOutcome::Blocked {
+                abandoned_session,
+                abandoned_ducker,
+            } => {
+                self.runaway_guard
+                    .disarm_if_matching(None, Some(&new_session_id), false);
+                abandoned_session.cancel();
+                if let Some(mut dk) = abandoned_ducker {
+                    let _ = dk.restore();
+                }
+                self.restore_indicator_after_transient();
+                return Err(anyhow!(
+                    "Microphone capture is paused while Windows is locked or sleeping."
+                ));
+            }
+        };
+
+        let (capture_gen, sample_handle) = {
+            let guard = self.dictation.lock().expect("dictation lock poisoned");
+            (
+                guard.capture_generation,
+                guard.session.as_ref().map(|sess| sess.sample_buffer_handle()),
+            )
+        };
+        let cohere_style = Self::dictation_transcript_style(&s);
+        let prewarm_cfg = self.ai_config();
+        if prewarm_cfg.dictation_cleanup_enabled && prewarm_cfg.mode != AIProcessingMode::Offline {
+            self.tokio_rt.spawn(async move {
+                AIEngineService::prewarm_capabilities(&prewarm_cfg).await;
+            });
+        }
+        if s.live_transcript_preview_enabled && mode_str != "command" {
+            if let Some(sample_handle) = sample_handle {
+                self.spawn_live_preview_loop(
+                    capture_gen,
+                    sample_handle,
+                    active_model_id.to_string(),
+                    s.transcription_language.clone(),
+                    s.primed_languages.clone(),
+                    cohere_style,
+                );
+            }
         }
 
         self.emit_host(HostEvent::TrayState(TrayVisualState::Recording));
@@ -4300,18 +5448,240 @@ impl AppState {
         Ok(payload)
     }
 
+    fn strip_stt_special_tokens(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut rest = raw;
+        while let Some(start) = rest.find("<|") {
+            out.push_str(&rest[..start]);
+            if let Some(end) = rest[start + 2..].find("|>") {
+                rest = &rest[start + 2 + end + 2..];
+            } else {
+                rest = "";
+                break;
+            }
+        }
+        out.push_str(rest);
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    pub fn dictation_transcript_style(
+        s: &crate::settings::PersistedSettings,
+    ) -> crate::models::transcribe_ffi::TranscriptStyle {
+        if s.remove_fillers_enabled && s.remove_false_starts_enabled {
+            crate::models::transcribe_ffi::TranscriptStyle::Clean
+        } else {
+            crate::models::transcribe_ffi::TranscriptStyle::Verbatim
+        }
+    }
+
+    pub fn collect_forbidden_context_terms(ctx: Option<&ActiveWindowContext>) -> Vec<String> {
+        let Some(c) = ctx else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let mut push_term = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.chars().count() < 4 {
+                return;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "home" | "work" | "mail" | "code" | "chat" | "file" | "page" | "note" | "notes"
+                    | "view" | "edit" | "help" | "window" | "chrome" | "edge" | "firefox"
+                    | "google" | "microsoft" | "untitled" | "document" | "search" | "settings"
+                    | "http" | "https" | "localhost" | "with" | "from" | "this" | "that"
+                    | "your" | "their" | "about"
+            ) {
+                return;
+            }
+            if seen.insert(lower) {
+                out.push(trimmed.to_string());
+            }
+        };
+
+        if let Some(ref url) = c.url_hint {
+            if let Some(after_scheme) = url.split("://").nth(1).or(Some(url.as_str())) {
+                let host = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+                for label in host.split('.') {
+                    if !matches!(
+                        label.to_ascii_lowercase().as_str(),
+                        "www" | "com" | "org" | "net" | "io" | "ai" | "co"
+                    ) {
+                        push_term(label);
+                    }
+                }
+            }
+        }
+        for tok in c.window_title.split(|ch: char| !ch.is_alphanumeric()) {
+            push_term(tok);
+        }
+        for tok in c.app_name.split(|ch: char| !ch.is_alphanumeric()) {
+            push_term(tok);
+        }
+        if let Some(ref sur) = c.surrounding_text {
+            for tok in sur.split(|ch: char| !ch.is_alphanumeric()).take(80) {
+                if tok.chars().next().is_some_and(char::is_uppercase) {
+                    push_term(tok);
+                }
+            }
+        }
+        out
+    }
+
+    fn spawn_live_preview_loop(
+        self: &Arc<Self>,
+        capture_gen: u64,
+        sample_handle: crate::audio::CaptureSampleBuffer,
+        model_id: String,
+        transcription_language: String,
+        primed_languages: Vec<String>,
+        cohere_style: crate::models::transcribe_ffi::TranscriptStyle,
+    ) {
+        let state = Arc::clone(self);
+        self.tokio_rt.spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(850));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tick.tick().await;
+            let mut last_len: usize = 0;
+
+            loop {
+                tick.tick().await;
+                let still_live = state
+                    .dictation
+                    .try_lock()
+                    .map(|g| g.is_recording && g.capture_generation == capture_gen)
+                    .unwrap_or(true);
+                if !still_live {
+                    break;
+                }
+                if state.dictation_waiting_stt.load(Ordering::Acquire)
+                    || !state.stt.is_loaded(&model_id)
+                {
+                    continue;
+                }
+
+                let Some((samples, level)) = sample_handle.try_tail_snapshot(&mut last_len) else {
+                    continue;
+                };
+
+                let st_bg = Arc::clone(&state);
+                let mid = model_id.clone();
+                let lang_cfg = transcription_language.clone();
+                let primed = primed_languages.clone();
+                let preview_res = tokio::task::spawn_blocking(move || {
+                    if st_bg.dictation_waiting_stt.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    let Ok(_lock) = st_bg.stt_lock.try_lock() else {
+                        return None;
+                    };
+                    if st_bg.dictation_waiting_stt.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    let lang = if lang_cfg == "auto" {
+                        None
+                    } else {
+                        Some(lang_cfg.as_str())
+                    };
+                    let out = st_bg
+                        .stt
+                        .transcribe_samples_with_options(
+                            &mid,
+                            &samples,
+                            lang,
+                            &primed,
+                            cohere_style,
+                        )
+                        .ok()?;
+                    let cleaned = AppState::strip_stt_special_tokens(&out.text);
+                    if cleaned.is_empty() {
+                        None
+                    } else {
+                        Some(cleaned)
+                    }
+                })
+                .await
+                .ok()
+                .flatten();
+
+                let Some(preview) = preview_res else {
+                    continue;
+                };
+                let mut changed = false;
+                let updated = if let Ok(mut guard) = state.dictation.lock() {
+                    if guard.is_recording && guard.capture_generation == capture_gen {
+                        if guard.last_live_text.as_deref() != Some(&preview) {
+                            guard.last_live_text = Some(preview.clone());
+                            changed = true;
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !updated {
+                    break;
+                }
+                if changed {
+                    state.update_indicator_from_settings(
+                        "dictation",
+                        "recording",
+                        level,
+                        Some(preview),
+                    );
+                }
+            }
+        });
+    }
+
     /// Stops dictation / memo recording, runs local ONNX STT + ITN + post-processing + paste,
     /// and saves the entry cleanly to SQLite & Markdown archive.
     pub fn stop_dictation(self: Arc<Self>) -> Result<Value> {
-        let (session, ducker, mode, started_iso, elapsed_fallback, target_ctx, sess_id) = {
+        Ok(self
+            .stop_dictation_with_options(StopDictationOptions::default())?
+            .payload)
+    }
+
+    pub(crate) fn stop_dictation_with_options(
+        self: Arc<Self>,
+        opts: StopDictationOptions,
+    ) -> Result<StopDictationOutcome> {
+        let idle_payload = json!({
+            "isRecording": false,
+            "startedAt": null,
+            "source": null,
+            "micName": null,
+        });
+        let (
+            session,
+            ducker,
+            mode,
+            started_iso,
+            elapsed_fallback,
+            target_ctx,
+            trigger_target,
+            lifecycle_epoch,
+            sess_id,
+            started_model,
+        ) = {
             let mut guard = self.dictation.lock().expect("dictation lock poisoned");
             if !guard.is_recording {
-                return Ok(json!({
-                    "isRecording": false,
-                    "startedAt": null,
-                    "source": null,
-                    "micName": null,
-                }));
+                return Ok(StopDictationOutcome {
+                    payload: idle_payload,
+                    saved_to_history: false,
+                });
+            }
+            if let Some(ref expected) = opts.expected_session_id {
+                if guard.session_id.as_deref() != Some(expected.as_str()) {
+                    return Ok(StopDictationOutcome {
+                        payload: idle_payload,
+                        saved_to_history: false,
+                    });
+                }
             }
             guard.is_recording = false;
             guard.phase = "transcribing".to_string();
@@ -4325,9 +5695,13 @@ impl AppState {
                 .map(|t| t.elapsed().as_secs_f64())
                 .unwrap_or(0.0);
             let ctx = guard.target_context.take();
+            let trigger = guard.trigger_target.take();
+            let epoch = guard.lifecycle_epoch;
             let sid = guard.session_id.clone();
-            (sess, duck, md, iso, el, ctx, sid)
+            (sess, duck, md, iso, el, ctx, trigger, epoch, sid, guard.model_id.take())
         };
+        self.runaway_guard
+            .disarm_if_matching(None, sess_id.as_deref(), false);
 
         self.set_meeting_mic_muted(false);
         if let Ok(hh) = self.hotkey_handle.lock() {
@@ -4353,13 +5727,6 @@ impl AppState {
             TrayVisualState::Idle
         }));
 
-        let idle_payload = json!({
-            "isRecording": false,
-            "startedAt": null,
-            "source": null,
-            "micName": null,
-        });
-
         let onboarding_open = !s.onboarding_completed;
         let Some(sess) = session else {
             if let Ok(mut g) = self.dictation.lock() {
@@ -4376,7 +5743,10 @@ impl AppState {
                 }
                 self.push_onboarding_changed();
             }
-            return Ok(idle_payload);
+            return Ok(StopDictationOutcome {
+                payload: idle_payload,
+                saved_to_history: false,
+            });
         };
 
         // Onboarding shows "Transcribing…" from key release until the text lands.
@@ -4395,16 +5765,22 @@ impl AppState {
             .filter(|c| c.pid != own_pid && !c.app_name.trim().is_empty())
             .map(|c| c.app_name.clone());
 
-        let model_id = if s.selected_model_id.is_empty() {
-            crate::models::DEFAULT_DICTATION_MODEL_ID.to_string()
-        } else {
-            s.selected_model_id.clone()
-        };
-        let model_family = AnalyticsSanitizer::classify_model_family(&model_id);
+        let selected_model = self.active_dictation_model_id();
+        let model_ids = indicator_policy::models_for_finished_recording(
+            &selected_model,
+            started_model.as_deref(),
+            self.stt.is_loaded(&selected_model),
+            |id| is_dictation_model_downloaded(&self.paths.models_dir, id),
+        );
+        let model_family = AnalyticsSanitizer::classify_model_family(
+            model_ids.first().unwrap_or(&selected_model),
+        );
         let pipeline_started = Instant::now();
 
         struct DictationStopTelemetry {
             final_text: String,
+            model_family: &'static str,
+            mic_lost: bool,
             show_clipboard_hint: bool,
             duration_secs: f64,
             transcription_ms: u64,
@@ -4420,10 +5796,16 @@ impl AppState {
             used_transform: bool,
             cleanup_attempted: bool,
             transform_attempted: bool,
+            saved_to_history: bool,
         }
 
         let result: Result<DictationStopTelemetry> = (|| {
             let capture = sess.stop()?;
+            // Half a sentence is worth keeping, but not worth pasting, sending or acting on.
+            let mic_lost = capture.device_lost;
+            if mic_lost && mode == "command" {
+                return Err(anyhow!("Microphone disconnected. The command was not sent."));
+            }
             let duration_secs = capture.duration_secs.max(elapsed_fallback);
 
             let lang = if s.transcription_language == "auto" {
@@ -4432,9 +5814,9 @@ impl AppState {
                 Some(s.transcription_language.as_str())
             };
 
-            if !is_dictation_model_downloaded(&self.paths.models_dir, &model_id) {
+            if model_ids.is_empty() {
                 return Err(anyhow!(
-                    "Speech model '{model_id}' is not downloaded yet. Open Settings -> Speech Models to download it."
+                    "Speech model '{selected_model}' is not downloaded yet. Open Settings -> Speech Models to download it."
                 ));
             }
             struct SttWaitGuard<'a>(&'a AtomicBool);
@@ -4454,16 +5836,24 @@ impl AppState {
                 } else {
                     crate::models::transcribe_ffi::TranscriptStyle::Verbatim
                 };
-                self.stt.transcribe_samples_with_options(
-                    &model_id,
-                    &capture.samples_16k,
-                    lang,
-                    &s.primed_languages,
-                    cohere_style,
-                )?
+                let mut attempts = model_ids.iter().map(|id| {
+                    self.stt
+                        .transcribe_samples_with_options(
+                            id,
+                            &capture.samples_16k,
+                            lang,
+                            &s.primed_languages,
+                            cohere_style,
+                        )
+                        .inspect_err(|err| warn!(model = %id, error = %err, "Transcription failed"))
+                });
+                // The words outlive a model that was picked mid-recording and would not run.
+                let first = attempts.next().expect("model_ids is not empty");
+                first.or_else(|err| attempts.find_map(Result::ok).ok_or(err))?
             };
             let transcription_ms = stt_started.elapsed().as_millis() as u64;
             self.mark_local_model_loaded();
+            self.clear_stale_load_failure(&stt_out.model_id);
 
             let timings: Vec<TranscriptTokenTiming> = stt_out
                 .tokens
@@ -4483,6 +5873,7 @@ impl AppState {
 
             let mut transform_attempted = false;
             let mut used_transform = false;
+            let mut transformed_expected_selection: Option<String> = None;
             let mut cleanup_attempted = false;
             let mut used_cleanup = false;
             let mut cleanup_engine: Option<String> = None;
@@ -4490,22 +5881,51 @@ impl AppState {
 
             if !final_text.is_empty() {
                 let ai_cfg = self.ai_config();
-                if s.selection_transform_enabled || mode == "command" {
-                    if let Some(selected) = target_ctx
+                if !opts.suppress_selection_transform
+                    && !mic_lost
+                    && (s.selection_transform_enabled || mode == "command")
+                {
+                    if let Some(ctx) = target_ctx
                         .as_ref()
-                        .and_then(|c| c.selected_text.as_deref())
-                        .filter(|t| !t.trim().is_empty())
+                        .filter(|c| !c.selected_text_unsafe_for_replacement)
                     {
-                        transform_attempted = true;
-                        if let Some(fp) =
-                            SelectionTransformSupport::apply_local_fast_path(&final_text, selected)
+                        if let Some(selected) = ctx
+                            .selected_text
+                            .as_deref()
+                            .filter(|t| !t.trim().is_empty())
+                            .filter(|t| !SelectionTransformSupport::is_attachment_only_selection(t))
+                            .filter(|t| {
+                                mode == "command"
+                                    || !SelectionTransformSupport::is_passive_single_url_selection(t)
+                            })
                         {
-                            final_text = fp.text;
-                            used_transform = true;
+                            transform_attempted = true;
+                            if let Some(fp) = SelectionTransformSupport::apply_local_fast_path(
+                                &final_text,
+                                selected,
+                            ) {
+                                if !SelectionTransformSupport::contains_prompt_xml_leak(&fp.text) {
+                                    final_text = fp.text;
+                                    used_transform = true;
+                                    transformed_expected_selection = Some(selected.to_string());
+                                }
+                            }
                         }
                     }
                 }
-                if ai_cfg.dictation_cleanup_enabled && ai_cfg.mode != AIProcessingMode::Offline {
+                if ai_cfg.dictation_cleanup_enabled
+                    && !matches!(
+                        ai_cfg.mode,
+                        AIProcessingMode::Offline | AIProcessingMode::Apple | AIProcessingMode::Cli
+                    )
+                {
+                    self.update_indicator_from_settings_with_stage(
+                        "dictation",
+                        "transcribing",
+                        0.0,
+                        None,
+                        Some("Cleaning up…".to_string()),
+                    );
                     cleanup_attempted = true;
                     let terms: Vec<String> = self
                         .store
@@ -4514,14 +5934,17 @@ impl AppState {
                         .into_iter()
                         .map(|w| w.written)
                         .collect();
+                    let forbidden_terms = Self::collect_forbidden_context_terms(target_ctx.as_ref());
                     let ctx_hint = target_ctx.as_ref().map(|c| c.app_name.clone());
                     let rt = self.tokio_rt.clone();
                     let cleanup_started = Instant::now();
                     let cleaned_opt = tokio::task::block_in_place(|| {
-                        rt.block_on(AIEngineService::cleanup_dictation(
+                        rt.block_on(AIEngineService::cleanup_dictation_guarded(
+                            &stt_out.text,
                             &final_text,
                             ctx_hint.as_deref(),
                             &terms,
+                            &forbidden_terms,
                             &ai_cfg,
                         ))
                     });
@@ -4557,6 +5980,7 @@ impl AppState {
             let mut copied_to_clipboard = false;
             let mut auto_sent = false;
             let mut paste_method_used: Option<&'static str> = None;
+            let mut saved_to_history = false;
             if !final_text.is_empty() {
                 if mode == "memo" {
                     let memo = MemoRecord {
@@ -4572,6 +5996,7 @@ impl AppState {
                     self.store.insert_memo(&memo)?;
                     let _ = self.archive.write_memo(&memo);
                     self.memory.index_memo(&memo);
+                    saved_to_history = true;
                 } else if mode == "command" {
                     // Handled asynchronously below via `run_ai_command` so Command Mode
                     // never pastes into the active application or blocks subsequent captures.
@@ -4595,32 +6020,147 @@ impl AppState {
                         external_id: None,
                     };
                     self.store.insert_dictation(&rec)?;
+                    self.has_any_dictation.store(true, Ordering::Relaxed);
                     let _ = self.archive.write_dictation(&rec);
                     self.memory.index_dictation(&rec);
+                    saved_to_history = true;
 
-                    let paste_mode = PasteDeliveryMode::from_wire(&s.paste_delivery_mode);
-                    let paste_started = Instant::now();
-                    let outcome = deliver_text(
-                        &final_text,
-                        true,
-                        s.copy_to_clipboard_enabled,
-                        s.auto_send_enabled,
-                        paste_mode,
-                    )
-                    .ok();
-                    paste_ms = paste_started.elapsed().as_millis() as u64;
-                    did_paste = outcome.as_ref().is_some_and(|o| o.pasted);
-                    copied_to_clipboard = outcome.as_ref().is_some_and(|o| o.copied_to_clipboard);
-                    auto_sent = outcome.as_ref().is_some_and(|o| o.auto_sent);
-                    paste_method_used = outcome.as_ref().map(|o| o.method_used);
-                    show_clipboard_hint = outcome
-                        .as_ref()
-                        .is_some_and(|o| !o.pasted && o.copied_to_clipboard);
+                    // Locked, disconnected or asleep since the recording: keep it in History only.
+                    let delivery_allowed =
+                        || self.runaway_guard.delivery_still_allowed(lifecycle_epoch);
+                    if !opts.suppress_auto_paste && !mic_lost && delivery_allowed() {
+                        let paste_mode = PasteDeliveryMode::from_wire(&s.paste_delivery_mode);
+                        // Only a selection rewrite can damage an unreadable selection; plain
+                        // dictation pastes over it exactly like typing would.
+                        let downgrade_to_clipboard = s.selection_transform_enabled
+                            && target_ctx
+                                .as_ref()
+                                .is_some_and(|c| c.selected_text_unsafe_for_replacement);
+                        let expected_hwnd = if !downgrade_to_clipboard && used_transform {
+                            target_ctx.as_ref().map(|c| c.hwnd).filter(|&h| h != 0)
+                        } else {
+                            None
+                        };
+                        let office_validator = if !downgrade_to_clipboard && used_transform {
+                            target_ctx
+                                .as_ref()
+                                .zip(transformed_expected_selection.as_deref())
+                                .and_then(|(ctx, expected_sel)| {
+                                    crate::win32::selection_safety::requires_live_selection_check(
+                                        &ctx.bundle_id,
+                                        &ctx.window_title,
+                                        ctx.url_hint.as_deref(),
+                                        true,
+                                        Some(expected_sel),
+                                    )
+                                    .then(|| {
+                                        let hwnd = ctx.hwnd;
+                                        let pid = ctx.pid;
+                                        let bundle_id = ctx.bundle_id.clone();
+                                        let expected = expected_sel.to_string();
+                                        move || {
+                                            let live_sel =
+                                                crate::win32::context::read_live_selected_text(
+                                                    hwnd, pid,
+                                                );
+                                            let ok = crate::win32::selection_safety::live_selection_matches(
+                                                live_sel.is_some(),
+                                                live_sel.as_deref(),
+                                                &expected,
+                                            );
+                                            if !ok {
+                                                tracing::warn!(
+                                                    bundle_id = %bundle_id,
+                                                    "Live Office selection changed or became unreadable right before rewrite dispatch; retaining on clipboard only"
+                                                );
+                                            }
+                                            ok
+                                        }
+                                    })
+                                })
+                        } else {
+                            None
+                        };
+                        let enter_validator = if !downgrade_to_clipboard && s.auto_send_enabled {
+                            target_ctx.as_ref().and_then(|ctx| {
+                                ctx.focused_control.as_ref().filter(|_| ctx.hwnd != 0).map(
+                                    |expected_ctrl| {
+                                        let hwnd = ctx.hwnd;
+                                        let pid = ctx.pid;
+                                        let expected_ctrl = expected_ctrl.clone();
+                                        move || {
+                                            let live = crate::win32::context::read_live_focused_control(
+                                                hwnd, pid,
+                                            );
+                                            crate::win32::context::focused_control_matches(
+                                                Some(&expected_ctrl),
+                                                live.as_ref(),
+                                            )
+                                        }
+                                    },
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        let ready_to_paste = || {
+                            delivery_allowed() && office_validator.as_ref().is_none_or(|f| f())
+                        };
+                        let ready_for_enter = || {
+                            delivery_allowed()
+                                && trigger_target_matches(
+                                    trigger_target,
+                                    capture_trigger_target(),
+                                    enter_validator.is_some(),
+                                )
+                                && enter_validator.as_ref().is_none_or(|f| f())
+                        };
+                        let guard = crate::win32::paste::DeliveryGuard {
+                            expected_hwnd,
+                            pre_dispatch_check: Some(&ready_to_paste),
+                            auto_send_check: Some(&ready_for_enter),
+                        };
+                        let paste_started = Instant::now();
+                        let outcome = crate::win32::paste::deliver_text_with_guard(
+                            &final_text,
+                            !downgrade_to_clipboard,
+                            if downgrade_to_clipboard {
+                                true
+                            } else {
+                                s.copy_to_clipboard_enabled
+                            },
+                            if downgrade_to_clipboard {
+                                false
+                            } else {
+                                s.auto_send_enabled
+                            },
+                            paste_mode,
+                            guard,
+                        )
+                        .ok();
+                        paste_ms = paste_started.elapsed().as_millis() as u64;
+                        did_paste = outcome.as_ref().is_some_and(|o| o.pasted);
+                        copied_to_clipboard = outcome.as_ref().is_some_and(|o| o.copied_to_clipboard);
+                        auto_sent = outcome.as_ref().is_some_and(|o| o.auto_sent);
+                        paste_method_used = outcome.as_ref().map(|o| o.method_used);
+                        // Keep the text recoverable: the paste recovery bar offers Copy / Paste.
+                        if !did_paste && !copied_to_clipboard {
+                            copied_to_clipboard = copy_to_clipboard(&final_text).is_ok();
+                        }
+                        show_clipboard_hint = !did_paste && copied_to_clipboard;
+                    }
 
-                    // Schedule post-paste learning only if paste succeeded and target stays focused.
+                    // Schedule post-paste learning only if paste succeeded, target stays focused, and readback is safe.
                     if did_paste && s.auto_learn_vocabulary_enabled && !s.hipaa_mode {
                         if let Some(ref ctx) = target_ctx {
-                            if !ctx.is_excluded && ctx.hwnd != 0 {
+                            if !ctx.is_excluded
+                                && ctx.hwnd != 0
+                                && !crate::win32::selection_safety::bypasses_correction_readback(
+                                    &ctx.bundle_id,
+                                    &ctx.window_title,
+                                    ctx.url_hint.as_deref(),
+                                )
+                            {
                                 let learn_state = Arc::clone(&self);
                                 let pasted_copy = final_text.clone();
                                 let expected_hwnd = ctx.hwnd;
@@ -4698,6 +6238,8 @@ impl AppState {
 
             Ok(DictationStopTelemetry {
                 final_text,
+                model_family: AnalyticsSanitizer::classify_model_family(&stt_out.model_id),
+                mic_lost,
                 show_clipboard_hint,
                 duration_secs,
                 transcription_ms,
@@ -4713,6 +6255,7 @@ impl AppState {
                 used_transform,
                 cleanup_attempted,
                 transform_attempted,
+                saved_to_history,
             })
         })();
 
@@ -4766,6 +6309,7 @@ impl AppState {
             }
         };
         let final_text = telemetry.final_text;
+        let model_family = telemetry.model_family;
         let show_clipboard_hint = telemetry.show_clipboard_hint;
         let duration_secs = telemetry.duration_secs;
 
@@ -4778,7 +6322,10 @@ impl AppState {
             }
             if final_text.trim().is_empty() {
                 self.restore_indicator_after_transient();
-                return Ok(idle_payload);
+                return Ok(StopDictationOutcome {
+                    payload: idle_payload,
+                    saved_to_history: false,
+                });
             }
             let st = Arc::clone(&self);
             let ctx = target_ctx.map(|c| CommandExecutionContext {
@@ -4824,22 +6371,50 @@ impl AppState {
                     }
                 }
             });
-            return Ok(idle_payload);
+            return Ok(StopDictationOutcome {
+                payload: idle_payload,
+                saved_to_history: false,
+            });
         }
 
         // Onboarding practice in Resonant's own window: the text shows in the
         // practice card, so a "Copied. Press Ctrl+V" toast would only confuse.
         let onboarding_self_target = onboarding_open && self_targeted;
         let has_text = !final_text.trim().is_empty();
-        if show_clipboard_hint && !onboarding_self_target {
+        // Paste recovery only applies when delivery was allowed to run: a lock, sleep or a
+        // suppressed auto-paste keeps the text in History only, as on the Mac.
+        let recovery_allowed = mode == "dictation"
+            && has_text
+            && !onboarding_self_target
+            && !opts.suppress_auto_paste
+            && self.runaway_guard.delivery_still_allowed(lifecycle_epoch);
+        if opts.suppress_done_indicator {
+            self.restore_indicator_after_transient();
+        } else if telemetry.mic_lost {
+            crate::runaway_guard::show_microphone_lost_notice(&self, telemetry.saved_to_history);
+        } else if recovery_allowed && !telemetry.did_paste {
+            self.show_paste_recovery(
+                "pasteFailed",
+                final_text.clone(),
+                telemetry.copied_to_clipboard,
+            );
+        } else if recovery_allowed && s.auto_send_enabled && !telemetry.auto_sent {
+            self.show_paste_recovery(
+                "pastedNotSent",
+                final_text.clone(),
+                telemetry.copied_to_clipboard,
+            );
+        } else if show_clipboard_hint && !onboarding_self_target {
             self.show_paste_hint("Copied. Press Ctrl+V to paste.".to_string());
         } else if has_text {
             let label = if mode == "memo" {
                 "Memo saved"
             } else if onboarding_self_target {
                 "Captured"
-            } else {
+            } else if telemetry.did_paste {
                 "Pasted"
+            } else {
+                "Saved to History"
             };
             self.show_dictation_done(label.to_string());
         } else {
@@ -5031,32 +6606,41 @@ impl AppState {
 
         self.push("feed.changed", Value::Null);
         self.push_onboarding_changed();
-        Ok(idle_payload)
+        Ok(StopDictationOutcome {
+            payload: idle_payload,
+            saved_to_history: telemetry.saved_to_history,
+        })
     }
 
     pub fn cancel_dictation(self: &Arc<Self>) {
-        let (sess, ducker) = {
-            let mut guard = self.dictation.lock().expect("dictation lock poisoned");
-            guard.is_recording = false;
-            guard.locked = false;
-            guard.phase = "idle".to_string();
-            guard.session_id = None;
-            guard.target_context = None;
-            guard.target_caret = None;
-            guard.target_window_rect = None;
-            (guard.session.take(), guard.ducker.take())
-        };
+        self.cancel_dictation_with_options(None, None, false);
+    }
+
+    pub(crate) fn finish_detached_dictation_cancel(
+        &self,
+        cancelled_generation: u64,
+        reason: Option<&str>,
+    ) {
+        if let Some(r) = reason {
+            info!(reason = r, "Completed capture cancellation");
+        }
+        let still_current_idle = self
+            .dictation
+            .lock()
+            .map(|d| {
+                d.capture_generation == cancelled_generation
+                    && !d.is_recording
+                    && d.phase == "idle"
+            })
+            .unwrap_or(true);
+        if !still_current_idle {
+            return;
+        }
         self.set_meeting_mic_muted(false);
         if let Ok(hh) = self.hotkey_handle.lock() {
             if let Some(ref h) = *hh {
                 h.sync_recording_active(false);
             }
-        }
-        if let Some(s) = sess {
-            let _ = s.stop();
-        }
-        if let Some(mut d) = ducker {
-            let _ = d.restore();
         }
         self.emit_host(HostEvent::TrayState(if self.is_meeting_recording() {
             TrayVisualState::Meeting
@@ -5072,6 +6656,37 @@ impl AppState {
             onb.is_finishing_capture = false;
         }
         self.push_onboarding_changed();
+    }
+
+    pub(crate) fn cancel_dictation_with_options(
+        self: &Arc<Self>,
+        expected_session_id: Option<&str>,
+        reason: Option<&str>,
+        suppress_sound: bool,
+    ) {
+        let _ = suppress_sound;
+        let (cancelled_gen, sid, sess, ducker) = {
+            let mut guard = self.dictation.lock().expect("dictation lock poisoned");
+            if let Some(expected) = expected_session_id {
+                if guard.session_id.as_deref() != Some(expected) {
+                    return;
+                }
+            }
+            guard.detach_active_for_cancel()
+        };
+        if let Some(ref sid_str) = sid {
+            self.runaway_guard
+                .disarm_if_matching(None, Some(sid_str), false);
+        } else if expected_session_id.is_none() {
+            self.runaway_guard.disarm(false);
+        }
+        if let Some(s) = sess {
+            s.cancel();
+        }
+        if let Some(mut d) = ducker {
+            let _ = d.restore();
+        }
+        self.finish_detached_dictation_cancel(cancelled_gen, reason);
     }
 
     /// CLI helper for `--transcribe-file <wav>`: downloads the ONNX model if requested & missing,
@@ -5160,6 +6775,7 @@ impl AppState {
                 external_id: None,
             };
             self.store.insert_dictation(&rec)?;
+            self.has_any_dictation.store(true, Ordering::Relaxed);
             let _ = self.archive.write_dictation(&rec);
             self.memory.index_dictation(&rec);
             Some(id)
@@ -5178,13 +6794,105 @@ impl AppState {
         })
     }
 
+    fn continuation_candidates(&self) -> Vec<ContinuationCandidate> {
+        self.store
+            .list_meetings(Some(60))
+            .unwrap_or_default()
+            .iter()
+            .filter_map(ContinuationCandidate::from_record)
+            .collect()
+    }
+
+    pub fn is_meeting_recording_or_processing(&self, id: &str) -> bool {
+        if self
+            .enhancing_meeting_ids
+            .lock()
+            .map(|s| s.contains(id))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        self.meeting
+            .lock()
+            .ok()
+            .map(|m| m.is_active_or_starting() && m.session_id.as_deref() == Some(id))
+            .unwrap_or(false)
+    }
+
+    fn build_continuation_seed(&self, meeting_id: &str) -> Result<MeetingContinuationSeed> {
+        let trimmed = meeting_id.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("Meeting id is required"));
+        }
+        if self.is_meeting_recording_or_processing(trimmed) {
+            return Err(anyhow!("That meeting is still finalizing. Try again in a moment."));
+        }
+        let rec = self
+            .store
+            .get_meeting(trimmed)?
+            .ok_or_else(|| anyhow!("Meeting not found"))?;
+        if rec.active_jsonl_path.is_some() {
+            return Err(anyhow!("That meeting is still recording or finalizing."));
+        }
+        Ok(MeetingContinuationSeed::from_record(&rec))
+    }
+
+    fn make_retry_payload(
+        job: &FinalizableMeetingJob,
+        duration_secs: f64,
+        mixed_16k: Vec<f32>,
+        wav_path: Option<std::path::PathBuf>,
+    ) -> PendingMeetingRetry {
+        PendingMeetingRetry {
+            session_id: job.id.clone(),
+            title: job.title.clone(),
+            app_name: job.app_name.clone(),
+            started_at: job.started_at.clone(),
+            ended_at: job.ended_at.clone(),
+            duration_secs,
+            user_notes: job.user_notes.clone(),
+            bookmarks: job.bookmarks_vec.clone(),
+            event_id: job.event_id.clone(),
+            detect_url: job.detect_url.clone(),
+            scheduled_start: job.scheduled_start.clone(),
+            scheduled_end: job.scheduled_end.clone(),
+            organizer: job.organizer.clone(),
+            calendar_name: job.calendar_name.clone(),
+            location: job.location.clone(),
+            people: job.people.clone(),
+            continuation_seed: job.continuation_seed.clone(),
+            mixed_16k,
+            wav_path,
+            screen_scenes: job.screen_scenes.clone(),
+        }
+    }
+
     pub fn meetings_today_dto(&self) -> Value {
         let s = self.settings.snapshot();
+        let now = Utc::now();
+        let candidates = self.continuation_candidates();
+        let interrupted_id = InterruptedMeetingMarkerStore::load_valid(
+            &self.paths.interrupted_meeting_file(),
+            now,
+        )
+        .map(|m| m.meeting_id);
+        let last_auto_stopped = self
+            .last_auto_stopped_meeting_id
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+
         let events: Vec<Value> = if s.meeting_use_calendar_hints {
             self.calendar
                 .todays_events()
                 .into_iter()
                 .map(|ev| {
+                    let recorded_meeting_id =
+                        MeetingContinuationMatcher::recorded_meeting_id_for_event(
+                            &ev.id,
+                            parse_utc(&ev.start),
+                            &candidates,
+                        );
                     json!({
                         "id": ev.id,
                         "title": ev.title,
@@ -5192,6 +6900,7 @@ impl AppState {
                         "end": ev.end,
                         "url": ev.url,
                         "attendees": ev.attendees,
+                        "recordedMeetingId": recorded_meeting_id,
                     })
                 })
                 .collect()
@@ -5199,14 +6908,24 @@ impl AppState {
             Vec::new()
         };
 
-        let mics: Vec<MicSummary> = enumerate_capture_devices()
-            .into_iter()
-            .filter(|d| d.is_available)
-            .map(|d| MicSummary {
-                uid: d.id,
-                name: d.name,
-            })
-            .collect();
+        let has_live_phase = self
+            .meeting
+            .lock()
+            .ok()
+            .and_then(|g| g.phase)
+            .is_some();
+        let mics: Vec<MicSummary> = if has_live_phase {
+            enumerate_capture_devices()
+                .into_iter()
+                .filter(|d| d.is_available)
+                .map(|d| MicSummary {
+                    uid: d.id,
+                    name: d.name,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let mut raw_audio_health: Option<crate::audio::MeetingAudioHealth> = None;
         let live = self
@@ -5243,6 +6962,18 @@ impl AppState {
                 if dismissed {
                     return None;
                 }
+                let cont_match = MeetingContinuationMatcher::match_target(
+                    &ContinuationTarget {
+                        calendar_event_id: None,
+                        scheduled_start: None,
+                        conferencing_url: det.conferencing_url.clone(),
+                        detected_app_name: Some(det.app_name.clone()),
+                        interrupted_meeting_id: interrupted_id.clone(),
+                        last_auto_stopped_meeting_id: last_auto_stopped.clone(),
+                        now,
+                    },
+                    &candidates,
+                );
                 Some(crate::meetings::LiveMeetingSnapshot {
                     phase: "detecting".to_string(),
                     meeting_id: None,
@@ -5265,6 +6996,8 @@ impl AppState {
                     mic_uid: None,
                     active_mic_uid: None,
                     detect_url: det.conferencing_url,
+                    continuing_meeting_id: cont_match.as_ref().map(|m| m.entry_id.clone()),
+                    continuing_meeting_title: cont_match.as_ref().map(|m| m.title.clone()),
                     auto_stop_at: None,
                     auto_stop_reason: None,
                     saved_meeting_id: None,
@@ -5275,6 +7008,12 @@ impl AppState {
                     saved_filing_dismissed: None,
                     ai_engine_id: None,
                     ai_engine_label: None,
+                    screen_context_enabled: Some(s.meeting_screen_context_enabled),
+                    screen_share_active: None,
+                    screen_capture_paused: None,
+                    screen_share_presenter: None,
+                    screen_scene_count: None,
+                    latest_screen_scene: None,
                 })
             });
 
@@ -5308,10 +7047,34 @@ impl AppState {
             }
         }
 
+        let suppress_recent_continuable = self
+            .meeting
+            .lock()
+            .ok()
+            .map(|m| m.is_active_or_starting())
+            .unwrap_or(false);
+        let recent_continuable: Option<ContinuableMeetingDTO> = if !suppress_recent_continuable {
+            MeetingContinuationMatcher::most_recent_continuable(
+                &candidates,
+                interrupted_id.as_deref(),
+                now,
+                RECENT_CONTINUABLE_MAX_AGE_SECS,
+            )
+            .map(|m| ContinuableMeetingDTO {
+                id: m.entry_id,
+                title: m.title,
+                ended_at: m.ended_at.to_rfc3339(),
+                interrupted: m.is_interrupted,
+            })
+        } else {
+            None
+        };
+
         json!({
             "calendarAccess": s.meeting_use_calendar_hints,
             "events": events,
             "live": live,
+            "recentContinuable": recent_continuable,
         })
     }
 
@@ -5326,6 +7089,7 @@ impl AppState {
         self: Arc<Self>,
         event_id: Option<&str>,
         room_mode: bool,
+        force_new: bool,
     ) -> Result<Value> {
         let s = self.settings.snapshot();
         let cal_ev = event_id.and_then(|eid| {
@@ -5355,14 +7119,67 @@ impl AppState {
             .and_then(|e| e.url.clone())
             .or_else(|| detected.as_ref().and_then(|d| d.conferencing_url.clone()));
 
+        if !force_new && !room_mode {
+            let now = Utc::now();
+            let candidates = self.continuation_candidates();
+            let interrupted_id = InterruptedMeetingMarkerStore::load_valid(
+                &self.paths.interrupted_meeting_file(),
+                now,
+            )
+            .map(|m| m.meeting_id);
+            let last_auto_stopped = self
+                .last_auto_stopped_meeting_id
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            if let Some(matched) = MeetingContinuationMatcher::match_target(
+                &ContinuationTarget {
+                    calendar_event_id: event_id.map(String::from),
+                    scheduled_start: cal_ev.as_ref().and_then(|e| parse_utc(&e.start)),
+                    conferencing_url: detect_url.clone(),
+                    detected_app_name: app_name.clone(),
+                    interrupted_meeting_id: interrupted_id,
+                    last_auto_stopped_meeting_id: last_auto_stopped,
+                    now,
+                },
+                &candidates,
+            ) {
+                if matched.strength == MatchStrength::Strong
+                    && !self.is_meeting_recording_or_processing(&matched.entry_id)
+                {
+                    return self.continue_meeting(&matched.entry_id, room_mode);
+                }
+            }
+        }
+
         let (_, routing) = self.resolve_mic_routing();
         let mic_uid = routing.resolved_device.as_ref().map(|d| d.id.clone());
         let mic_name = routing.resolved_device_name.clone();
-
-        let normalized_app =
-            AnalyticsSanitizer::normalize_meeting_app_name(app_name.as_deref(), room_mode);
         let is_calendar_backed = cal_ev.is_some();
-        let capture_mode = if room_mode { "room" } else { "meeting" };
+        let cal_people: Vec<Person> = cal_ev
+            .as_ref()
+            .map(|e| {
+                e.attendee_names
+                    .iter()
+                    .filter_map(|raw| {
+                        let t = raw.trim();
+                        if t.is_empty() {
+                            None
+                        } else if t.contains('@') {
+                            Some(Person {
+                                name: None,
+                                email: Some(t.to_string()),
+                            })
+                        } else {
+                            Some(Person {
+                                name: Some(t.to_string()),
+                                email: None,
+                            })
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let (session_id, prior_auto_stop) = {
             let mut m = self.meeting.lock().expect("meeting lock poisoned");
@@ -5380,11 +7197,19 @@ impl AppState {
             m.mic_name = mic_name.clone();
             let sid = m.start_session(
                 title,
-                app_name,
+                app_name.clone(),
                 event_id.map(String::from),
                 detect_url,
                 room_mode,
             );
+            if let Some(ref ev) = cal_ev {
+                m.scheduled_start = Some(ev.start.clone());
+                m.scheduled_end = Some(ev.end.clone());
+                m.organizer = ev.organizer.clone();
+                m.calendar_name = ev.calendar_name.clone();
+                m.location = ev.location.clone();
+                m.people = cal_people;
+            }
             m.tracked_process_hint = process_hint;
             m.phase = Some(MeetingPhase::Starting);
             let prior_auto_stop = m.last_auto_stopped.take();
@@ -5415,6 +7240,133 @@ impl AppState {
         } else {
             None
         };
+
+        self.launch_meeting_capture(
+            session_id,
+            mic_uid,
+            wav_path,
+            room_mode,
+            app_name,
+            is_calendar_backed,
+            false,
+        )
+    }
+
+    pub fn continue_meeting(
+        self: Arc<Self>,
+        meeting_id: &str,
+        room_mode: bool,
+    ) -> Result<Value> {
+        let s = self.settings.snapshot();
+        {
+            let m = self.meeting.lock().expect("meeting lock poisoned");
+            if m.is_active_or_starting() {
+                drop(m);
+                return Ok(self.meetings_today_dto());
+            }
+            if m.phase == Some(MeetingPhase::Error) && m.pending_retry.is_some() {
+                drop(m);
+                return Err(anyhow!(
+                    "Previous meeting failed to transcribe and has unsaved audio. Retry transcription or dismiss it before continuing."
+                ));
+            }
+        }
+
+        let seed = self.build_continuation_seed(meeting_id)?;
+        let detected = detect_running_meeting();
+        let override_app_name = detected.as_ref().and_then(|d| {
+            let compatible = seed
+                .prior_app_name
+                .as_deref()
+                .is_none_or(|p| p.eq_ignore_ascii_case(&d.app_name));
+            if compatible {
+                Some(d.app_name.clone())
+            } else {
+                None
+            }
+        });
+        let override_detect_url = detected.as_ref().and_then(|d| {
+            let compatible = override_app_name.is_some();
+            if compatible {
+                d.conferencing_url.clone()
+            } else {
+                None
+            }
+        });
+
+        let is_calendar_backed = seed.prior_calendar_event_id.is_some();
+        let effective_app_name = override_app_name
+            .clone()
+            .or_else(|| seed.prior_app_name.clone());
+        let has_prior_audio = seed.prior_audio_path.is_some();
+
+        let (_, routing) = self.resolve_mic_routing();
+        let mic_uid = routing.resolved_device.as_ref().map(|d| d.id.clone());
+        let mic_name = routing.resolved_device_name.clone();
+
+        let session_id = {
+            let mut m = self.meeting.lock().expect("meeting lock poisoned");
+            if m.is_active_or_starting() {
+                drop(m);
+                return Ok(self.meetings_today_dto());
+            }
+            if m.phase == Some(MeetingPhase::Error) && m.pending_retry.is_some() {
+                drop(m);
+                return Err(anyhow!(
+                    "Previous meeting failed to transcribe and has unsaved audio. Retry transcription or dismiss it before continuing."
+                ));
+            }
+            m.mic_uid = mic_uid.clone();
+            m.mic_name = mic_name.clone();
+            let sid = m.start_continued_session(
+                seed,
+                override_app_name,
+                override_detect_url,
+                room_mode,
+            );
+            m.phase = Some(MeetingPhase::Starting);
+            sid
+        };
+
+        let wav_path = if s.meeting_save_audio && !s.hipaa_mode {
+            if has_prior_audio {
+                Some(
+                    self.paths
+                        .audio_dir
+                        .join(format!("meeting_{session_id}_seg_{}.wav", Uuid::new_v4().simple())),
+                )
+            } else {
+                Some(self.paths.audio_dir.join(format!("meeting_{session_id}.wav")))
+            }
+        } else {
+            None
+        };
+
+        self.launch_meeting_capture(
+            session_id,
+            mic_uid,
+            wav_path,
+            room_mode,
+            effective_app_name,
+            is_calendar_backed,
+            true,
+        )
+    }
+
+    fn launch_meeting_capture(
+        self: Arc<Self>,
+        session_id: String,
+        mic_uid: Option<String>,
+        wav_path: Option<std::path::PathBuf>,
+        room_mode: bool,
+        app_name: Option<String>,
+        is_calendar_backed: bool,
+        is_continuation: bool,
+    ) -> Result<Value> {
+        let s = self.settings.snapshot();
+        let normalized_app =
+            AnalyticsSanitizer::normalize_meeting_app_name(app_name.as_deref(), room_mode);
+        let capture_mode = if room_mode { "room" } else { "meeting" };
 
         let paused_media = if s.pause_media_while_recording {
             toggle_media_play_pause().is_ok()
@@ -5495,6 +7447,7 @@ impl AppState {
                     *lb = Some(loopback);
                     m.phase = Some(MeetingPhase::Recording);
                     m.paused_media = paused_media;
+                    m.screen_context_enabled = s.meeting_screen_context_enabled;
                     None
                 } else {
                     m.phase = Some(MeetingPhase::Processing);
@@ -5533,9 +7486,22 @@ impl AppState {
             return Ok(self.meetings_today_dto());
         }
 
+        self.persist_active_meeting_row();
         self.emit_host(HostEvent::TrayState(TrayVisualState::Meeting));
         self.emit_host(HostEvent::RefreshTrayMenu);
-        if s.meeting_indicator_style == "screenEdge" {
+        if s.meeting_auto_open_floating_notes {
+            if let Ok(mut c) = self.companion.lock() {
+                c.set_mode("panel");
+                c.dismissed_until_new_meeting = false;
+            }
+            self.emit_host(HostEvent::SetCompanionMode("panel".to_string()));
+            self.push_to(Surface::Companion, "companion.mode", json!({ "mode": "panel" }));
+            if s.meeting_indicator_style == "screenEdge" {
+                self.hide_indicator();
+            } else {
+                self.emit_meeting_indicator(0.0);
+            }
+        } else if s.meeting_indicator_style == "screenEdge" {
             if let Ok(mut c) = self.companion.lock() {
                 c.set_mode("dock");
                 c.dismissed_until_new_meeting = false;
@@ -5547,6 +7513,7 @@ impl AppState {
             self.emit_meeting_indicator(0.0);
         }
         self.push("meeting.changed", Value::Null);
+        self.sync_meeting_screen_worker();
         self.analytics.capture(
             "meeting_recording_started",
             build_props([
@@ -5555,6 +7522,7 @@ impl AppState {
                 ("backend", json!(s.meeting_transcription_backend)),
                 ("is_calendar_backed", json!(is_calendar_backed)),
                 ("room_mode", json!(room_mode)),
+                ("continued", json!(is_continuation)),
             ]),
         );
         Ok(self.meetings_today_dto())
@@ -5582,6 +7550,487 @@ impl AppState {
             c.set_mode("closed");
         }
         self.emit_host(HostEvent::SetCompanionMode("closed".to_string()));
+    }
+
+    pub fn is_app_terminating(&self) -> bool {
+        self.app_terminating.load(Ordering::Acquire)
+    }
+
+    pub fn mark_app_terminating(&self) -> bool {
+        self.app_terminating.swap(true, Ordering::SeqCst)
+    }
+
+    fn build_record_from_recorder_state(
+        m: &MeetingRecorderState,
+        wav_path: Option<std::path::PathBuf>,
+        duration_seconds: f64,
+        ended_at: Option<String>,
+        active_jsonl_path: Option<String>,
+    ) -> MeetingRecord {
+        let id = m
+            .session_id
+            .clone()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let title = m.title.clone().unwrap_or_else(|| "Meeting".to_string());
+        let started_at = m
+            .started_at_iso
+            .clone()
+            .unwrap_or_else(|| Utc::now().to_rfc3339());
+        let bookmarks: Vec<Bookmark> = m
+            .bookmarks
+            .iter()
+            .map(|b| Bookmark {
+                label: b.label.clone(),
+                seconds: b.seconds,
+            })
+            .collect();
+        let user_notes = if m.notes.trim().is_empty() {
+            None
+        } else {
+            Some(m.notes.clone())
+        };
+
+        if let Some(ref seed) = m.continuation_seed {
+            let (_, _, prior_transcript_md, prior_word_count) = merge_continued_transcript(
+                &seed.prior_transcript_lines,
+                &seed.prior_speaker_aliases,
+                &[],
+                0.0,
+            );
+            let effective_audio = wav_path.or_else(|| seed.prior_audio_path.clone());
+            MeetingRecord {
+                id,
+                title: if title.trim().is_empty() {
+                    seed.prior_title.clone()
+                } else {
+                    title
+                },
+                started_at: seed.original_started_at.clone(),
+                ended_at,
+                scheduled_start: seed
+                    .prior_scheduled_start
+                    .clone()
+                    .or_else(|| m.scheduled_start.clone()),
+                scheduled_end: seed
+                    .prior_scheduled_end
+                    .clone()
+                    .or_else(|| m.scheduled_end.clone()),
+                duration_seconds: duration_seconds.max(seed.prior_recorded_seconds),
+                word_count: prior_word_count,
+                app_name: m.app_name.clone().or_else(|| seed.prior_app_name.clone()),
+                conferencing_url: m
+                    .detect_url
+                    .clone()
+                    .or_else(|| seed.prior_conferencing_url.clone()),
+                organizer: seed.prior_organizer.clone().or_else(|| m.organizer.clone()),
+                calendar_name: seed
+                    .prior_calendar_name
+                    .clone()
+                    .or_else(|| m.calendar_name.clone()),
+                location: seed.prior_location.clone().or_else(|| m.location.clone()),
+                calendar_account: seed.prior_calendar_account.clone(),
+                is_recurring: seed.prior_is_recurring,
+                summary: seed.prior_summary.clone(),
+                enhanced_notes: seed.prior_enhanced_notes.clone(),
+                user_notes,
+                post_meeting_notes: seed.prior_post_meeting_notes.clone(),
+                action_items: seed.prior_action_items.clone(),
+                bookmarks,
+                people: if seed.prior_people.is_empty() {
+                    m.people.clone()
+                } else {
+                    seed.prior_people.clone()
+                },
+                transcript_md: prior_transcript_md,
+                refined_transcript_md: seed.prior_refined_transcript_md.clone(),
+                speaker_aliases: seed.prior_speaker_aliases.clone(),
+                has_audio: effective_audio.is_some(),
+                audio_path: effective_audio.map(|p| p.to_string_lossy().to_string()),
+                folder_id: seed.prior_folder_id.clone(),
+                pinned: seed.prior_pinned,
+                template_id: seed.prior_template_id.clone(),
+                active_jsonl_path,
+                tags: seed.prior_tags.clone(),
+                enhanced_notes_engine: seed.prior_enhanced_notes_engine.clone(),
+                calendar_event_id: m
+                    .event_id
+                    .clone()
+                    .or_else(|| seed.prior_calendar_event_id.clone()),
+                screen_scenes: seed.merged_screen_scenes(&m.screen_scenes),
+            }
+        } else {
+            MeetingRecord {
+                id,
+                title,
+                started_at,
+                ended_at,
+                scheduled_start: m.scheduled_start.clone(),
+                scheduled_end: m.scheduled_end.clone(),
+                duration_seconds,
+                word_count: 0,
+                app_name: m.app_name.clone(),
+                conferencing_url: m.detect_url.clone(),
+                organizer: m.organizer.clone(),
+                calendar_name: m.calendar_name.clone(),
+                location: m.location.clone(),
+                calendar_account: None,
+                is_recurring: false,
+                summary: None,
+                enhanced_notes: None,
+                user_notes,
+                post_meeting_notes: None,
+                action_items: Vec::new(),
+                bookmarks,
+                people: m.people.clone(),
+                transcript_md: None,
+                refined_transcript_md: None,
+                speaker_aliases: HashMap::new(),
+                has_audio: wav_path.is_some(),
+                audio_path: wav_path.map(|p| p.to_string_lossy().to_string()),
+                folder_id: None,
+                pinned: false,
+                template_id: None,
+                active_jsonl_path,
+                tags: Vec::new(),
+                enhanced_notes_engine: None,
+                screen_scenes: m.screen_scenes.clone(),
+                calendar_event_id: m.event_id.clone(),
+            }
+        }
+    }
+
+    pub fn persist_active_meeting_row(&self) {
+        let draft = {
+            let Ok(m) = self.meeting.lock() else {
+                return;
+            };
+            if !m.is_recording() {
+                return;
+            }
+            let active_secs = m.active_seconds();
+            Self::build_record_from_recorder_state(
+                &m,
+                None,
+                active_secs,
+                None,
+                Some("live".to_string()),
+            )
+        };
+        if let Err(err) = self.store.insert_meeting(&draft) {
+            warn!(error = %err, "Failed persisting active meeting row");
+            return;
+        }
+        if let Ok(mut guard) = self.last_note_autosave_at.lock() {
+            *guard = Some(Instant::now());
+        }
+    }
+
+    pub fn autosave_active_meeting(&self) {
+        let payload = {
+            let Ok(m) = self.meeting.lock() else {
+                return;
+            };
+            if !m.is_recording() {
+                return;
+            }
+            let Some(id) = m.session_id.clone() else {
+                return;
+            };
+            let notes = if m.notes.trim().is_empty() {
+                None
+            } else {
+                Some(m.notes.clone())
+            };
+            let bookmarks: Vec<Bookmark> = m
+                .bookmarks
+                .iter()
+                .map(|b| Bookmark {
+                    label: b.label.clone(),
+                    seconds: b.seconds,
+                })
+                .collect();
+            (id, notes, bookmarks, m.active_seconds())
+        };
+        let (id, notes, bookmarks, active_secs) = payload;
+        let now_iso = Utc::now().to_rfc3339();
+        match self.store.autosave_meeting_notes(
+            &id,
+            notes.as_deref(),
+            &bookmarks,
+            active_secs,
+            &now_iso,
+        ) {
+            Ok(true) => {
+                if let Ok(mut guard) = self.last_note_autosave_at.lock() {
+                    *guard = Some(Instant::now());
+                }
+            }
+            Ok(false) => {
+                self.persist_active_meeting_row();
+            }
+            Err(err) => {
+                warn!(error = %err, meeting_id = %id, "Failed autosaving live meeting notes");
+            }
+        }
+    }
+
+    pub fn autosave_active_meeting_if_due(&self, interval: Duration) {
+        let is_due = self
+            .last_note_autosave_at
+            .lock()
+            .ok()
+            .map(|g| g.is_none_or(|last| last.elapsed() >= interval))
+            .unwrap_or(true);
+        if is_due {
+            self.autosave_active_meeting();
+        }
+    }
+
+    pub fn recover_interrupted_meetings_on_startup(&self) {
+        let active = match self.store.list_active_meetings() {
+            Ok(rows) => rows,
+            Err(err) => {
+                warn!(error = %err, "Failed listing interrupted active meetings on startup");
+                return;
+            }
+        };
+        if active.is_empty() {
+            return;
+        }
+        let now = Utc::now();
+        let mut latest_marker: Option<(String, chrono::DateTime<Utc>)> = None;
+
+        for mut rec in active {
+            rec.active_jsonl_path = None;
+            let ended_dt = rec
+                .ended_at
+                .as_deref()
+                .and_then(parse_utc)
+                .or_else(|| parse_utc(&rec.started_at))
+                .unwrap_or(now);
+            if rec.ended_at.is_none() {
+                rec.ended_at = Some(ended_dt.to_rfc3339());
+            }
+            if let Err(err) = self.store.insert_meeting(&rec) {
+                warn!(error = %err, meeting_id = %rec.id, "Failed finalizing recovered meeting");
+                continue;
+            }
+            let _ = self.archive.write_meeting(&rec);
+
+            let age = (now - ended_dt).num_seconds();
+            if (-60..=INTERRUPTED_WINDOW_SECS).contains(&age) {
+                let replace = latest_marker
+                    .as_ref()
+                    .is_none_or(|(_, prev_dt)| ended_dt > *prev_dt);
+                if replace {
+                    latest_marker = Some((rec.id.clone(), ended_dt));
+                }
+            }
+        }
+
+        if let Some((mid, ended_dt)) = latest_marker {
+            let marker_path = self.paths.interrupted_meeting_file();
+            if InterruptedMeetingMarkerStore::load_valid(&marker_path, now).is_none() {
+                if let Err(err) = InterruptedMeetingMarkerStore::save(&marker_path, &mid, ended_dt) {
+                    warn!(error = %err, meeting_id = %mid, "Failed saving interrupted meeting marker");
+                }
+            }
+        }
+    }
+
+    pub fn prepare_for_shutdown(self: &Arc<Self>) {
+        if self.mark_app_terminating() {
+            return;
+        }
+
+        enum ShutdownAction {
+            None,
+            SaveRecording {
+                draft: MeetingRecord,
+                seed: Option<MeetingContinuationSeed>,
+                seg_fallback_secs: f64,
+                paused_media: bool,
+                loopback: Option<MeetingLoopbackSession>,
+            },
+            SaveRetry(MeetingRecord),
+        }
+
+        let now = Utc::now();
+        let now_iso = now.to_rfc3339();
+
+        let action = {
+            let mut m = self.meeting.lock().expect("meeting lock poisoned");
+            if m.phase == Some(MeetingPhase::Starting) {
+                m.cancel_requested = true;
+                m.phase = None;
+                let pm = std::mem::take(&mut m.paused_media);
+                drop(m);
+                let lb = self
+                    .meeting_loopback
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take());
+                if let Some(lb_sess) = lb {
+                    let _ = lb_sess.stop();
+                }
+                if pm {
+                    let _ = toggle_media_play_pause();
+                }
+                return;
+            } else if m.is_recording() {
+                let total_active = m.active_seconds();
+                let seed = m.continuation_seed.clone();
+                let seg_fallback_secs = if let Some(ref s) = seed {
+                    (total_active - s.prior_recorded_seconds.max(0.0)).max(0.0)
+                } else {
+                    total_active
+                };
+                let draft = Self::build_record_from_recorder_state(
+                    &m,
+                    None,
+                    total_active,
+                    Some(now_iso.clone()),
+                    None,
+                );
+                let pm = std::mem::take(&mut m.paused_media);
+                m.phase = None;
+                m.session_id = None;
+                m.continuation_seed = None;
+                m.auto_stop_at = None;
+                let lb = self
+                    .meeting_loopback
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take());
+                ShutdownAction::SaveRecording {
+                    draft,
+                    seed,
+                    seg_fallback_secs,
+                    paused_media: pm,
+                    loopback: lb,
+                }
+            } else if m.phase == Some(MeetingPhase::Error) {
+                if let Some(retry) = m.pending_retry.take() {
+                    m.phase = None;
+                    m.error_message = None;
+                    let bookmarks = retry
+                        .bookmarks
+                        .into_iter()
+                        .map(|b| Bookmark {
+                            label: b.label,
+                            seconds: b.seconds,
+                        })
+                        .collect();
+                    let rec = MeetingRecord {
+                        id: retry.session_id,
+                        title: retry.title,
+                        started_at: retry.started_at,
+                        ended_at: Some(retry.ended_at),
+                        scheduled_start: retry.scheduled_start,
+                        scheduled_end: retry.scheduled_end,
+                        duration_seconds: retry.duration_secs,
+                        word_count: 0,
+                        app_name: retry.app_name,
+                        conferencing_url: retry.detect_url,
+                        organizer: retry.organizer,
+                        calendar_name: retry.calendar_name,
+                        location: retry.location,
+                        calendar_account: None,
+                        is_recurring: false,
+                        summary: None,
+                        enhanced_notes: None,
+                        user_notes: if retry.user_notes.trim().is_empty() {
+                            None
+                        } else {
+                            Some(retry.user_notes)
+                        },
+                        post_meeting_notes: None,
+                        action_items: Vec::new(),
+                        bookmarks,
+                        people: retry.people,
+                        transcript_md: None,
+                        refined_transcript_md: None,
+                        speaker_aliases: HashMap::new(),
+                        has_audio: retry.wav_path.is_some(),
+                        audio_path: retry.wav_path.map(|p| p.to_string_lossy().to_string()),
+                        folder_id: None,
+                        pinned: false,
+                        template_id: None,
+                        active_jsonl_path: None,
+                        tags: Vec::new(),
+                        enhanced_notes_engine: None,
+                        calendar_event_id: retry.event_id,
+                        screen_scenes: retry.screen_scenes,
+                    };
+                    ShutdownAction::SaveRetry(rec)
+                } else {
+                    ShutdownAction::None
+                }
+            } else {
+                ShutdownAction::None
+            }
+        };
+
+        let saved_rec = match action {
+            ShutdownAction::None => None,
+            ShutdownAction::SaveRetry(rec) => Some(rec),
+            ShutdownAction::SaveRecording {
+                mut draft,
+                seed,
+                seg_fallback_secs,
+                paused_media,
+                loopback,
+            } => {
+                if paused_media {
+                    let _ = toggle_media_play_pause();
+                }
+                let (seg_dur, seg_wav) = if let Some(lb) = loopback {
+                    match lb.stop() {
+                        Ok(cap) => (cap.duration_secs.max(seg_fallback_secs), cap.wav_path),
+                        Err(err) => {
+                            warn!(error = %err, "Failed stopping meeting loopback cleanly on shutdown");
+                            (seg_fallback_secs, None)
+                        }
+                    }
+                } else {
+                    (seg_fallback_secs, None)
+                };
+
+                if let Some(ref s) = seed {
+                    draft.duration_seconds = s.prior_recorded_seconds + seg_dur;
+                    let final_wav = match (&s.prior_audio_path, seg_wav) {
+                        (Some(prior_wav), Some(new_wav)) if prior_wav != &new_wav => {
+                            merge_stereo_wav_segments(prior_wav, &new_wav).ok().or_else(|| Some(prior_wav.clone()))
+                        }
+                        (Some(prior_wav), _) => Some(prior_wav.clone()),
+                        (None, new_opt) => new_opt,
+                    };
+                    draft.has_audio = final_wav.is_some();
+                    draft.audio_path = final_wav.map(|p| p.to_string_lossy().to_string());
+                } else {
+                    draft.duration_seconds = seg_dur;
+                    if let Some(wav) = seg_wav {
+                        draft.has_audio = true;
+                        draft.audio_path = Some(wav.to_string_lossy().to_string());
+                    }
+                }
+                Some(draft)
+            }
+        };
+
+        if let Some(rec) = saved_rec {
+            if let Err(err) = self.store.insert_meeting(&rec) {
+                warn!(error = %err, meeting_id = %rec.id, "Failed flushing interrupted meeting on shutdown");
+            } else {
+                let _ = self.archive.write_meeting(&rec);
+                self.memory.index_meeting(&rec);
+                let _ = InterruptedMeetingMarkerStore::save(
+                    &self.paths.interrupted_meeting_file(),
+                    &rec.id,
+                    now,
+                );
+            }
+        }
     }
 
     fn transcribe_meeting_chunked(
@@ -5681,8 +8130,10 @@ impl AppState {
 
         let s = self.settings.snapshot();
         let job = if let Some(retry) = retry_payload {
+            self.stop_meeting_screen_worker();
             FinalizableMeetingJob {
                 id: retry.session_id,
+                screen_scenes: retry.screen_scenes,
                 title: retry.title,
                 app_name: retry.app_name,
                 started_at: retry.started_at,
@@ -5692,6 +8143,14 @@ impl AppState {
                 bookmarks_vec: retry.bookmarks,
                 event_id: retry.event_id,
                 detect_url: retry.detect_url,
+                scheduled_start: retry.scheduled_start,
+                scheduled_end: retry.scheduled_end,
+                organizer: retry.organizer,
+                calendar_name: retry.calendar_name,
+                location: retry.location,
+                people: retry.people,
+                continuation_seed: retry.continuation_seed,
+                auto_stopped,
                 retry_mixed: Some(retry.mixed_16k),
                 retry_wav: retry.wav_path,
                 loopback: None,
@@ -5719,6 +8178,13 @@ impl AppState {
                     m.auto_stop_at = None;
                     m.auto_stop_reason = None;
                     let pm = std::mem::take(&mut m.paused_media);
+                    let total_active = m.active_seconds();
+                    let continuation_seed = m.continuation_seed.take();
+                    let seg_fallback_secs = if let Some(ref seed) = continuation_seed {
+                        (total_active - seed.prior_recorded_seconds.max(0.0)).max(0.0)
+                    } else {
+                        total_active
+                    };
                     let snap = (
                         m.session_id
                             .clone()
@@ -5728,12 +8194,28 @@ impl AppState {
                         m.started_at_iso
                             .clone()
                             .unwrap_or_else(|| Utc::now().to_rfc3339()),
-                        m.active_seconds(),
+                        seg_fallback_secs,
                         m.notes.clone(),
                         m.bookmarks.clone(),
                         m.event_id.clone(),
                         m.detect_url.clone(),
+                        m.scheduled_start.clone(),
+                        m.scheduled_end.clone(),
+                        m.organizer.clone(),
+                        m.calendar_name.clone(),
+                        m.location.clone(),
+                        m.people.clone(),
+                        continuation_seed,
                         !m.system_audio_enabled,
+                        {
+                            let final_secs = m.active_seconds();
+                            if let Some(last) = m.screen_scenes.last_mut() {
+                                last.ended_at_seconds = last.ended_at_seconds.max(final_secs);
+                                last.dwell_seconds =
+                                    (last.ended_at_seconds - last.started_at_seconds).max(0.0);
+                            }
+                            std::mem::take(&mut m.screen_scenes)
+                        },
                     );
                     let lb = self
                         .meeting_loopback
@@ -5744,6 +8226,7 @@ impl AppState {
                 }
             };
 
+            self.stop_meeting_screen_worker();
             if cancelled_starting {
                 if paused_media {
                     let _ = toggle_media_play_pause();
@@ -5753,8 +8236,26 @@ impl AppState {
                 return Ok(self.meetings_today_dto());
             }
 
-            let (id, title, app_name, started_at, fallback_secs, user_notes, bookmarks_vec, event_id, detect_url, room_mode) =
-                snapshot.expect("recording snapshot");
+            let (
+                id,
+                title,
+                app_name,
+                started_at,
+                fallback_secs,
+                user_notes,
+                bookmarks_vec,
+                event_id,
+                detect_url,
+                scheduled_start,
+                scheduled_end,
+                organizer,
+                calendar_name,
+                location,
+                people,
+                continuation_seed,
+                room_mode,
+                screen_scenes,
+            ) = snapshot.expect("recording snapshot");
             if paused_media {
                 let _ = toggle_media_play_pause();
             }
@@ -5775,6 +8276,7 @@ impl AppState {
             }
             FinalizableMeetingJob {
                 id,
+                screen_scenes,
                 title,
                 app_name,
                 started_at,
@@ -5784,6 +8286,14 @@ impl AppState {
                 bookmarks_vec,
                 event_id,
                 detect_url,
+                scheduled_start,
+                scheduled_end,
+                organizer,
+                calendar_name,
+                location,
+                people,
+                continuation_seed,
+                auto_stopped,
                 retry_mixed: None,
                 retry_wav: None,
                 loopback,
@@ -5793,6 +8303,9 @@ impl AppState {
 
         // Close floating companion immediately and clear live recording indicators.
         self.close_companion_immediately();
+        if let Ok(mut dismissed) = self.dismissed_meeting_keys.lock() {
+            dismissed.clear();
+        }
         self.emit_host(HostEvent::TrayState(TrayVisualState::Idle));
         self.emit_host(HostEvent::RefreshTrayMenu);
         self.hide_indicator();
@@ -5807,47 +8320,119 @@ impl AppState {
                 seconds: b.seconds,
             })
             .collect();
-        let provisional = MeetingRecord {
-            id: job.id.clone(),
-            title: job.title.clone(),
-            started_at: job.started_at.clone(),
-            ended_at: Some(job.ended_at.clone()),
-            scheduled_start: None,
-            scheduled_end: None,
-            duration_seconds: job.fallback_secs,
-            word_count: 0,
-            app_name: job.app_name.clone(),
-            conferencing_url: job.detect_url.clone(),
-            organizer: None,
-            calendar_name: None,
-            location: None,
-            calendar_account: None,
-            is_recurring: false,
-            summary: None,
-            enhanced_notes: None,
-            user_notes: if job.user_notes.trim().is_empty() {
-                None
-            } else {
-                Some(job.user_notes.clone())
-            },
-            post_meeting_notes: None,
-            action_items: Vec::new(),
-            bookmarks: provisional_bookmarks,
-            people: Vec::<Person>::new(),
-            transcript_md: None,
-            refined_transcript_md: None,
-            speaker_aliases: HashMap::new(),
-            has_audio: job.retry_wav.is_some(),
-            audio_path: job
-                .retry_wav
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string()),
-            folder_id: None,
-            pinned: false,
-            template_id: None,
-            active_jsonl_path: None,
-            tags: Vec::new(),
-            enhanced_notes_engine: None,
+        let provisional = if let Some(ref seed) = job.continuation_seed {
+            let (_, _, prior_transcript_md, prior_word_count) = merge_continued_transcript(
+                &seed.prior_transcript_lines,
+                &seed.prior_speaker_aliases,
+                &[],
+                0.0,
+            );
+            let audio_ref = job.retry_wav.as_ref().or(seed.prior_audio_path.as_ref());
+            MeetingRecord {
+                id: job.id.clone(),
+                title: job.title.clone(),
+                started_at: seed.original_started_at.clone(),
+                ended_at: Some(job.ended_at.clone()),
+                scheduled_start: seed
+                    .prior_scheduled_start
+                    .clone()
+                    .or_else(|| job.scheduled_start.clone()),
+                scheduled_end: seed
+                    .prior_scheduled_end
+                    .clone()
+                    .or_else(|| job.scheduled_end.clone()),
+                duration_seconds: seed.prior_recorded_seconds + job.fallback_secs,
+                word_count: prior_word_count,
+                app_name: job.app_name.clone().or_else(|| seed.prior_app_name.clone()),
+                conferencing_url: job
+                    .detect_url
+                    .clone()
+                    .or_else(|| seed.prior_conferencing_url.clone()),
+                organizer: seed.prior_organizer.clone().or_else(|| job.organizer.clone()),
+                calendar_name: seed
+                    .prior_calendar_name
+                    .clone()
+                    .or_else(|| job.calendar_name.clone()),
+                location: seed.prior_location.clone().or_else(|| job.location.clone()),
+                calendar_account: seed.prior_calendar_account.clone(),
+                is_recurring: seed.prior_is_recurring,
+                summary: seed.prior_summary.clone(),
+                enhanced_notes: seed.prior_enhanced_notes.clone(),
+                user_notes: if job.user_notes.trim().is_empty() {
+                    None
+                } else {
+                    Some(job.user_notes.clone())
+                },
+                post_meeting_notes: seed.prior_post_meeting_notes.clone(),
+                action_items: seed.prior_action_items.clone(),
+                bookmarks: provisional_bookmarks,
+                people: if seed.prior_people.is_empty() {
+                    job.people.clone()
+                } else {
+                    seed.prior_people.clone()
+                },
+                transcript_md: prior_transcript_md,
+                refined_transcript_md: seed.prior_refined_transcript_md.clone(),
+                speaker_aliases: seed.prior_speaker_aliases.clone(),
+                has_audio: audio_ref.is_some(),
+                audio_path: audio_ref.map(|p| p.to_string_lossy().to_string()),
+                folder_id: seed.prior_folder_id.clone(),
+                pinned: seed.prior_pinned,
+                template_id: seed.prior_template_id.clone(),
+                active_jsonl_path: None,
+                tags: seed.prior_tags.clone(),
+                enhanced_notes_engine: seed.prior_enhanced_notes_engine.clone(),
+                calendar_event_id: job
+                    .event_id
+                    .clone()
+                    .or_else(|| seed.prior_calendar_event_id.clone()),
+                screen_scenes: seed.merged_screen_scenes(&job.screen_scenes),
+            }
+        } else {
+            MeetingRecord {
+                id: job.id.clone(),
+                title: job.title.clone(),
+                started_at: job.started_at.clone(),
+                ended_at: Some(job.ended_at.clone()),
+                scheduled_start: job.scheduled_start.clone(),
+                scheduled_end: job.scheduled_end.clone(),
+                duration_seconds: job.fallback_secs,
+                word_count: 0,
+                app_name: job.app_name.clone(),
+                conferencing_url: job.detect_url.clone(),
+                organizer: job.organizer.clone(),
+                calendar_name: job.calendar_name.clone(),
+                location: job.location.clone(),
+                calendar_account: None,
+                is_recurring: false,
+                summary: None,
+                enhanced_notes: None,
+                user_notes: if job.user_notes.trim().is_empty() {
+                    None
+                } else {
+                    Some(job.user_notes.clone())
+                },
+                post_meeting_notes: None,
+                action_items: Vec::new(),
+                bookmarks: provisional_bookmarks,
+                people: job.people.clone(),
+                transcript_md: None,
+                refined_transcript_md: None,
+                speaker_aliases: HashMap::new(),
+                has_audio: job.retry_wav.is_some(),
+                audio_path: job
+                    .retry_wav
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
+                folder_id: None,
+                pinned: false,
+                template_id: None,
+                active_jsonl_path: None,
+                tags: Vec::new(),
+                enhanced_notes_engine: None,
+                calendar_event_id: job.event_id.clone(),
+                screen_scenes: job.screen_scenes.clone(),
+            }
         };
         let _ = self.store.insert_meeting(&provisional);
         if let Ok(mut set) = self.enhancing_meeting_ids.lock() {
@@ -5894,25 +8479,13 @@ impl AppState {
                     let err_msg = format!(
                         "Audio capture failed to finalize ({err}). Retry to save your notes and bookmarks, or dismiss."
                     );
+                    let retry = Self::make_retry_payload(&job, job.fallback_secs, Vec::new(), None);
                     if let Ok(mut m) = self.meeting.lock() {
                         m.phase = Some(MeetingPhase::Error);
                         m.error_message = Some(err_msg);
                         m.notes = job.user_notes.clone();
                         m.bookmarks = job.bookmarks_vec.clone();
-                        m.pending_retry = Some(crate::meetings::recorder::PendingMeetingRetry {
-                            session_id: id,
-                            title: job.title,
-                            app_name: job.app_name,
-                            started_at: job.started_at,
-                            ended_at: job.ended_at,
-                            duration_secs: job.fallback_secs,
-                            user_notes: job.user_notes,
-                            bookmarks: job.bookmarks_vec,
-                            event_id: job.event_id,
-                            detect_url: job.detect_url,
-                            mixed_16k: Vec::new(),
-                            wav_path: None,
-                        });
+                        m.pending_retry = Some(retry);
                     }
                     self.analytics.capture(
                         "meeting_recording_error",
@@ -5960,23 +8533,11 @@ impl AppState {
                 let err_msg = format!(
                     "Meeting transcription model '{model_id}' is not downloaded yet. Download it in Settings -> Speech Models, then retry."
                 );
+                let retry = Self::make_retry_payload(&job, duration_secs, mixed, wav_path_opt);
                 if let Ok(mut m) = self.meeting.lock() {
                     m.phase = Some(MeetingPhase::Error);
                     m.error_message = Some(err_msg);
-                    m.pending_retry = Some(crate::meetings::recorder::PendingMeetingRetry {
-                        session_id: id,
-                        title: job.title,
-                        app_name: job.app_name,
-                        started_at: job.started_at,
-                        ended_at: job.ended_at,
-                        duration_secs,
-                        user_notes: job.user_notes,
-                        bookmarks: job.bookmarks_vec,
-                        event_id: job.event_id,
-                        detect_url: job.detect_url,
-                        mixed_16k: mixed,
-                        wav_path: wav_path_opt,
-                    });
+                    m.pending_retry = Some(retry);
                 }
                 self.analytics.capture(
                     "meeting_recording_error",
@@ -5990,6 +8551,11 @@ impl AppState {
                 self.push("feed.changed", Value::Null);
                 return;
             }
+            let screen_ctx_packet =
+                crate::meetings::screen_context::build_context_packet_from_scenes(
+                    job.app_name.as_deref(),
+                    &job.screen_scenes,
+                );
             let tx_started = Instant::now();
             let stt_res = self.transcribe_meeting_chunked(&model_id, &mixed);
             match stt_res {
@@ -6005,7 +8571,15 @@ impl AppState {
                                 for (spk, start, _end, txt) in
                                     assign_speakers_to_tokens(&stt_out.tokens, &diar.turns)
                                 {
-                                    let clean = self.run_post_processing(&txt, &[], None, None).text;
+                                    let clean = self
+                                        .run_post_processing_with_packet(
+                                            &txt,
+                                            &[],
+                                            None,
+                                            screen_ctx_packet.as_ref(),
+                                            None,
+                                        )
+                                        .text;
                                     word_count += clean.split_whitespace().count() as i64;
                                     transcript_lines.push(MeetingTranscriptLine {
                                         speaker_label: spk,
@@ -6018,7 +8592,13 @@ impl AppState {
                     }
                     if !used_diarizer && !stt_out.text.trim().is_empty() {
                         let clean = self
-                            .run_post_processing(&stt_out.text, &[], None, None)
+                            .run_post_processing_with_packet(
+                                &stt_out.text,
+                                &[],
+                                None,
+                                screen_ctx_packet.as_ref(),
+                                None,
+                            )
                             .text;
                         word_count = clean.split_whitespace().count() as i64;
                         transcript_lines.push(MeetingTranscriptLine {
@@ -6035,23 +8615,11 @@ impl AppState {
                     let err_msg = format!(
                         "Meeting transcription failed ({err}). Retry or dismiss without losing notes."
                     );
+                    let retry = Self::make_retry_payload(&job, duration_secs, mixed, wav_path_opt);
                     if let Ok(mut m) = self.meeting.lock() {
                         m.phase = Some(MeetingPhase::Error);
                         m.error_message = Some(err_msg);
-                        m.pending_retry = Some(crate::meetings::recorder::PendingMeetingRetry {
-                            session_id: id,
-                            title: job.title,
-                            app_name: job.app_name,
-                            started_at: job.started_at,
-                            ended_at: job.ended_at,
-                            duration_secs,
-                            user_notes: job.user_notes,
-                            bookmarks: job.bookmarks_vec,
-                            event_id: job.event_id,
-                            detect_url: job.detect_url,
-                            mixed_16k: mixed,
-                            wav_path: wav_path_opt,
-                        });
+                        m.pending_retry = Some(retry);
                     }
                     self.analytics.capture(
                         "meeting_recording_error",
@@ -6074,51 +8642,102 @@ impl AppState {
             transcription_ms = tx_started.elapsed().as_millis() as u64;
         }
 
-        let transcript_md = if transcript_lines.is_empty() {
-            None
-        } else {
-            Some(
-                transcript_lines
-                    .iter()
-                    .map(|l| {
-                        format!(
-                            "**{}** ({})\n{}",
-                            l.speaker_label,
-                            crate::meetings::format_citation(l.offset_seconds),
-                            l.text
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
-            )
-        };
+        let has_new_lines = !transcript_lines.is_empty();
+        let (final_wav_opt, total_duration_secs, final_lines, final_aliases, transcript_md, final_word_count) =
+            if let Some(ref seed) = job.continuation_seed {
+                let merged_wav = match (&seed.prior_audio_path, wav_path_opt.clone()) {
+                    (Some(prior_wav), Some(new_wav)) if prior_wav != &new_wav => {
+                        match merge_stereo_wav_segments(prior_wav, &new_wav) {
+                            Ok(merged_path) => Some(merged_path),
+                            Err(err) => {
+                                warn!(
+                                    error = %err,
+                                    "failed to merge continued meeting WAV segments; preserving prior audio"
+                                );
+                                Some(prior_wav.clone())
+                            }
+                        }
+                    }
+                    (Some(prior_wav), Some(_)) => Some(prior_wav.clone()),
+                    (Some(prior_wav), None) => Some(prior_wav.clone()),
+                    (None, new_opt) => new_opt,
+                };
+                let (merged_lines, merged_aliases, merged_md, merged_words) =
+                    merge_continued_transcript(
+                        &seed.prior_transcript_lines,
+                        &seed.prior_speaker_aliases,
+                        &transcript_lines,
+                        seed.effective_base_offset_seconds(),
+                    );
+                (
+                    merged_wav,
+                    seed.prior_recorded_seconds + duration_secs,
+                    merged_lines,
+                    merged_aliases,
+                    merged_md,
+                    merged_words,
+                )
+            } else {
+                let md = if transcript_lines.is_empty() {
+                    None
+                } else {
+                    Some(
+                        transcript_lines
+                            .iter()
+                            .map(|l| {
+                                format!(
+                                    "**{}** ({})\n{}",
+                                    l.speaker_label,
+                                    crate::meetings::format_citation(l.offset_seconds),
+                                    l.text
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n\n"),
+                    )
+                };
+                (
+                    wav_path_opt.clone(),
+                    duration_secs,
+                    transcript_lines,
+                    HashMap::new(),
+                    md,
+                    word_count,
+                )
+            };
 
         if let Ok(mut m) = self.meeting.lock() {
             m.set_processing_stage(2);
         }
         self.push("meeting.changed", Value::Null);
 
+        let preferred_tpl_id = job
+            .continuation_seed
+            .as_ref()
+            .and_then(|seed| seed.prior_template_id.as_deref())
+            .unwrap_or(&s.meeting_default_template_id);
         let tpl = self
             .template_store
             .read()
-            .map(|ts| ts.suggested_template(Some(&job.title), Some(&s.meeting_default_template_id)))
+            .map(|ts| ts.suggested_template(Some(&job.title), Some(preferred_tpl_id)))
             .unwrap_or_else(|_| crate::meetings::MeetingTemplate::built_in_templates().remove(0));
 
         let synth_started = Instant::now();
-        let synth = self.synthesize_meeting_notes_sync(
+        let synth = self.synthesize_meeting_notes_sync_with_screens(
             &job.title,
-            &transcript_lines,
+            &final_lines,
             &job.user_notes,
             &tpl,
             MeetingSummaryStyle::from_wire(&s.meeting_summary_style),
+            &job.screen_scenes,
         );
         let summary_ms = synth_started.elapsed().as_millis() as u64;
         let summary_length = synth.summary.chars().count() as u64;
         let action_item_count = synth.action_items.len() as u64;
         let summary_engine = synth.engine_name.clone();
         let has_notes = !job.user_notes.trim().is_empty();
-        let utterance_count = transcript_lines.len() as u64;
-        let speaker_count = transcript_lines
+        let utterance_count = final_lines.len() as u64;
+        let speaker_count = final_lines
             .iter()
             .map(|l| l.speaker_label.as_str())
             .collect::<HashSet<_>>()
@@ -6145,44 +8764,117 @@ impl AppState {
             })
             .collect();
 
-        let rec = MeetingRecord {
-            id: id.clone(),
-            title: job.title.clone(),
-            started_at: job.started_at.clone(),
-            ended_at: Some(job.ended_at.clone()),
-            scheduled_start: None,
-            scheduled_end: None,
-            duration_seconds: duration_secs,
-            word_count,
-            app_name: job.app_name.clone(),
-            conferencing_url: job.detect_url.clone(),
-            organizer: None,
-            calendar_name: None,
-            location: None,
-            calendar_account: None,
-            is_recurring: false,
-            summary: Some(synth.summary),
-            enhanced_notes: Some(synth.enhanced_notes),
-            user_notes: if job.user_notes.trim().is_empty() {
-                None
-            } else {
-                Some(job.user_notes.clone())
-            },
-            post_meeting_notes: None,
-            action_items,
-            bookmarks,
-            people: Vec::<Person>::new(),
-            transcript_md,
-            refined_transcript_md: None,
-            speaker_aliases: HashMap::new(),
-            has_audio: wav_path_opt.is_some(),
-            audio_path: wav_path_opt.as_ref().map(|p| p.to_string_lossy().to_string()),
-            folder_id: None,
-            pinned: false,
-            template_id: Some(tpl.id.clone()),
-            active_jsonl_path: None,
-            tags: Vec::new(),
-            enhanced_notes_engine: synth.engine_name.clone(),
+        let rec = if let Some(ref seed) = job.continuation_seed {
+            MeetingRecord {
+                id: id.clone(),
+                title: job.title.clone(),
+                started_at: seed.original_started_at.clone(),
+                ended_at: Some(job.ended_at.clone()),
+                scheduled_start: seed
+                    .prior_scheduled_start
+                    .clone()
+                    .or_else(|| job.scheduled_start.clone()),
+                scheduled_end: seed
+                    .prior_scheduled_end
+                    .clone()
+                    .or_else(|| job.scheduled_end.clone()),
+                duration_seconds: total_duration_secs,
+                word_count: final_word_count,
+                app_name: job.app_name.clone().or_else(|| seed.prior_app_name.clone()),
+                conferencing_url: job
+                    .detect_url
+                    .clone()
+                    .or_else(|| seed.prior_conferencing_url.clone()),
+                organizer: seed.prior_organizer.clone().or_else(|| job.organizer.clone()),
+                calendar_name: seed
+                    .prior_calendar_name
+                    .clone()
+                    .or_else(|| job.calendar_name.clone()),
+                location: seed.prior_location.clone().or_else(|| job.location.clone()),
+                calendar_account: seed.prior_calendar_account.clone(),
+                is_recurring: seed.prior_is_recurring,
+                summary: Some(synth.summary),
+                enhanced_notes: Some(synth.enhanced_notes),
+                user_notes: if job.user_notes.trim().is_empty() {
+                    None
+                } else {
+                    Some(job.user_notes.clone())
+                },
+                post_meeting_notes: seed.prior_post_meeting_notes.clone(),
+                action_items,
+                bookmarks,
+                people: if seed.prior_people.is_empty() {
+                    job.people.clone()
+                } else {
+                    seed.prior_people.clone()
+                },
+                transcript_md,
+                refined_transcript_md: if has_new_lines {
+                    None
+                } else {
+                    seed.prior_refined_transcript_md.clone()
+                },
+                speaker_aliases: final_aliases,
+                has_audio: final_wav_opt.is_some(),
+                audio_path: final_wav_opt
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
+                folder_id: seed.prior_folder_id.clone(),
+                pinned: seed.prior_pinned,
+                template_id: Some(tpl.id.clone()),
+                active_jsonl_path: None,
+                tags: seed.prior_tags.clone(),
+                enhanced_notes_engine: synth.engine_name.clone(),
+                calendar_event_id: job
+                    .event_id
+                    .clone()
+                    .or_else(|| seed.prior_calendar_event_id.clone()),
+                screen_scenes: seed.merged_screen_scenes(&job.screen_scenes),
+            }
+        } else {
+            MeetingRecord {
+                id: id.clone(),
+                title: job.title.clone(),
+                started_at: job.started_at.clone(),
+                ended_at: Some(job.ended_at.clone()),
+                scheduled_start: job.scheduled_start.clone(),
+                scheduled_end: job.scheduled_end.clone(),
+                duration_seconds: total_duration_secs,
+                word_count: final_word_count,
+                app_name: job.app_name.clone(),
+                conferencing_url: job.detect_url.clone(),
+                organizer: job.organizer.clone(),
+                calendar_name: job.calendar_name.clone(),
+                location: job.location.clone(),
+                calendar_account: None,
+                is_recurring: false,
+                summary: Some(synth.summary),
+                enhanced_notes: Some(synth.enhanced_notes),
+                user_notes: if job.user_notes.trim().is_empty() {
+                    None
+                } else {
+                    Some(job.user_notes.clone())
+                },
+                post_meeting_notes: None,
+                action_items,
+                bookmarks,
+                people: job.people.clone(),
+                transcript_md,
+                refined_transcript_md: None,
+                speaker_aliases: final_aliases,
+                has_audio: final_wav_opt.is_some(),
+                audio_path: final_wav_opt
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
+                folder_id: None,
+                pinned: false,
+                template_id: Some(tpl.id.clone()),
+                active_jsonl_path: None,
+                tags: Vec::new(),
+                enhanced_notes_engine: synth.engine_name.clone(),
+                calendar_event_id: job.event_id.clone(),
+                screen_scenes: job.screen_scenes.clone(),
+            }
         };
 
         if let Err(err) = self.store.insert_meeting(&rec) {
@@ -6192,23 +8884,11 @@ impl AppState {
             let err_msg = format!(
                 "Failed saving meeting ({err}). Retry or dismiss without losing notes."
             );
+            let retry = Self::make_retry_payload(&job, duration_secs, mixed, final_wav_opt);
             if let Ok(mut m) = self.meeting.lock() {
                 m.phase = Some(MeetingPhase::Error);
                 m.error_message = Some(err_msg);
-                m.pending_retry = Some(crate::meetings::recorder::PendingMeetingRetry {
-                    session_id: rec.id,
-                    title: rec.title,
-                    app_name: rec.app_name,
-                    started_at: rec.started_at,
-                    ended_at: rec.ended_at.unwrap_or_else(|| Utc::now().to_rfc3339()),
-                    duration_secs: rec.duration_seconds,
-                    user_notes: rec.user_notes.unwrap_or_default(),
-                    bookmarks: job.bookmarks_vec,
-                    event_id: job.event_id,
-                    detect_url: rec.conferencing_url,
-                    mixed_16k: mixed,
-                    wav_path: wav_path_opt,
-                });
+                m.pending_retry = Some(retry);
             }
             self.analytics.capture(
                 "meeting_recording_error",
@@ -6279,6 +8959,17 @@ impl AppState {
 
         let saved_id = rec.id.clone();
         let saved_title = rec.title.clone();
+        if let Ok(mut last) = self.last_auto_stopped_meeting_id.lock() {
+            *last = if job.auto_stopped {
+                Some(saved_id.clone())
+            } else {
+                None
+            };
+        }
+        InterruptedMeetingMarkerStore::clear_if_matching(
+            &self.paths.interrupted_meeting_file(),
+            &saved_id,
+        );
         let live_s = self.settings.snapshot();
         if live_s.meeting_webhook_enabled
             && !live_s.meeting_webhook_url.trim().is_empty()
@@ -6293,9 +8984,11 @@ impl AppState {
                 .ok()
                 .flatten()
                 .unwrap_or_default();
+            let mut detail = rec.to_detail();
+            self.enrich_meeting_detail(&mut detail);
             let payload = json!({
                 "event": "meeting.saved",
-                "meeting": rec.to_detail(),
+                "meeting": detail,
             });
             self.tokio_rt.spawn(async move {
                 let fresh = wh_state.settings.snapshot();
@@ -6401,6 +9094,7 @@ impl AppState {
                         seconds: b.seconds,
                     })
                     .collect(),
+                screen_scenes: rec.screen_scenes,
             }
         } else {
             let m = self.meeting.lock().expect("meeting lock poisoned");
@@ -6420,6 +9114,7 @@ impl AppState {
                     })
                     .collect(),
                 bookmarks: m.bookmarks.clone(),
+        screen_scenes: m.screen_scenes.clone(),
             }
         };
 
@@ -6430,25 +9125,32 @@ impl AppState {
         });
         let res = AIEngineService::resolve(&ai_cfg, &caps, AITaskKind::MeetingAsk);
         if res.is_available && res.engine_id != "offline" {
-            let transcript_preview = ctx
-                .transcript_lines
-                .iter()
-                .take(80)
-                .map(|l| {
-                    format!(
-                        "[{}] {}: {}",
-                        crate::meetings::format_citation(l.offset_seconds),
-                        l.speaker_label,
-                        l.text
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
+            let timeline_preview = if ctx.screen_scenes.is_empty() {
+                ctx.transcript_lines
+                    .iter()
+                    .take(80)
+                    .map(|l| {
+                        format!(
+                            "[{}] {}: {}",
+                            crate::meetings::format_citation(l.offset_seconds),
+                            l.speaker_label,
+                            l.text
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                crate::meetings::screen_context::format_interleaved_context(
+                    &ctx.transcript_lines,
+                    &ctx.screen_scenes,
+                    24_000,
+                )
+            };
             let user_prompt = format!(
-                "Meeting: {}\n\nNotes:\n{}\n\nTranscript:\n{}\n\nQuestion: {}",
-                ctx.title, ctx.human_notes, transcript_preview, q
+                "Meeting: {}\n\nNotes:\n{}\n\nTranscript & Shared Screens:\n{}\n\nQuestion: {}",
+                ctx.title, ctx.human_notes, timeline_preview, q
             );
-            let sys = "Answer the question concisely using ONLY facts from this meeting transcript and notes. Cite timestamps as [M:SS].";
+            let sys = "Answer the question concisely using ONLY facts from this meeting transcript, notes, and shared screens. Cite timestamps as [M:SS].";
             if let Some((answer, engine)) = tokio::task::block_in_place(|| {
                 self.tokio_rt.block_on(AIEngineService::complete(
                     sys,
@@ -6458,7 +9160,7 @@ impl AppState {
                     800,
                 ))
             }) {
-                let citations: Vec<AskCitation> = ctx
+                let mut citations: Vec<AskCitation> = ctx
                     .transcript_lines
                     .iter()
                     .take(3)
@@ -6468,6 +9170,19 @@ impl AppState {
                         excerpt: l.text.clone(),
                     })
                     .collect();
+                for s in ctx.screen_scenes.iter().take(2) {
+                    citations.push(AskCitation {
+                        seconds: s.started_at_seconds,
+                        speaker: format!(
+                            "Screen · {}",
+                            s.presenter.as_deref().unwrap_or(s.kind.display_label())
+                        ),
+                        excerpt: s
+                            .visual_summary
+                            .clone()
+                            .unwrap_or_else(|| s.title.clone()),
+                    });
+                }
                 return Ok(AskResult {
                     question: display_title,
                     answer,
@@ -6590,6 +9305,8 @@ impl AppState {
             active_jsonl_path: None,
             tags: vec!["imported".to_string()],
             enhanced_notes_engine: synth.engine_name.clone(),
+            calendar_event_id: None,
+            screen_scenes: Vec::new(),
         };
         self.store.insert_meeting(&rec)?;
         let _ = self.archive.write_meeting(&rec);
@@ -6606,11 +9323,36 @@ impl AppState {
         template: &MeetingTemplate,
         style: MeetingSummaryStyle,
     ) -> SynthesizedNotes {
-        let mut synth = LocalMeetingNoteSynthesizer::synthesize(
-            title, lines, user_notes, template, style,
+        self.synthesize_meeting_notes_async_with_screens(
+            title,
+            lines,
+            user_notes,
+            template,
+            style,
+            &[],
+        )
+        .await
+    }
+
+    pub async fn synthesize_meeting_notes_async_with_screens(
+        &self,
+        title: &str,
+        lines: &[MeetingTranscriptLine],
+        user_notes: &str,
+        template: &MeetingTemplate,
+        style: MeetingSummaryStyle,
+        screen_scenes: &[crate::meetings::screen_context::MeetingScreenScene],
+    ) -> SynthesizedNotes {
+        let mut synth = LocalMeetingNoteSynthesizer::synthesize_with_screens(
+            title,
+            lines,
+            user_notes,
+            template,
+            style,
+            screen_scenes,
         );
         let s = self.settings.snapshot();
-        if lines.is_empty() || !s.meeting_summarization_enabled {
+        if (lines.is_empty() && screen_scenes.is_empty()) || !s.meeting_summarization_enabled {
             return synth;
         }
         let ai_cfg = self.ai_config();
@@ -6618,12 +9360,8 @@ impl AppState {
             return synth;
         }
 
-        let sections_spec: String = template
-            .sections
-            .iter()
-            .map(|sec| format!("- ## {}: {}", sec.title, sec.guidance))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let sections_spec = template.prompt_section_list();
+        let heading_rule = template.prompt_heading_rule();
         let style_hint = match style {
             MeetingSummaryStyle::BriefBullets => "Keep bullets concise and scannable.",
             MeetingSummaryStyle::ExecutiveSummary => {
@@ -6633,34 +9371,50 @@ impl AppState {
                 "Provide detailed, well-structured notes preserving important specifics and timestamps [M:SS]."
             }
         };
-        let mut transcript_buf = String::new();
-        for line in lines {
-            let entry = format!(
-                "[{}] {}: {}\n",
-                crate::meetings::format_citation(line.offset_seconds),
-                line.speaker_label,
-                line.text
-            );
-            if transcript_buf.len() + entry.len() > 24_000 {
-                break;
+        let transcript_buf = if screen_scenes.is_empty() {
+            let mut buf = String::new();
+            for line in lines {
+                let entry = format!(
+                    "[{}] {}: {}\n",
+                    crate::meetings::format_citation(line.offset_seconds),
+                    line.speaker_label,
+                    line.text
+                );
+                if buf.len() + entry.len() > 24_000 {
+                    break;
+                }
+                buf.push_str(&entry);
             }
-            transcript_buf.push_str(&entry);
-        }
+            buf
+        } else {
+            crate::meetings::screen_context::format_interleaved_context(
+                lines,
+                screen_scenes,
+                24_000,
+            )
+        };
 
         let system = format!(
-            "You write accurate, structured meeting notes in Markdown.\n\
+            "You write crisp, accurate, scannable meeting notes in Markdown.\n\
              Template: {}\n\
              Style: {}\n\
-             Start with a short 1-2 sentence summary paragraph, followed by the requested sections:\n{}\n\
-             Use concrete `- [ ] Owner: task` bullets for action items. \
-             Do not invent facts absent from the transcript or user notes.",
-            template.name, style_hint, sections_spec
+             Sections:\n{}\n\
+             Rules:\n\
+             - Output ONLY raw Markdown starting immediately with the first '##' heading; never add conversational preambles or closing follow-up questions.\n\
+             - Use strictly '##' level-2 headings (never '#' or '###').\n\
+             {}\n\
+             - When the template starts with an Overview/Summary section, write 2-3 concise sentences (max ~60 words, no bullets).\n\
+             - Start discussion bullets with a 1-4 word **bold lead-in:** followed by concise detail, with at most one nested sub-bullet level.\n\
+             - Action items quality rules: extract ONLY genuine, concrete future commitments or tasks with an actual deliverable; ignore conversational pleasantries, hypotheticals, negated statements, and completed past updates. Start each task with a clear imperative verb, keep it self-contained (6-20 words), merge duplicate mentions across notes and transcript, and never add a bold topic lead-in on action items. Format strictly as `- [ ] Owner — Task (due timing) [M:SS]`, omitting `Owner — ` when unknown (never guess behind generic `Speaker N`) and omitting `(due ...)` when no deadline was stated. If no concrete action items were agreed, write `*No action items.*`.\n\
+             - When shared screen context is included, synthesize visual details alongside spoken discussion.\n\
+             - Do not invent facts, owners, dates, or timestamps absent from the transcript, shared screens, or user notes.",
+            template.name, style_hint, sections_spec, heading_rule
         );
         let mut user = format!("Meeting title: {title}\n");
         if !user_notes.trim().is_empty() {
             user.push_str(&format!("\nUser notes:\n{}\n", user_notes.trim()));
         }
-        user.push_str(&format!("\nTranscript:\n{transcript_buf}"));
+        user.push_str(&format!("\nTranscript & Shared Screens:\n{transcript_buf}"));
 
         if let Some((ai_md, engine)) = AIEngineService::complete(
             &system,
@@ -6685,13 +9439,42 @@ impl AppState {
                 }
                 synth.enhanced_notes = trimmed.to_string();
                 synth.engine_name = Some(engine);
-                let parsed_actions = extract_markdown_action_items(trimmed);
-                if !parsed_actions.is_empty() {
+                let parsed_actions = crate::meetings::action_items::extract_markdown_action_items_for_template(
+                    trimmed,
+                    Some(template),
+                    lines,
+                );
+                let template_has_action_section = template
+                    .sections
+                    .iter()
+                    .any(|sec| sec.kind == crate::meetings::templates::SectionKind::ActionItems);
+                if !parsed_actions.is_empty() || template_has_action_section {
                     synth.action_items = parsed_actions;
                 }
             }
         }
         synth
+    }
+
+    pub fn synthesize_meeting_notes_sync_with_screens(
+        &self,
+        title: &str,
+        lines: &[MeetingTranscriptLine],
+        user_notes: &str,
+        template: &MeetingTemplate,
+        style: MeetingSummaryStyle,
+        screen_scenes: &[crate::meetings::screen_context::MeetingScreenScene],
+    ) -> SynthesizedNotes {
+        tokio::task::block_in_place(|| {
+            self.tokio_rt.block_on(self.synthesize_meeting_notes_async_with_screens(
+                title,
+                lines,
+                user_notes,
+                template,
+                style,
+                screen_scenes,
+            ))
+        })
     }
 
     pub fn synthesize_meeting_notes_sync(
@@ -6702,11 +9485,716 @@ impl AppState {
         template: &MeetingTemplate,
         style: MeetingSummaryStyle,
     ) -> SynthesizedNotes {
-        tokio::task::block_in_place(|| {
-            self.tokio_rt.block_on(self.synthesize_meeting_notes_async(
-                title, lines, user_notes, template, style,
-            ))
+        self.synthesize_meeting_notes_sync_with_screens(
+            title,
+            lines,
+            user_notes,
+            template,
+            style,
+            &[],
+        )
+    }
+
+    fn stop_meeting_screen_worker(&self) {
+        if let Ok(mut guard) = self.meeting_screen_stop.lock() {
+            if let Some((_, flag, notify)) = guard.take() {
+                flag.store(true, Ordering::SeqCst);
+                notify.notify_waiters();
+            }
+        }
+    }
+
+    fn screen_worker_gate(
+        &self,
+        session_id: &str,
+        stop_flag: &AtomicBool,
+    ) -> ScreenWorkerGate {
+        if stop_flag.load(Ordering::SeqCst) {
+            return ScreenWorkerGate::Stop;
+        }
+        let s = self.settings.snapshot();
+        if !s.meeting_screen_context_enabled {
+            return ScreenWorkerGate::Stop;
+        }
+        let Ok(mut m) = self.meeting.lock() else {
+            return ScreenWorkerGate::Stop;
+        };
+        if !m.is_recording() || m.session_id.as_deref() != Some(session_id) {
+            return ScreenWorkerGate::Stop;
+        }
+        m.screen_context_enabled = true;
+        if m.paused || m.screen_capture_paused {
+            return ScreenWorkerGate::Paused;
+        }
+        ScreenWorkerGate::Active(s)
+    }
+
+    pub fn sync_meeting_screen_worker(self: &Arc<Self>) {
+        let mut share_cleared = false;
+        let mut spawn_slot: Option<(String, Arc<AtomicBool>, Arc<tokio::sync::Notify>)> = None;
+
+        // Perform the settings read, session check, stale-worker cancellation, and
+        // slot replacement under a single `meeting_screen_stop` lock so concurrent
+        // callers cannot read a stale enabled flag, claim two slots, or re-arm a
+        // stopped session.
+        if let Ok(mut guard) = self.meeting_screen_stop.lock() {
+            let enabled = self.settings.snapshot().meeting_screen_context_enabled;
+            let active_session = if let Ok(mut m) = self.meeting.lock() {
+                if m.is_recording() {
+                    m.screen_context_enabled = enabled;
+                    if enabled {
+                        m.session_id.clone()
+                    } else {
+                        if m.screen_share_active || m.screen_share_presenter.is_some() {
+                            m.screen_share_active = false;
+                            m.screen_share_presenter = None;
+                            share_cleared = true;
+                        }
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(session_id) = active_session {
+                let already_running = guard.as_ref().is_some_and(|(sid, flag, _)| {
+                    sid == &session_id && !flag.load(Ordering::SeqCst)
+                });
+                if !already_running {
+                    if let Some((_, old_flag, old_notify)) = guard.take() {
+                        old_flag.store(true, Ordering::SeqCst);
+                        old_notify.notify_waiters();
+                    }
+                    let stop_flag = Arc::new(AtomicBool::new(false));
+                    let stop_notify = Arc::new(tokio::sync::Notify::new());
+                    *guard = Some((
+                        session_id.clone(),
+                        Arc::clone(&stop_flag),
+                        Arc::clone(&stop_notify),
+                    ));
+                    spawn_slot = Some((session_id, stop_flag, stop_notify));
+                }
+            } else if let Some((_, old_flag, old_notify)) = guard.take() {
+                old_flag.store(true, Ordering::SeqCst);
+                old_notify.notify_waiters();
+            }
+        }
+
+        if share_cleared {
+            self.push("meeting.changed", Value::Null);
+        }
+        if let Some((session_id, stop_flag, stop_notify)) = spawn_slot {
+            self.spawn_meeting_screen_worker(session_id, stop_flag, stop_notify);
+        }
+    }
+
+    fn spawn_meeting_screen_worker(
+        self: &Arc<Self>,
+        session_id: String,
+        stop_flag: Arc<AtomicBool>,
+        stop_notify: Arc<tokio::sync::Notify>,
+    ) {
+        let state = Arc::clone(self);
+        self.tokio_rt.spawn(async move {
+            use crate::meetings::screen_context::{
+                capture_window_rgba, detect_active_screen_share, ScreenCaptureSource,
+                ScreenSceneTracker, TrackerStepOutcome,
+            };
+
+            let mut tracker = ScreenSceneTracker::default();
+            loop {
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(1200)) => {}
+                    _ = stop_notify.notified() => {
+                        break;
+                    }
+                }
+                match state.screen_worker_gate(&session_id, &stop_flag) {
+                    ScreenWorkerGate::Active(_) => {}
+                    ScreenWorkerGate::Paused => continue,
+                    ScreenWorkerGate::Stop => break,
+                }
+                let (app_name, hint) = {
+                    let Ok(m) = state.meeting.lock() else {
+                        break;
+                    };
+                    if !m.is_recording() || m.session_id.as_deref() != Some(&session_id) {
+                        break;
+                    }
+                    if m.paused || m.screen_capture_paused {
+                        continue;
+                    }
+                    (m.app_name.clone(), m.tracked_process_hint.clone())
+                };
+
+                let detected = tokio::task::spawn_blocking(move || {
+                    detect_active_screen_share(app_name.as_deref(), hint.as_deref())
+                })
+                .await
+                .ok()
+                .flatten();
+
+                // Recheck cancellation/settings/session after `detect_active_screen_share`.
+                let s = match state.screen_worker_gate(&session_id, &stop_flag) {
+                    ScreenWorkerGate::Active(s) => s,
+                    ScreenWorkerGate::Paused => continue,
+                    ScreenWorkerGate::Stop => break,
+                };
+
+                let Some((hwnd_raw, window_title, cue)) = detected else {
+                    let mut changed = false;
+                    if let Ok(mut m) = state.meeting.lock() {
+                        if !stop_flag.load(Ordering::SeqCst)
+                            && state.settings.snapshot().meeting_screen_context_enabled
+                            && m.is_recording()
+                            && m.session_id.as_deref() == Some(&session_id)
+                            && (m.screen_share_active || m.screen_share_presenter.is_some())
+                        {
+                            m.screen_share_active = false;
+                            m.screen_share_presenter = None;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        state.push("meeting.changed", Value::Null);
+                    }
+                    continue;
+                };
+
+                {
+                    let mut changed = false;
+                    let mut still_active = false;
+                    if let Ok(mut m) = state.meeting.lock() {
+                        still_active = !stop_flag.load(Ordering::SeqCst)
+                            && state.settings.snapshot().meeting_screen_context_enabled
+                            && m.is_recording()
+                            && m.session_id.as_deref() == Some(&session_id)
+                            && !m.paused
+                            && !m.screen_capture_paused;
+                        if still_active
+                            && (m.screen_share_active != cue.is_sharing
+                                || m.screen_share_presenter != cue.presenter)
+                        {
+                            m.screen_share_active = cue.is_sharing;
+                            m.screen_share_presenter = cue.presenter.clone();
+                            changed = true;
+                        }
+                    }
+                    if !still_active {
+                        continue;
+                    }
+                    if changed {
+                        state.push("meeting.changed", Value::Null);
+                    }
+                }
+
+                if !mode_allows_screen_capture(&s.meeting_screen_context_mode, &cue) {
+                    continue;
+                }
+
+                let capture_source = if cue.is_sharing {
+                    if cue.is_local_share {
+                        ScreenCaptureSource::LocalShare
+                    } else {
+                        ScreenCaptureSource::RemoteShare
+                    }
+                } else {
+                    ScreenCaptureSource::WindowCapture
+                };
+
+                let Some(frame) = tokio::task::spawn_blocking(move || capture_window_rgba(hwnd_raw))
+                    .await
+                    .ok()
+                    .flatten()
+                else {
+                    continue;
+                };
+
+                // Recheck cancellation/settings/session after window capture before
+                // running OCR/visual analysis.
+                let s = match state.screen_worker_gate(&session_id, &stop_flag) {
+                    ScreenWorkerGate::Active(s) => s,
+                    ScreenWorkerGate::Paused => continue,
+                    ScreenWorkerGate::Stop => break,
+                };
+                if !mode_allows_screen_capture(&s.meeting_screen_context_mode, &cue) {
+                    continue;
+                }
+                let Some(offset_secs) = state.meeting.lock().ok().and_then(|m| {
+                    if m.is_recording()
+                        && m.session_id.as_deref() == Some(&session_id)
+                        && !m.paused
+                        && !m.screen_capture_paused
+                    {
+                        Some(m.active_seconds())
+                    } else {
+                        None
+                    }
+                }) else {
+                    continue;
+                };
+
+                let cue_for_check = cue.clone();
+                match tracker.observe_frame(
+                    frame,
+                    offset_secs,
+                    cue,
+                    capture_source,
+                    window_title,
+                    false,
+                ) {
+                    TrackerStepOutcome::UnchangedExtended => {
+                        if let Some(active) = tracker.scenes.last() {
+                            let fresh_s = state.settings.snapshot();
+                            if let Ok(mut m) = state.meeting.lock() {
+                                if !stop_flag.load(Ordering::SeqCst)
+                                    && fresh_s.meeting_screen_context_enabled
+                                    && mode_allows_screen_capture(
+                                        &fresh_s.meeting_screen_context_mode,
+                                        &cue_for_check,
+                                    )
+                                    && m.is_recording()
+                                    && m.session_id.as_deref() == Some(&session_id)
+                                    && !m.paused
+                                    && !m.screen_capture_paused
+                                {
+                                    if let Some(last) =
+                                        m.screen_scenes.iter_mut().find(|s| s.id == active.id)
+                                    {
+                                        last.ended_at_seconds = active.ended_at_seconds;
+                                        last.dwell_seconds = active.dwell_seconds;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    TrackerStepOutcome::PendingStabilize => {}
+                    TrackerStepOutcome::ReadyToAnalyze(candidate) => {
+                        let guard = ScreenCaptureGuard::Auto {
+                            session_id: &session_id,
+                            stop_flag: &stop_flag,
+                        };
+                        let Some(prepared) =
+                            state.prepare_screen_candidate(&candidate, guard, false).await
+                        else {
+                            match state.screen_worker_gate(&session_id, &stop_flag) {
+                                ScreenWorkerGate::Stop => break,
+                                _ => continue,
+                            }
+                        };
+                        if state.commit_and_publish_auto_screen_scene(
+                            &mut tracker,
+                            &session_id,
+                            &stop_flag,
+                            &candidate,
+                            prepared,
+                        ) {
+                            state.push("meeting.changed", Value::Null);
+                        } else {
+                            match state.screen_worker_gate(&session_id, &stop_flag) {
+                                ScreenWorkerGate::Stop => break,
+                                _ => continue,
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    pub async fn capture_meeting_screen_now(
+        self: Arc<Self>,
+        label: Option<String>,
+    ) -> Result<Value> {
+        use crate::meetings::screen_context::{
+            capture_window_rgba, detect_active_screen_share_manual, ScreenCaptureSource,
+            ScreenSceneTracker, TrackerStepOutcome, MAX_SCENES_PER_MEETING,
+        };
+
+        let (session_id, offset_secs, app_name, hint) = {
+            let m = self.meeting.lock().expect("meeting lock poisoned");
+            if !m.is_recording() {
+                return Ok(json!({
+                    "ok": false,
+                    "scene": Value::Null,
+                    "error": "Start recording a meeting first to capture its screen."
+                }));
+            }
+            let Some(id) = m.session_id.clone() else {
+                return Ok(json!({
+                    "ok": false,
+                    "scene": Value::Null,
+                    "error": "No active meeting session."
+                }));
+            };
+            (id, m.active_seconds(), m.app_name.clone(), m.tracked_process_hint.clone())
+        };
+
+        let detected = tokio::task::spawn_blocking(move || {
+            detect_active_screen_share_manual(app_name.as_deref(), hint.as_deref())
         })
+        .await
+        .ok()
+        .flatten();
+
+        let Some((hwnd_raw, window_title, cue)) = detected else {
+            return Ok(json!({
+                "ok": false,
+                "scene": Value::Null,
+                "error": "No active meeting window detected on screen."
+            }));
+        };
+
+        let Some(frame) = tokio::task::spawn_blocking(move || capture_window_rgba(hwnd_raw))
+            .await
+            .ok()
+            .flatten()
+        else {
+            return Ok(json!({
+                "ok": false,
+                "scene": Value::Null,
+                "error": "Unable to capture pixels from the meeting window."
+            }));
+        };
+
+        let mut tracker = ScreenSceneTracker::default();
+        let TrackerStepOutcome::ReadyToAnalyze(candidate) = tracker.observe_frame(
+            frame,
+            offset_secs,
+            cue,
+            ScreenCaptureSource::Manual,
+            window_title,
+            true,
+        ) else {
+            return Ok(json!({
+                "ok": false,
+                "scene": Value::Null,
+                "error": "Capture did not yield a visual frame."
+            }));
+        };
+
+        let Some(mut prepared) = self
+            .prepare_screen_candidate(
+                &candidate,
+                ScreenCaptureGuard::Manual {
+                    session_id: &session_id,
+                },
+                true,
+            )
+            .await
+        else {
+            return Ok(json!({
+                "ok": false,
+                "scene": Value::Null,
+                "error": "Meeting recording stopped before screen capture finished."
+            }));
+        };
+        if let Some(custom) = label.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            prepared.analysis.title = custom.to_string();
+        }
+
+        let (mut scene, _) = tracker.commit_analyzed(
+            candidate.captured_at_seconds,
+            &candidate.cue,
+            ScreenCaptureSource::Manual,
+            prepared.analysis,
+            1.0,
+            prepared.thumb_bytes.is_some(),
+        );
+        scene.visual_summary = prepared.visual_summary;
+
+        let published_scene = {
+            let Ok(mut m) = self.meeting.lock() else {
+                return Ok(json!({
+                    "ok": false,
+                    "scene": Value::Null,
+                    "error": "Meeting state unavailable."
+                }));
+            };
+            if !m.is_recording() || m.session_id.as_deref() != Some(&session_id) {
+                None
+            } else {
+                let fresh_s = self.settings.snapshot();
+                let allow_thumb = fresh_s.meeting_screen_context_save_thumbnails && !fresh_s.hipaa_mode;
+                scene.has_thumbnail = if allow_thumb {
+                    prepared
+                        .thumb_bytes
+                        .as_deref()
+                        .is_some_and(|bytes| self.save_screen_thumbnail(&session_id, &scene.id, bytes))
+                } else {
+                    false
+                };
+                if m.screen_scenes.len() < MAX_SCENES_PER_MEETING {
+                    m.screen_scenes.push(scene.clone());
+                }
+                if candidate.cue.is_sharing {
+                    m.screen_share_active = true;
+                    m.screen_share_presenter = candidate.cue.presenter.clone();
+                }
+                Some(scene)
+            }
+        };
+
+        let Some(scene) = published_scene else {
+            return Ok(json!({
+                "ok": false,
+                "scene": Value::Null,
+                "error": "Meeting recording stopped before screen capture finished."
+            }));
+        };
+
+        self.push("meeting.changed", Value::Null);
+        Ok(json!({ "ok": true, "scene": scene }))
+    }
+
+    fn screen_capture_settings_if_active(
+        &self,
+        guard: ScreenCaptureGuard<'_>,
+        cue: &crate::meetings::screen_context::ScreenShareCue,
+    ) -> Option<crate::settings::PersistedSettings> {
+        match guard {
+            ScreenCaptureGuard::Auto {
+                session_id,
+                stop_flag,
+            } => match self.screen_worker_gate(session_id, stop_flag) {
+                ScreenWorkerGate::Active(s)
+                    if mode_allows_screen_capture(&s.meeting_screen_context_mode, cue) =>
+                {
+                    Some(s)
+                }
+                _ => None,
+            },
+            ScreenCaptureGuard::Manual { session_id } => {
+                let Ok(m) = self.meeting.lock() else {
+                    return None;
+                };
+                if !m.is_recording() || m.session_id.as_deref() != Some(session_id) {
+                    return None;
+                }
+                Some(self.settings.snapshot())
+            }
+        }
+    }
+
+    fn evaluate_screen_visual_ai_gate(
+        &self,
+        guard: ScreenCaptureGuard<'_>,
+        analysis: &crate::meetings::screen_context::ScreenFrameAnalysis,
+        cue: &crate::meetings::screen_context::ScreenShareCue,
+        force_visual_when_enabled: bool,
+    ) -> Option<Option<AIEngineConfig>> {
+        use crate::meetings::screen_context::{should_request_visual_ai, ScreenContextVisualAIMode};
+
+        let fresh_s = self.screen_capture_settings_if_active(guard, cue)?;
+        let visual_mode = ScreenContextVisualAIMode::from_wire(&fresh_s.meeting_screen_context_visual_ai);
+        let ai_cfg = self.ai_config_from_settings(&fresh_s);
+        let want_vision = ai_cfg.mode != AIProcessingMode::Offline
+            && !ai_cfg.hipaa_mode
+            && if force_visual_when_enabled {
+                visual_mode != ScreenContextVisualAIMode::Off
+            } else {
+                should_request_visual_ai(analysis, visual_mode)
+            };
+        Some(want_vision.then_some(ai_cfg))
+    }
+
+    fn commit_and_publish_auto_screen_scene(
+        &self,
+        tracker: &mut crate::meetings::screen_context::ScreenSceneTracker,
+        session_id: &str,
+        stop_flag: &AtomicBool,
+        candidate: &crate::meetings::screen_context::PendingSceneCandidate,
+        mut prepared: PreparedScreenCandidate,
+    ) -> bool {
+        let mut staged = tracker.clone();
+        let (mut scene, _is_new) = staged.commit_analyzed(
+            candidate.captured_at_seconds,
+            &candidate.cue,
+            candidate.capture_source,
+            prepared.analysis,
+            candidate.change_score,
+            prepared.thumb_bytes.is_some(),
+        );
+        if prepared.visual_summary.is_some() {
+            scene.visual_summary = prepared.visual_summary.take();
+            if let Some(last) = staged.scenes.iter_mut().find(|s| s.id == scene.id) {
+                last.visual_summary = scene.visual_summary.clone();
+                last.kind = scene.kind;
+                last.key_points = scene.key_points.clone();
+            }
+        }
+        let scene_id = scene.id.clone();
+        let Some(final_has_thumb) = self.publish_auto_screen_scene(
+            session_id,
+            stop_flag,
+            &candidate.cue,
+            scene,
+            prepared.thumb_bytes.as_deref(),
+        ) else {
+            return false;
+        };
+        if let Some(last) = staged.scenes.iter_mut().find(|s| s.id == scene_id) {
+            last.has_thumbnail = final_has_thumb;
+        }
+        *tracker = staged;
+        true
+    }
+
+    fn publish_auto_screen_scene(
+        &self,
+        session_id: &str,
+        stop_flag: &AtomicBool,
+        cue: &crate::meetings::screen_context::ScreenShareCue,
+        mut scene: crate::meetings::screen_context::MeetingScreenScene,
+        thumb_bytes: Option<&[u8]>,
+    ) -> Option<bool> {
+        use crate::meetings::screen_context::MAX_SCENES_PER_MEETING;
+
+        if stop_flag.load(Ordering::SeqCst) {
+            return None;
+        }
+        let Ok(mut m) = self.meeting.lock() else {
+            return None;
+        };
+        if stop_flag.load(Ordering::SeqCst) {
+            return None;
+        }
+        let fresh_s = self.settings.snapshot();
+        if !fresh_s.meeting_screen_context_enabled
+            || !mode_allows_screen_capture(&fresh_s.meeting_screen_context_mode, cue)
+            || !m.is_recording()
+            || m.session_id.as_deref() != Some(session_id)
+            || m.paused
+            || m.screen_capture_paused
+        {
+            return None;
+        }
+
+        let existing_idx = m.screen_scenes.iter().position(|sc| sc.id == scene.id);
+        if existing_idx.is_none() && m.screen_scenes.len() >= MAX_SCENES_PER_MEETING {
+            return None;
+        }
+
+        let allow_thumb = fresh_s.meeting_screen_context_save_thumbnails && !fresh_s.hipaa_mode;
+        scene.has_thumbnail = if allow_thumb {
+            thumb_bytes.is_some_and(|bytes| self.save_screen_thumbnail(session_id, &scene.id, bytes))
+        } else {
+            false
+        };
+        let final_has_thumb = scene.has_thumbnail;
+
+        if let Some(idx) = existing_idx {
+            m.screen_scenes[idx] = scene;
+        } else {
+            m.screen_scenes.push(scene);
+        }
+        Some(final_has_thumb)
+    }
+
+    async fn prepare_screen_candidate(
+        &self,
+        candidate: &crate::meetings::screen_context::PendingSceneCandidate,
+        guard: ScreenCaptureGuard<'_>,
+        force_visual_when_enabled: bool,
+    ) -> Option<PreparedScreenCandidate> {
+        use crate::meetings::screen_context::{
+            analyze_screen_lines, encode_frame_png_base64, parse_vision_ai_response,
+            recognize_text_winrt, resize_and_encode_png,
+        };
+
+        let ocr_frame = candidate.frame.clone();
+        let ocr_lines = tokio::task::spawn_blocking(move || recognize_text_winrt(&ocr_frame))
+            .await
+            .unwrap_or_default();
+        let mut analysis = analyze_screen_lines(
+            &ocr_lines,
+            &candidate.window_title,
+            candidate.fingerprint.visual_complexity,
+        );
+
+        let initial_vision = self.evaluate_screen_visual_ai_gate(
+            guard,
+            &analysis,
+            &candidate.cue,
+            force_visual_when_enabled,
+        )?;
+
+        let mut visual_summary: Option<String> = None;
+        if initial_vision.is_some() {
+            if let Some(b64) = encode_frame_png_base64(&candidate.frame, 1024) {
+                let (sys, prompt) = vision_prompt_for_scene(
+                    &candidate.window_title,
+                    candidate.cue.presenter.as_deref(),
+                    analysis.kind,
+                    &analysis.ocr_text,
+                );
+                if let Some((raw_vis, _engine)) = AIEngineService::complete_with_image_guarded(
+                    &sys,
+                    &prompt,
+                    &b64,
+                    "image/png",
+                    450,
+                    || {
+                        self.evaluate_screen_visual_ai_gate(
+                            guard,
+                            &analysis,
+                            &candidate.cue,
+                            force_visual_when_enabled,
+                        )
+                        .flatten()
+                    },
+                )
+                .await
+                {
+                    if let Some((vis_sum, vis_kind, vis_points)) = parse_vision_ai_response(&raw_vis)
+                    {
+                        if !vis_sum.is_empty() {
+                            visual_summary = Some(vis_sum);
+                        }
+                        if let Some(k) = vis_kind {
+                            analysis.kind = k;
+                        }
+                        for p in vis_points.into_iter().take(4) {
+                            if !analysis.key_points.iter().any(|existing| existing == &p) {
+                                analysis.key_points.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let post_s = self.screen_capture_settings_if_active(guard, &candidate.cue)?;
+        let save_thumb = post_s.meeting_screen_context_save_thumbnails && !post_s.hipaa_mode;
+        let thumb_bytes = if save_thumb {
+            resize_and_encode_png(&candidate.frame, 1280)
+        } else {
+            None
+        };
+
+        Some(PreparedScreenCandidate {
+            analysis,
+            visual_summary,
+            thumb_bytes,
+        })
+    }
+
+    fn save_screen_thumbnail(&self, session_id: &str, scene_id: &str, bytes: &[u8]) -> bool {
+        let Ok(path) = self.paths.meeting_screen_scene_file(session_id, scene_id) else {
+            return false;
+        };
+        if let Some(parent) = path.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                return false;
+            }
+        }
+        std::fs::write(&path, bytes).is_ok()
     }
 
     /// Starts global WH_KEYBOARD_LL hotkey listener, meeting detector, and optional ambient sampler.
@@ -6773,6 +10261,9 @@ impl AppState {
                                     s.lock_dictation_hands_free();
                                 });
                             }
+                            CaptureTriggerAction::CloseIndicatorMenu => {
+                                s.emit_host(HostEvent::CloseIndicatorMenu);
+                            }
                             CaptureTriggerAction::CancelDictation => {
                                 tokio::task::spawn_blocking(move || {
                                     s.cancel_dictation();
@@ -6790,17 +10281,45 @@ impl AppState {
         // Background meeting app detector + join prompt + auto-start / auto-stop loop.
         let meet_state = Arc::clone(self);
         self.tokio_rt.spawn(async move {
+            let win_event_wakeup = WinEventWakeup::start();
+            let win_event_notify = win_event_wakeup.notify_handle();
+            let network_drop_monitor =
+                WindowsNetworkDropMonitor::start(Some(Arc::clone(&win_event_notify)));
             let mut last_prompted_key: Option<String> = None;
-            let mut last_auto_started_app: Option<String> = None;
+            let mut last_auto_started_key: Option<String> = None;
+            let mut auto_stopped_rejoin_key: Option<String> = None;
+            let mut active_call_key: Option<String> = None;
+            let mut active_event_id: Option<String> = None;
+            let mut completed_calendar_event_ids: HashSet<String> = HashSet::new();
+            let mut pending_handoff: Option<(String, Option<String>)> = None;
+            let mut mic_veto_first_seen: Option<(String, Instant)> = None;
+            let mut next_poll_interval: Duration = MEETING_POLL_IDLE;
             let mut pending_auto_stop_source: Option<WindowsAutoStopSource> = None;
+            let mut pending_auto_stop_started_at: Option<(Instant, chrono::DateTime<Utc>)> = None;
+            let mut applied_glitch_hold_for_pending = false;
+            let mut last_endpoint_fingerprint: Option<crate::audio::cues::AudioEndpointFingerprint> =
+                None;
+            let mut last_endpoint_change_at: Option<Instant> = None;
             let mut notified_cal_ids: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
             loop {
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                let _keep_wakeup_alive = &win_event_wakeup;
+                let _keep_network_alive = &network_drop_monitor;
+                tokio::select! {
+                    _ = tokio::time::sleep(next_poll_interval) => {}
+                    _ = win_event_notify.notified() => {}
+                }
                 let s = meet_state.settings.snapshot();
+                let todays_events = if s.meeting_use_calendar_hints
+                    && (s.meeting_recording_enabled || s.meeting_join_prompt_enabled)
+                {
+                    meet_state.calendar.todays_events()
+                } else {
+                    Vec::new()
+                };
                 if s.meeting_use_calendar_hints && s.meeting_join_prompt_enabled {
                     let now_utc = Utc::now();
-                    for ev in meet_state.calendar.todays_events() {
+                    for ev in &todays_events {
                         if notified_cal_ids.contains(&ev.id) {
                             continue;
                         }
@@ -6819,17 +10338,20 @@ impl AppState {
                 }
                 if !s.meeting_recording_enabled {
                     last_prompted_key = None;
-                    last_auto_started_app = None;
+                    last_auto_started_key = None;
+                    auto_stopped_rejoin_key = None;
+                    active_call_key = None;
+                    active_event_id = None;
+                    pending_handoff = None;
+                    mic_veto_first_seen = None;
+                    next_poll_interval = MEETING_POLL_IDLE;
                     continue;
                 }
-                let detected = tokio::task::spawn_blocking(detect_running_meeting)
-                    .await
-                    .ok()
-                    .flatten();
 
                 let (
                     mut is_active,
                     is_recording,
+                    is_processing,
                     mut has_app_name,
                     mut tracked_hint,
                     mut tracked_app_name,
@@ -6837,8 +10359,9 @@ impl AppState {
                     room_mode,
                     paused,
                     suppress_auto_stop,
-                    auto_stop_at,
+                    mut auto_stop_at,
                     elapsed_secs,
+                    mut recorded_event_id,
                 ) = meet_state
                     .meeting
                     .lock()
@@ -6846,6 +10369,7 @@ impl AppState {
                         (
                             m.is_active_or_starting() || m.phase == Some(MeetingPhase::Error),
                             m.is_recording(),
+                            matches!(m.phase, Some(MeetingPhase::Processing)),
                             m.app_name.is_some(),
                             m.tracked_process_hint.clone().or_else(|| m.app_name.clone()),
                             m.app_name.clone(),
@@ -6855,16 +10379,66 @@ impl AppState {
                             m.suppress_auto_stop,
                             m.auto_stop_at,
                             m.active_seconds(),
+                            m.event_id.clone(),
                         )
                     })
                     .unwrap_or((
-                        false, false, false, None, None, false, false, false, false, None, 0.0,
+                        false, false, false, false, None, None, false, false, false, false, None,
+                        0.0, None,
                     ));
 
-                if let Some(ref det) = detected {
+                let should_detect_window =
+                    is_recording || s.meeting_auto_start_enabled || s.meeting_join_prompt_enabled;
+                let detected = if should_detect_window {
+                    tokio::task::spawn_blocking(detect_running_meeting)
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+
+                if is_recording {
+                    auto_stopped_rejoin_key = None;
+                    mic_veto_first_seen = None;
+                }
+                let mut waiting_for_mic_settle = false;
+                let mut awaiting_auto_start_mic = false;
+                let mut just_triggered_auto_stop = false;
+
+                if !is_recording {
+                    if let Some(prev_id) = active_event_id.take() {
+                        completed_calendar_event_ids.insert(prev_id);
+                    }
+                    active_call_key = None;
+                } else if active_event_id.is_none() {
+                    active_event_id = recorded_event_id.clone();
+                }
+
+                let detected_meta = detected.as_ref().map(|det| {
+                    let matched_ev = if s.meeting_use_calendar_hints {
+                        match_calendar_event(
+                            det,
+                            &todays_events,
+                            Utc::now(),
+                            &completed_calendar_event_ids,
+                        )
+                    } else {
+                        None
+                    };
+                    let key = call_identity_key(det, matched_ev);
+                    let ev_id = matched_ev.map(|ev| ev.id.clone());
+                    (key, ev_id)
+                });
+
+                let mut app_detected_for_stop = false;
+
+                if let (Some(det), Some((detected_key, matched_event_id))) =
+                    (detected.as_ref(), detected_meta.as_ref())
+                {
                     if is_recording {
                         // Lazy lifecycle attachment for manually started calls.
-                        if !has_app_name || tracked_hint.is_none() {
+                        if !has_app_name || tracked_hint.is_none() || (recorded_event_id.is_none() && matched_event_id.is_some()) {
                             let mut changed = false;
                             if let Ok(mut m) = meet_state.meeting.lock() {
                                 if m.app_name.is_none() {
@@ -6878,46 +10452,219 @@ impl AppState {
                                     tracked_hint = Some(det.process_hint.clone());
                                     changed = true;
                                 }
+                                if m.event_id.is_none() {
+                                    if let Some(ev_id) = matched_event_id {
+                                        m.event_id = Some(ev_id.clone());
+                                        recorded_event_id = Some(ev_id.clone());
+                                        changed = true;
+                                    }
+                                }
                             }
                             if changed {
                                 meet_state.push("meeting.changed", Value::Null);
                             }
                         }
+                        if active_call_key.is_none() {
+                            active_call_key = Some(detected_key.clone());
+                        }
+                        if active_event_id.is_none() {
+                            active_event_id = matched_event_id.clone().or(recorded_event_id.clone());
+                        }
+                        let same_call = active_call_key.as_deref() == Some(detected_key.as_str());
+                        if !same_call {
+                            let incoming_hint = det.process_hint.clone();
+                            let prev_hint = tracked_hint.clone();
+                            let (incoming_mic_active, active_mic_active) =
+                                tokio::task::spawn_blocking(move || {
+                                    inspect_two_apps_mic_activity(
+                                        &incoming_hint,
+                                        prev_hint.as_deref(),
+                                    )
+                                })
+                                .await
+                                .unwrap_or_default();
+                            if should_handoff_windows_call(
+                                s.meeting_auto_stop_enabled,
+                                s.meeting_auto_start_enabled,
+                                room_mode,
+                                paused,
+                                suppress_auto_stop,
+                                active_call_key.as_deref().unwrap_or(""),
+                                tracked_app_name.as_deref(),
+                                active_mic_active,
+                                pending_auto_stop_source.is_some(),
+                                det,
+                                detected_key,
+                                incoming_mic_active,
+                            ) {
+                                if let Some(prev_id) = active_event_id.take() {
+                                    completed_calendar_event_ids.insert(prev_id);
+                                }
+                                active_call_key = None;
+                                auto_stopped_rejoin_key = None;
+                                mic_veto_first_seen = None;
+                                pending_handoff =
+                                    Some((detected_key.clone(), matched_event_id.clone()));
+                                pending_auto_stop_source = None;
+                                pending_auto_stop_started_at = None;
+                                applied_glitch_hold_for_pending = false;
+                                if let Ok(mut m) = meet_state.meeting.lock() {
+                                    m.auto_stop_at = None;
+                                    m.auto_stop_reason = None;
+                                    m.last_auto_stopped = Some((
+                                        Instant::now(),
+                                        "back_to_back_handoff".to_string(),
+                                        tracked_app_name
+                                            .clone()
+                                            .unwrap_or_else(|| "unknown".to_string()),
+                                    ));
+                                }
+                                let stop_props = build_props([
+                                    (
+                                        "app_name",
+                                        json!(tracked_app_name.as_deref().unwrap_or("unknown")),
+                                    ),
+                                    ("reason", json!("back_to_back_handoff")),
+                                    (
+                                        "smart_auto_stop_enabled",
+                                        json!(s.labs_smart_auto_stop_enabled),
+                                    ),
+                                ]);
+                                meet_state
+                                    .analytics
+                                    .capture("meeting_auto_stopped", stop_props);
+                                let st = Arc::clone(&meet_state);
+                                tokio::task::spawn_blocking(move || {
+                                    let _ = st.stop_meeting_with_reason(true);
+                                });
+                                next_poll_interval = MEETING_POLL_FAST;
+                                continue;
+                            }
+                            let is_lobby =
+                                crate::meetings::detector::is_likely_lobby_title(&det.window_title);
+                            app_detected_for_stop =
+                                is_lobby || active_mic_active == Some(true);
+                        } else {
+                            app_detected_for_stop = true;
+                        }
                     } else if !is_active {
                         is_active = false;
-                        let is_dismissed = meet_state
-                            .dismissed_meeting_keys
-                            .lock()
-                            .map(|g| g.contains(&det.app_name))
-                            .unwrap_or(false);
+                        let has_handoff = pending_handoff.is_some();
+                        let is_dismissed = if has_handoff {
+                            false
+                        } else {
+                            meet_state
+                                .dismissed_meeting_keys
+                                .lock()
+                                .map(|g| g.contains(&det.app_name))
+                                .unwrap_or(false)
+                        };
                         if !is_dismissed {
-                            if s.meeting_auto_start_enabled {
-                                if last_auto_started_app.as_deref() != Some(&det.app_name) {
-                                    last_auto_started_app = Some(det.app_name.clone());
+                            let already_auto_started =
+                                last_auto_started_key.as_deref() == Some(detected_key.as_str());
+                            let allow_auto_rejoin =
+                                auto_stopped_rejoin_key.as_deref() == Some(detected_key.as_str());
+                            let already_prompted =
+                                last_prompted_key.as_deref() == Some(detected_key.as_str());
+                            let is_lobby =
+                                crate::meetings::detector::is_likely_lobby_title(&det.window_title);
+                            let should_probe_mic = s.meeting_auto_start_enabled
+                                && !is_lobby
+                                && (has_handoff || !already_auto_started || allow_auto_rejoin);
+                            let mic_active = if should_probe_mic {
+                                let hint = det.process_hint.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    inspect_tracked_app_mic_activity(&hint)
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                            } else {
+                                None
+                            };
+                            let mic_veto_elapsed = if should_probe_mic && mic_active == Some(false)
+                            {
+                                let started = match &mic_veto_first_seen {
+                                    Some((prev_key, inst)) if prev_key == detected_key => *inst,
+                                    _ => {
+                                        let now = Instant::now();
+                                        mic_veto_first_seen = Some((detected_key.clone(), now));
+                                        now
+                                    }
+                                };
+                                started.elapsed()
+                            } else {
+                                mic_veto_first_seen = None;
+                                Duration::ZERO
+                            };
+
+                            match decide_windows_meeting_entry(WindowsMeetingEntryInput {
+                                window_title: &det.window_title,
+                                auto_start_enabled: s.meeting_auto_start_enabled,
+                                join_prompt_enabled: s.meeting_join_prompt_enabled,
+                                is_dismissed: false,
+                                has_handoff,
+                                already_auto_started,
+                                allow_auto_rejoin,
+                                already_prompted,
+                                mic_active,
+                                mic_veto_elapsed,
+                            }) {
+                                WindowsMeetingEntryAction::AutoStart => {
+                                    let event_id_to_start =
+                                        matched_event_id.clone().or_else(|| {
+                                            pending_handoff
+                                                .as_ref()
+                                                .filter(|(k, _)| k == detected_key)
+                                                .and_then(|(_, ev)| ev.clone())
+                                        });
+                                    last_auto_started_key = Some(detected_key.clone());
+                                    active_call_key = Some(detected_key.clone());
+                                    active_event_id = event_id_to_start.clone();
+                                    pending_handoff = None;
+                                    auto_stopped_rejoin_key = None;
                                     last_prompted_key = None;
+                                    mic_veto_first_seen = None;
                                     let st = Arc::clone(&meet_state);
                                     tokio::task::spawn_blocking(move || {
-                                        if st.clone().start_meeting(None, false).is_ok() {
+                                        if st
+                                            .clone()
+                                            .start_meeting(event_id_to_start.as_deref(), false, false)
+                                            .is_ok()
+                                        {
                                             if let Ok(mut m) = st.meeting.lock() {
                                                 m.auto_started = true;
                                             }
                                         }
                                     });
                                 }
-                            } else if s.meeting_join_prompt_enabled {
-                                let key = format!("{}::{}", det.app_name, det.window_title);
-                                if last_prompted_key.as_deref() != Some(&key) {
-                                    last_prompted_key = Some(key);
+                                WindowsMeetingEntryAction::WaitForMicSettle => {
+                                    waiting_for_mic_settle = true;
+                                }
+                                WindowsMeetingEntryAction::ShowJoinPrompt => {
+                                    last_prompted_key = Some(detected_key.clone());
+                                    if s.meeting_auto_start_enabled && mic_active == Some(false) {
+                                        awaiting_auto_start_mic = true;
+                                    }
                                     if let Ok(mut c) = meet_state.companion.lock() {
                                         if matches!(c.mode, CompanionMode::Closed) {
                                             c.set_mode("detect");
                                         }
                                     }
+                                    // Mirrors macOS `MeetingPromptNotifier` wording.
+                                    let calendar_title = matched_event_id
+                                        .as_deref()
+                                        .and_then(|id| todays_events.iter().find(|ev| ev.id == id))
+                                        .map(|ev| ev.title.trim().to_string())
+                                        .filter(|t| !t.is_empty());
+                                    let subject = match calendar_title {
+                                        Some(t) => format!("\u{201C}{t}\u{201D}"),
+                                        None => det.app_name.clone(),
+                                    };
                                     send_windows_toast(
-                                        &format!("Meeting detected in {}", det.app_name),
+                                        "Record this meeting?",
                                         &format!(
-                                            "{}. Press Record in Resonant to take notes.",
-                                            det.window_title
+                                            "{subject} looks active. Press Record in Resonant to capture notes and transcript."
                                         ),
                                         None,
                                     );
@@ -6931,12 +10678,25 @@ impl AppState {
                                     );
                                     meet_state.push("meeting.changed", Value::Null);
                                 }
+                                WindowsMeetingEntryAction::None => {
+                                    if s.meeting_auto_start_enabled
+                                        && (has_handoff
+                                            || !already_auto_started
+                                            || allow_auto_rejoin)
+                                        && (is_lobby || mic_active == Some(false))
+                                    {
+                                        awaiting_auto_start_mic = true;
+                                    }
+                                }
                             }
+                        } else {
+                            mic_veto_first_seen = None;
                         }
                     }
                 }
 
                 if is_recording {
+                    meet_state.autosave_active_meeting_if_due(Duration::from_secs(15));
                     let (sys_silent_secs, mic_silent_secs, any_audio_silent_secs) = meet_state
                         .meeting_loopback
                         .lock()
@@ -6951,37 +10711,119 @@ impl AppState {
                             })
                         })
                         .unwrap_or((0.0, 0.0, 0.0));
-                    let app_audio = if let Some(hint) =
-                        tracked_hint.clone().filter(|_| has_app_name && !room_mode)
-                    {
-                        tokio::task::spawn_blocking(move || inspect_tracked_app_audio_activity(&hint))
-                            .await
-                            .unwrap_or_default()
-                    } else {
-                        TrackedAppAudioActivity::default()
-                    };
-                    if (app_audio.mic_active == Some(true) || app_audio.output_active == Some(true))
-                        && !observed_app_audio
-                    {
-                        observed_app_audio = true;
-                        if let Ok(mut m) = meet_state.meeting.lock() {
-                            m.observed_tracked_app_audio = true;
+                    let (
+                        effective_mic_active,
+                        effective_output_active,
+                        recent_audio_device_switch,
+                        recent_network_drop,
+                        closure,
+                    ) = if s.meeting_auto_stop_enabled && !room_mode {
+                        let hint_opt = tracked_hint.clone().filter(|_| has_app_name);
+                        let net_poller = network_drop_monitor.poller();
+                        let (app_audio, endpoint_fp) = tokio::task::spawn_blocking(move || {
+                            let res =
+                                inspect_tracked_app_audio_and_endpoints(hint_opt.as_deref(), true);
+                            net_poller.observe_interface_and_fallback_poll(Instant::now());
+                            res
+                        })
+                        .await
+                        .unwrap_or_default();
+                        let post_probe_inst = Instant::now();
+                        if (app_audio.mic_active == Some(true)
+                            || app_audio.output_active == Some(true))
+                            && !observed_app_audio
+                        {
+                            observed_app_audio = true;
+                            if let Ok(mut m) = meet_state.meeting.lock() {
+                                m.observed_tracked_app_audio = true;
+                            }
                         }
-                    }
-                    let (effective_mic_active, effective_output_active) = if observed_app_audio {
-                        (app_audio.mic_active, app_audio.output_active)
+                        let (eff_mic, eff_out) = if observed_app_audio {
+                            (app_audio.mic_active, app_audio.output_active)
+                        } else {
+                            (
+                                app_audio.mic_active.filter(|&v| v),
+                                app_audio.output_active.filter(|&v| v),
+                            )
+                        };
+                        if let Some(fp) = endpoint_fp {
+                            if let Some(ref prev) = last_endpoint_fingerprint {
+                                if prev != &fp {
+                                    last_endpoint_change_at = Some(post_probe_inst);
+                                }
+                            }
+                            last_endpoint_fingerprint = Some(fp);
+                        }
+                        let recent_switch = last_endpoint_change_at
+                            .is_some_and(|t| t.elapsed() <= Duration::from_secs(8));
+                        let had_drop_at_pending_start = pending_auto_stop_started_at.is_some_and(
+                            |(started_inst, _)| {
+                                network_drop_monitor.had_recent_network_drop(
+                                    NETWORK_DROP_HOLD_WINDOW,
+                                    started_inst,
+                                )
+                            },
+                        );
+                        let recent_net = network_drop_monitor
+                            .had_recent_network_drop(NETWORK_DROP_HOLD_WINDOW, post_probe_inst)
+                            || had_drop_at_pending_start;
+                        let recent_utterances: Vec<crate::meetings::MeetingUtterance> = meet_state
+                            .meeting
+                            .lock()
+                            .map(|m| {
+                                let len = m.utterances.len();
+                                m.utterances[len.saturating_sub(24)..].to_vec()
+                            })
+                            .unwrap_or_default();
+                        let cl = assess_transcript_closure(&recent_utterances, elapsed_secs);
+                        (eff_mic, eff_out, recent_switch, recent_net, cl)
                     } else {
+                        last_endpoint_fingerprint = None;
+                        network_drop_monitor.clear_interface_baseline();
+                        last_endpoint_change_at = None;
                         (
-                            app_audio.mic_active.filter(|&v| v),
-                            app_audio.output_active.filter(|&v| v),
+                            None,
+                            None,
+                            false,
+                            false,
+                            crate::meetings::TranscriptClosureAssessment::default(),
                         )
                     };
-                    let pending_src = if auto_stop_at.is_some() {
+
+                    let mut pending_src = if auto_stop_at.is_some() {
+                        if pending_auto_stop_started_at.is_none() {
+                            pending_auto_stop_started_at = Some((Instant::now(), Utc::now()));
+                        }
                         Some(pending_auto_stop_source.unwrap_or(WindowsAutoStopSource::WindowGone))
                     } else {
                         pending_auto_stop_source = None;
+                        pending_auto_stop_started_at = None;
+                        applied_glitch_hold_for_pending = false;
                         None
                     };
+                    if let (Some(src), Some(existing_deadline), Some((_, started_utc))) =
+                        (pending_src, auto_stop_at, pending_auto_stop_started_at)
+                    {
+                        if let Some((new_src, held_deadline)) = reconnecting_hold_upgrade(
+                            src,
+                            started_utc,
+                            existing_deadline,
+                            s.labs_smart_auto_stop_enabled,
+                            closure.has_glitch_veto,
+                            recent_network_drop,
+                            applied_glitch_hold_for_pending,
+                        ) {
+                            pending_src = Some(new_src);
+                            pending_auto_stop_source = Some(new_src);
+                            auto_stop_at = Some(held_deadline);
+                            applied_glitch_hold_for_pending = true;
+                            if let Ok(mut m) = meet_state.meeting.lock() {
+                                m.auto_stop_at = Some(held_deadline);
+                                m.auto_stop_reason = Some(new_src.reason_str().to_string());
+                            }
+                            meet_state.push("meeting.changed", Value::Null);
+                        }
+                    }
                     let deadline_reached = auto_stop_at.is_some_and(|d| Utc::now() >= d);
                     let input = WindowsAutoStopInput {
                         auto_stop_enabled: s.meeting_auto_stop_enabled,
@@ -6990,7 +10832,7 @@ impl AppState {
                         room_mode,
                         smart_auto_stop_enabled: s.labs_smart_auto_stop_enabled,
                         has_tracked_app: has_app_name,
-                        app_detected: detected.is_some(),
+                        app_detected: app_detected_for_stop,
                         tracked_app_mic_active: effective_mic_active,
                         tracked_app_output_active: effective_output_active,
                         pending_deadline_reached: deadline_reached,
@@ -6999,15 +10841,40 @@ impl AppState {
                         mic_silent_secs,
                         any_audio_silent_secs,
                         elapsed_secs,
+                        recent_audio_device_switch,
+                        recent_network_drop,
+                        has_mutual_farewell: closure.has_mutual_farewell,
+                        has_glitch_veto: closure.has_glitch_veto,
                     };
                     if !s.labs_smart_auto_stop_enabled && s.meeting_auto_stop_enabled {
                         if let Ok(mut sh) = meet_state.auto_stop_shadow.lock() {
                             sh.evaluate(input, tracked_app_name.as_deref());
                         }
                     }
+                    let mut arm_pending = |src: WindowsAutoStopSource| {
+                        let now_arm_inst = Instant::now();
+                        let now_arm_utc = Utc::now();
+                        let countdown = src.effective_countdown_secs(
+                            input.smart_auto_stop_enabled,
+                            input.has_glitch_veto,
+                            input.recent_network_drop,
+                        );
+                        pending_auto_stop_source = Some(src);
+                        pending_auto_stop_started_at = Some((now_arm_inst, now_arm_utc));
+                        applied_glitch_hold_for_pending = input.smart_auto_stop_enabled
+                            && (input.has_glitch_veto || input.recent_network_drop);
+                        if let Ok(mut m) = meet_state.meeting.lock() {
+                            m.auto_stop_at =
+                                Some(now_arm_utc + chrono::Duration::seconds(countdown));
+                            m.auto_stop_reason = Some(src.reason_str().to_string());
+                        }
+                        meet_state.push("meeting.changed", Value::Null);
+                    };
                     match evaluate_windows_auto_stop_v2(input) {
                         WindowsAutoStopDecision::ClearPending => {
                             pending_auto_stop_source = None;
+                            pending_auto_stop_started_at = None;
+                            applied_glitch_hold_for_pending = false;
                             if let Ok(mut m) = meet_state.meeting.lock() {
                                 m.auto_stop_at = None;
                                 m.auto_stop_reason = None;
@@ -7015,40 +10882,44 @@ impl AppState {
                             meet_state.push("meeting.changed", Value::Null);
                         }
                         WindowsAutoStopDecision::ArmWindowGone => {
-                            let src = WindowsAutoStopSource::WindowGone;
-                            pending_auto_stop_source = Some(src);
-                            if let Ok(mut m) = meet_state.meeting.lock() {
-                                m.auto_stop_at =
-                                    Some(Utc::now() + chrono::Duration::seconds(src.countdown_secs()));
-                                m.auto_stop_reason = Some(src.reason_str().to_string());
-                            }
-                            meet_state.push("meeting.changed", Value::Null);
+                            arm_pending(WindowsAutoStopSource::WindowGone);
+                        }
+                        WindowsAutoStopDecision::ArmWindowGoneFarewell => {
+                            arm_pending(WindowsAutoStopSource::WindowGoneFarewell);
                         }
                         WindowsAutoStopDecision::ArmTrackedAppAudioEnded => {
-                            let src = WindowsAutoStopSource::TrackedAppAudioEnded;
-                            pending_auto_stop_source = Some(src);
-                            if let Ok(mut m) = meet_state.meeting.lock() {
-                                m.auto_stop_at =
-                                    Some(Utc::now() + chrono::Duration::seconds(src.countdown_secs()));
-                                m.auto_stop_reason = Some(src.reason_str().to_string());
-                            }
-                            meet_state.push("meeting.changed", Value::Null);
+                            arm_pending(WindowsAutoStopSource::TrackedAppAudioEnded);
+                        }
+                        WindowsAutoStopDecision::ArmTrackedAppAudioEndedFarewell => {
+                            arm_pending(WindowsAutoStopSource::TrackedAppAudioEndedFarewell);
                         }
                         WindowsAutoStopDecision::ArmExtendedSilence => {
-                            let src = WindowsAutoStopSource::ExtendedSilence;
-                            pending_auto_stop_source = Some(src);
-                            if let Ok(mut m) = meet_state.meeting.lock() {
-                                m.auto_stop_at =
-                                    Some(Utc::now() + chrono::Duration::seconds(src.countdown_secs()));
-                                m.auto_stop_reason = Some(src.reason_str().to_string());
-                            }
-                            meet_state.push("meeting.changed", Value::Null);
+                            arm_pending(WindowsAutoStopSource::ExtendedSilence);
                         }
                         WindowsAutoStopDecision::TriggerStop => {
                             let trigger_reason = pending_src
                                 .map(|p| p.reason_str())
                                 .unwrap_or("unknown");
                             pending_auto_stop_source = None;
+                            pending_auto_stop_started_at = None;
+                            applied_glitch_hold_for_pending = false;
+                            if let Some(prev_id) = active_event_id.take() {
+                                completed_calendar_event_ids.insert(prev_id);
+                            }
+                            let stopped_key = active_call_key.take();
+                            // An extended-silence stop can fire while the call app still
+                            // holds the mic in the same window; allowing a mic-driven rejoin
+                            // there would restart a fresh empty meeting every 15 minutes.
+                            auto_stopped_rejoin_key = stopped_key
+                                .clone()
+                                .filter(|_| pending_src != Some(WindowsAutoStopSource::ExtendedSilence));
+                            if let Some(k) = stopped_key {
+                                // Also covers manually started calls, which never set
+                                // `last_auto_started_key`, so only the rejoin gate can restart.
+                                last_auto_started_key = Some(k.clone());
+                                last_prompted_key = Some(k);
+                            }
+                            just_triggered_auto_stop = true;
                             if let Ok(mut m) = meet_state.meeting.lock() {
                                 m.auto_stop_at = None;
                                 m.auto_stop_reason = None;
@@ -7092,9 +10963,17 @@ impl AppState {
                     }
                 } else {
                     pending_auto_stop_source = None;
+                    pending_auto_stop_started_at = None;
+                    applied_glitch_hold_for_pending = false;
+                    last_endpoint_fingerprint = None;
+                    network_drop_monitor.clear_interface_baseline();
+                    last_endpoint_change_at = None;
                     if !is_active && detected.is_none() {
                         last_prompted_key = None;
-                        last_auto_started_app = None;
+                        last_auto_started_key = None;
+                        auto_stopped_rejoin_key = None;
+                        pending_handoff = None;
+                        mic_veto_first_seen = None;
                         let had_dismissed = meet_state
                             .dismissed_meeting_keys
                             .lock()
@@ -7124,6 +11003,16 @@ impl AppState {
                         }
                     }
                 }
+                let awaiting_processing_rejoin = (is_processing || just_triggered_auto_stop)
+                    && (pending_handoff.is_some()
+                        || (detected.is_some() && auto_stopped_rejoin_key.is_some()));
+                next_poll_interval = windows_meeting_poll_interval(
+                    pending_auto_stop_source.is_some(),
+                    pending_handoff.is_some(),
+                    awaiting_processing_rejoin,
+                    waiting_for_mic_settle,
+                    awaiting_auto_start_mic,
+                );
             }
         });
 
@@ -7226,6 +11115,7 @@ impl AppState {
             String,
             String,
             tokio::sync::mpsc::UnboundedReceiver<CommandStreamEvent>,
+            tokio::sync::watch::Receiver<bool>,
         )> = None;
 
         let outcome = if let Some(webhook) = route
@@ -7301,15 +11191,17 @@ impl AppState {
                         let delivery_id = Uuid::new_v4().to_string();
                         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
                         if let Ok(mut guard) = self.active_command_run.lock() {
-                            if let Some(prev) = guard.take() {
+                            if let Some(prev) = guard.take().filter(|run| !run.awaiting_callback) {
                                 let _ = prev.cancel_tx.send(true);
                             }
                             *guard = Some(ActiveCommandRunState {
                                 run_id: delivery_id.clone(),
                                 cancel_tx,
+                                awaiting_callback: false,
                             });
                         }
 
+                        let callback_cancel = cancel_rx.clone();
                         let is_local = validate_webhook_url(&webhook.url)
                             .map(|(_, _, local)| local)
                             .unwrap_or(false);
@@ -7390,9 +11282,16 @@ impl AppState {
                             )
                             .await;
 
+                        let waits_for_callback =
+                            res.ok && res.is_async_ack && callback_rx.is_some();
+                        let was_cancelled = *callback_cancel.borrow();
                         if let Ok(mut guard) = self.active_command_run.lock() {
-                            if guard.as_ref().is_some_and(|r| r.run_id == delivery_id) {
-                                *guard = None;
+                            if let Some(run) = guard.as_mut().filter(|r| r.run_id == delivery_id) {
+                                if waits_for_callback {
+                                    run.awaiting_callback = true;
+                                } else {
+                                    *guard = None;
+                                }
                             }
                         }
 
@@ -7403,6 +11302,7 @@ impl AppState {
                                     agent_name.clone(),
                                     preset_wire.clone(),
                                     rx,
+                                    callback_cancel,
                                 ));
                             } else {
                                 self.command_pairing.unregister_run_callback(&delivery_id);
@@ -7433,14 +11333,18 @@ impl AppState {
                                 delivered_prompt: true,
                             }
                         } else {
-                            let copied = copy_to_clipboard(&route.effective_prompt).is_ok();
+                            // The clipboard is a fallback for failures, not for a cancel.
+                            let copied =
+                                !was_cancelled && copy_to_clipboard(&route.effective_prompt).is_ok();
                             CommandLaunchOutcome {
                                 opened: false,
                                 client_id: webhook.id.clone(),
                                 client_name: webhook.name.clone(),
                                 method: "webhook".to_string(),
                                 copied_to_clipboard: copied,
-                                message: Some(if copied {
+                                message: Some(if was_cancelled {
+                                    "Command cancelled.".to_string()
+                                } else if copied {
                                     format!("{} Copied to clipboard.", res.message)
                                 } else {
                                     res.message
@@ -7510,11 +11414,14 @@ impl AppState {
             external_id: None,
         };
         if self.store.insert_dictation(&rec).is_ok() {
+            self.has_any_dictation.store(true, Ordering::Relaxed);
             let _ = self.archive.write_dictation(&rec);
             self.push("feed.changed", Value::Null);
         }
 
-        if let Some((delivery_id, agent_name, preset_wire, mut rx)) = async_callback_watch {
+        if let Some((delivery_id, agent_name, preset_wire, mut rx, mut cancel)) =
+            async_callback_watch
+        {
             let st_cb = Arc::clone(self);
             let item_id_cb = item_id;
             self.tokio_rt.spawn(async move {
@@ -7522,6 +11429,7 @@ impl AppState {
                 let mut delta_acc = String::new();
                 let mut explicit_reply: Option<String> = None;
                 let mut err_msg: Option<String> = None;
+                let mut was_cancelled = false;
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
 
                 loop {
@@ -7530,7 +11438,15 @@ impl AppState {
                         break;
                     }
                     let wait = (deadline - now).min(Duration::from_secs(60));
-                    match tokio::time::timeout(wait, rx.recv()).await {
+                    let next = tokio::select! {
+                        biased;
+                        _ = command_cancelled(&mut cancel) => {
+                            was_cancelled = true;
+                            break;
+                        }
+                        next = tokio::time::timeout(wait, rx.recv()) => next,
+                    };
+                    match next {
                         Ok(Some(ev)) => match ev {
                             CommandStreamEvent::Step(note) => {
                                 if let Some(norm) = normalize_step_note(&note) {
@@ -7581,6 +11497,14 @@ impl AppState {
                 }
 
                 st_cb.command_pairing.unregister_run_callback(&delivery_id);
+                if was_cancelled {
+                    return;
+                }
+                if let Ok(mut guard) = st_cb.active_command_run.lock() {
+                    if guard.as_ref().is_some_and(|r| r.run_id == delivery_id) {
+                        *guard = None;
+                    }
+                }
                 let final_reply = explicit_reply.or_else(|| {
                     let trimmed = delta_acc.trim();
                     if trimmed.is_empty() {
@@ -7689,61 +11613,28 @@ fn build_command_context_json(
 }
 
 pub fn extract_markdown_action_items(md: &str) -> Vec<ExtractedActionItem> {
-    let mut items = Vec::new();
-    for raw in md.lines() {
-        let trimmed = raw.trim();
-        let (done, rest) = if let Some(r) = trimmed.strip_prefix("- [ ] ") {
-            (false, r)
-        } else if let Some(r) = trimmed
-            .strip_prefix("- [x] ")
-            .or_else(|| trimmed.strip_prefix("- [X] "))
-        {
-            (true, r)
-        } else {
-            continue;
-        };
-        let body = rest.trim();
-        if body.is_empty() {
-            continue;
-        }
-        let (owner, text) = if let Some(after_bold) = body.strip_prefix("**") {
-            if let Some(end) = after_bold.find("**") {
-                let own = after_bold[..end].trim();
-                let rem = after_bold[end + 2..].trim_start_matches([':', ' ']).trim();
-                (
-                    (!own.is_empty()).then(|| own.to_string()),
-                    if rem.is_empty() {
-                        body.to_string()
-                    } else {
-                        rem.to_string()
-                    },
-                )
-            } else {
-                (None, body.to_string())
-            }
-        } else if let Some((left, right)) = body.split_once(": ") {
-            if !left.trim().is_empty() && left.len() <= 32 && !right.trim().is_empty() {
-                (Some(left.trim().to_string()), right.trim().to_string())
-            } else {
-                (None, body.to_string())
-            }
-        } else {
-            (None, body.to_string())
-        };
+    crate::meetings::action_items::extract_markdown_action_items_for_template(md, None, &[])
+}
 
-        items.push(ExtractedActionItem {
-            id: Uuid::new_v4().to_string(),
-            text,
-            owner,
-            due: None,
-            done,
-            seconds: None,
-        });
-        if items.len() >= 25 {
-            break;
-        }
-    }
-    items
+pub fn set_markdown_checklist_state(
+    md: &str,
+    text: &str,
+    owner: Option<&str>,
+    done: bool,
+) -> Option<String> {
+    crate::meetings::action_items::set_markdown_checklist_state(md, text, owner, done)
+}
+
+pub fn merge_action_items_preserving_completion(
+    existing: &[crate::db::ActionItem],
+    incoming: Vec<ExtractedActionItem>,
+    enhanced_notes: &str,
+) -> (Vec<ExtractedActionItem>, String) {
+    crate::meetings::action_items::merge_action_items_preserving_completion(
+        existing,
+        incoming,
+        enhanced_notes,
+    )
 }
 
 pub fn make_short_title(text: &str, fallback: &str) -> String {
@@ -7812,6 +11703,70 @@ mod tests {
         assert!(items[1].done);
     }
 
+    #[test]
+    fn parses_rich_markdown_action_items_syncs_checkboxes_and_preserves_completion() {
+        let transcript = vec![MeetingTranscriptLine {
+            speaker_label: "Maya".into(),
+            text: "I'll send the pricing sheet.".into(),
+            offset_seconds: 95.0,
+        }];
+        let md = "## Overview\nQuick review.\n\n## Next Steps\n- [ ] **Maya** — Send pricing sheet (due Friday) [1:35]\n- [ ] **Pricing:** Send updated sheet *(Bob · EOD)* [99:00]\n- [ ] Fix auth bug (iOS) - Owner: Unassigned - Due: Not stated\n- Draft onboarding guide (tomorrow)\n";
+        let tpl = crate::meetings::MeetingTemplate::built_in_templates().remove(0);
+        let items = crate::meetings::action_items::extract_markdown_action_items_for_template(
+            md,
+            Some(&tpl),
+            &transcript,
+        );
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].owner.as_deref(), Some("Maya"));
+        assert_eq!(items[0].text, "Send pricing sheet");
+        assert_eq!(items[0].due.as_deref(), Some("Friday"));
+        assert_eq!(items[0].seconds, Some(95.0));
+
+        // Topic lead-in **Pricing:** is not treated as an owner; out-of-range [99:00] dropped.
+        assert_eq!(items[1].owner.as_deref(), Some("Bob"));
+        assert_eq!(items[1].due.as_deref(), Some("EOD"));
+        assert_eq!(items[1].seconds, None);
+        assert_eq!(items[1].text, "Pricing: Send updated sheet");
+
+        // Non-due trailing paren `(iOS)` stays intact; Unassigned/Not stated ignored.
+        assert_eq!(items[2].text, "Fix auth bug (iOS)");
+        assert_eq!(items[2].owner, None);
+        assert_eq!(items[2].due, None);
+
+        // Plain bullet inside ## Next Steps parsed with normalized due date.
+        assert_eq!(items[3].text, "Draft onboarding guide");
+        assert_eq!(items[3].due.as_deref(), Some("tomorrow"));
+
+        // Placeholder *No action items.* yields empty list.
+        let empty_md = "## Next Steps\n*No action items.*\n";
+        assert!(crate::meetings::action_items::extract_markdown_action_items_for_template(empty_md, Some(&tpl), &transcript).is_empty());
+
+        // Toggle state sync handles AI format and irregular spacing.
+        let spaced = "## Next Steps\n- [ ] **Maya** — Send pricing sheet (due Friday) [1:35]\n-  [ ]\tFix auth bug (iOS)";
+        let toggled = set_markdown_checklist_state(spaced, "Send pricing sheet", Some("Maya"), true).unwrap();
+        assert!(toggled.contains("- [x] **Maya** — Send pricing sheet (due Friday) [1:35]"));
+        let toggled2 = set_markdown_checklist_state(&toggled, "Fix auth bug (iOS)", None, true).unwrap();
+        assert!(toggled2.contains("- [x] Fix auth bug (iOS)"));
+
+        // Preserving completion across regeneration syncs done state into incoming items and notes.
+        let existing = vec![crate::db::ActionItem {
+            id: Some("old-1".into()),
+            text: "Send pricing sheet".into(),
+            owner: Some("Maya".into()),
+            due: Some("Friday".into()),
+            done: true,
+            seconds: Some(95.0),
+        }];
+        let (merged, synced_md) = merge_action_items_preserving_completion(
+            &existing,
+            vec![items[0].clone()],
+            "## Next Steps\n- [ ] **Maya** — Send pricing sheet (due Friday) [1:35]",
+        );
+        assert!(merged[0].done);
+        assert!(synced_md.contains("- [x] **Maya** — Send pricing sheet (due Friday) [1:35]"));
+    }
+
     use super::onboarding_gate as gate;
 
     #[test]
@@ -7866,6 +11821,104 @@ mod tests {
     use super::indicator_policy as ind;
 
     #[test]
+    fn a_finished_recording_never_depends_on_a_model_picked_while_it_ran() {
+        let pick = |selected, started, loaded, on_disk: &[&str]| {
+            ind::models_for_finished_recording(selected, started, loaded, |id| on_disk.contains(&id))
+        };
+        // Nothing changed.
+        assert_eq!(pick("a", Some("a"), true, &["a"]), ["a"]);
+        // A new pick is used once it is ready; until then the original goes first.
+        assert_eq!(pick("b", Some("a"), true, &["a", "b"]), ["b", "a"]);
+        assert_eq!(pick("b", Some("a"), false, &["a", "b"]), ["a", "b"]);
+        // A pick that was never downloaded, and an original that has since been deleted.
+        assert_eq!(pick("b", Some("a"), false, &["a"]), ["a"]);
+        assert_eq!(pick("b", Some("a"), false, &["b"]), ["b"]);
+        assert!(pick("b", None, false, &[]).is_empty());
+    }
+
+    #[test]
+    fn microphones_with_the_same_name_are_told_apart_by_id() {
+        let usb = Some("USB Audio");
+        assert!(is_other_microphone((Some("a"), usb), (Some("b"), usb)));
+        assert!(!is_other_microphone((Some("a"), usb), (Some("a"), Some("Renamed"))));
+        assert!(!is_other_microphone((Some(""), usb), (Some("b"), usb)));
+        assert!(is_other_microphone((None, usb), (None, Some("Realtek"))));
+    }
+
+    #[test]
+    fn only_an_abandoned_load_is_forgotten() {
+        let failed = || DownloadStatus {
+            progress: 1.0,
+            status_text: None,
+            error: Some("took too long".into()),
+            phase: DownloadPhase::Finalizing,
+        };
+        let source = indicator_policy::ModelPreparationSource::Settings;
+        let mut dl = DownloadTrackingState::default();
+
+        // Still listed as loading, but nobody waits for that attempt any more.
+        dl.dictation_loading = Some(("m".into(), source));
+        dl.dictation_loading_attempt = Some(7);
+        assert!(dl.forget_abandoned_load("m", |_| false));
+        assert!(dl.dictation_loading.is_none() && dl.dictation_loading_attempt.is_none());
+
+        // The failure was already written down.
+        dl.dictation_status.insert("m".into(), failed());
+        assert!(dl.forget_abandoned_load("m", |_| false));
+        assert!(dl.dictation_status["m"].error.is_none());
+        assert!(!dl.forget_abandoned_load("m", |_| false));
+
+        // A newer load of the same model, and another model's trouble, are left alone.
+        dl.dictation_loading = Some(("m".into(), source));
+        dl.dictation_loading_attempt = Some(8);
+        dl.dictation_status.insert("other".into(), failed());
+        assert!(!dl.forget_abandoned_load("m", |attempt| attempt == 8));
+        assert_eq!(dl.dictation_loading_attempt, Some(8));
+        assert!(dl.dictation_status["other"].error.is_some());
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_command_cancel_survives_a_dropped_sender() {
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        tx.send(true).unwrap();
+        command_cancelled(&mut rx).await;
+
+        // A newer command replaces the run without cancelling it: keep listening for the reply.
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        drop(tx);
+        let waited =
+            tokio::time::timeout(Duration::from_millis(20), command_cancelled(&mut rx)).await;
+        assert!(waited.is_err());
+    }
+
+    #[test]
+    fn a_microphone_picked_mid_recording_waits_for_the_next_one() {
+        let routing = |name: &str| crate::audio::MicrophoneRoutingResult {
+            candidates: Vec::new(),
+            resolved_device: None,
+            resolved_device_name: Some(name.to_string()),
+            input_routing_message: None,
+            is_fallback: false,
+            unavailable_name: None,
+        };
+        let mut d = DictationRuntimeState {
+            is_recording: true,
+            active_mic_name: Some("Shure".to_string()),
+            ..Default::default()
+        };
+        d.apply_microphone_pick(routing("Realtek"), Vec::new());
+        assert_eq!(d.active_mic_name.as_deref(), Some("Shure"));
+        assert!(d.mic_pending);
+        d.apply_microphone_pick(routing("Shure"), Vec::new());
+        assert!(!d.mic_pending, "picking the live one again is no change");
+
+        d.is_recording = false;
+        d.apply_microphone_pick(routing("Realtek"), Vec::new());
+        assert_eq!(d.active_mic_name.as_deref(), Some("Realtek"));
+        assert!(!d.mic_pending);
+    }
+
+    #[test]
     fn indicator_policy_overlay_readiness_matches_mac_rules() {
         assert!(!ind::is_overlay_ready(false, false, false));
         assert!(ind::is_overlay_ready(true, false, false));
@@ -7899,6 +11952,99 @@ mod tests {
         assert!(ind::should_show_indicator("dictation", "idle", "glassOrb", false, false, false, true));
         assert!(ind::should_show_indicator("dictation", "idle", "notch", false, false, false, true));
         assert!(!ind::should_show_indicator("dictation", "idle", "notch", true, false, false, true));
+    }
+
+    #[test]
+    fn indicator_policy_glass_circle_idle_and_transfer_visibility() {
+        // Glass Circle enabled shows while idle once ready unless hide_when_idle or notch_hidden is true.
+        assert!(!ind::should_show_indicator_with_options(
+            "dictation", "idle", "bottomPill", false, false, false, false, true, false
+        ));
+        assert!(ind::should_show_indicator_with_options(
+            "dictation", "idle", "bottomPill", false, false, true, false, true, false
+        ));
+        assert!(!ind::should_show_indicator_with_options(
+            "dictation", "idle", "bottomPill", false, false, true, false, true, true
+        ));
+        assert!(!ind::should_show_indicator_with_options(
+            "dictation", "idle", "bottomPill", true, false, true, false, true, false
+        ));
+        // Active transfer shows Glass Circle even if hidden when idle.
+        assert!(ind::should_show_indicator_with_options(
+            "dictation", "idle", "bottomPill", false, false, false, true, true, true
+        ));
+        // Active recording always shows Glass Circle even if notch_hidden.
+        assert!(ind::should_show_indicator_with_options(
+            "dictation", "recording", "bottomPill", true, false, false, false, true, true
+        ));
+    }
+
+    #[test]
+    fn paste_recovery_snippet_stt_token_strip_and_model_status() {
+        assert_eq!(
+            AppState::format_recovery_snippet("  hello   world\nfrom\twindows  "),
+            "hello world from windows"
+        );
+        let long = "a ".repeat(60);
+        let snippet = AppState::format_recovery_snippet(&long);
+        assert!(snippet.ends_with('…'));
+        assert!(snippet.chars().count() <= 72);
+
+        assert_eq!(
+            AppState::strip_stt_special_tokens("<|startoftranscript|><|en|> hello   world <|endoftext|>"),
+            "hello world"
+        );
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = AppState::new(AppPaths::from_root(tmp.path()), rt.handle().clone()).unwrap();
+
+        assert!(state.current_model_status("idle").is_none());
+        let st = state.current_model_status("recording");
+        assert!(st.is_some());
+        let st = st.unwrap();
+        assert_eq!(st.kind, "warmingWhileListening");
+
+        let stop_st = state.current_model_status("transcribing").unwrap();
+        assert_eq!(stop_st.kind, "bufferingAtStop");
+
+        state.show_paste_recovery("pasteFailed", "Recover this dictated sentence".to_string(), false);
+        assert_eq!(
+            state.paste_recovery.lock().unwrap().as_ref().map(|r| r.reason.as_str()),
+            Some("pasteFailed")
+        );
+        state.dismiss_paste_recovery();
+        assert!(state.paste_recovery.lock().unwrap().is_none());
+
+        let mut cfg = crate::settings::PersistedSettings::default();
+        assert_eq!(
+            AppState::dictation_transcript_style(&cfg),
+            crate::models::transcribe_ffi::TranscriptStyle::Clean
+        );
+        cfg.remove_fillers_enabled = false;
+        assert_eq!(
+            AppState::dictation_transcript_style(&cfg),
+            crate::models::transcribe_ffi::TranscriptStyle::Verbatim
+        );
+
+        let ctx = ActiveWindowContext {
+            hwnd: 0,
+            pid: 0,
+            app_name: "Slack".to_string(),
+            bundle_id: "slack.exe".to_string(),
+            exe_path: None,
+            window_title: "ProjectApollo — Channel".to_string(),
+            selected_text: None,
+            surrounding_text: None,
+            url_hint: Some("https://secretportal.internal.org/chat".to_string()),
+            caret_rect: None,
+            is_excluded: false,
+            focused_control: None,
+            selected_text_unsafe_for_replacement: false,
+        };
+        let forbidden = AppState::collect_forbidden_context_terms(Some(&ctx));
+        assert!(forbidden.iter().any(|t| t.eq_ignore_ascii_case("ProjectApollo")));
+        assert!(forbidden.iter().any(|t| t.eq_ignore_ascii_case("secretportal")));
     }
 
     #[test]
@@ -8257,6 +12403,10 @@ mod tests {
             mic_silent_secs: 35.0,
             any_audio_silent_secs: 0.5,
             elapsed_secs: 300.0,
+            recent_audio_device_switch: false,
+            recent_network_drop: false,
+            has_mutual_farewell: false,
+            has_glitch_veto: false,
         };
         assert_eq!(
             evaluate_windows_auto_stop_v2(base_input),
@@ -8308,6 +12458,133 @@ mod tests {
         assert_eq!(
             evaluate_windows_auto_stop_v2(room),
             WindowsAutoStopDecision::ArmExtendedSilence
+        );
+
+        // Mutual farewell accelerates both audio-drop (5s) and window-gone (2s) stops.
+        let mut farewell_audio = base_input;
+        farewell_audio.has_mutual_farewell = true;
+        farewell_audio.mic_silent_secs = 3.5;
+        assert_eq!(
+            evaluate_windows_auto_stop_v2(farewell_audio),
+            WindowsAutoStopDecision::ArmTrackedAppAudioEndedFarewell
+        );
+        assert_eq!(WindowsAutoStopSource::TrackedAppAudioEndedFarewell.countdown_secs(), 5);
+
+        let mut farewell_window = base_input;
+        farewell_window.has_mutual_farewell = true;
+        farewell_window.tracked_app_mic_active = None;
+        farewell_window.tracked_app_output_active = None;
+        farewell_window.system_silent_secs = 2.5;
+        farewell_window.any_audio_silent_secs = 2.5;
+        farewell_window.mic_silent_secs = 2.5;
+        assert_eq!(
+            evaluate_windows_auto_stop_v2(farewell_window),
+            WindowsAutoStopDecision::ArmWindowGoneFarewell
+        );
+        assert_eq!(WindowsAutoStopSource::WindowGoneFarewell.countdown_secs(), 2);
+
+        // Hardware/Bluetooth endpoint switch vetoes new stops and clears pending audio drops.
+        let mut device_switch = farewell_audio;
+        device_switch.recent_audio_device_switch = true;
+        assert_eq!(
+            evaluate_windows_auto_stop_v2(device_switch),
+            WindowsAutoStopDecision::NoChange
+        );
+        device_switch.pending_source = Some(WindowsAutoStopSource::TrackedAppAudioEnded);
+        assert_eq!(
+            evaluate_windows_auto_stop_v2(device_switch),
+            WindowsAutoStopDecision::ClearPending
+        );
+
+        // Glitch veto and recent network drop block farewell fast-path and extend countdown to 60s.
+        assert_eq!(
+            WindowsAutoStopSource::WindowGone.effective_countdown_secs(true, true, false),
+            60
+        );
+        assert_eq!(
+            WindowsAutoStopSource::WindowGoneFarewell.effective_countdown_secs(true, false, true),
+            60
+        );
+        assert_eq!(
+            WindowsAutoStopSource::WindowGoneFarewell.effective_countdown_secs(false, true, true),
+            2
+        );
+        let mut glitch_input = farewell_audio;
+        glitch_input.has_glitch_veto = true;
+        assert_eq!(
+            evaluate_windows_auto_stop_v2(glitch_input),
+            WindowsAutoStopDecision::NoChange
+        );
+
+        // Recent network drop also blocks farewell fast-path, falls back to standard audio-ended
+        // once mic silence reaches 30s, and extends pending countdowns to 60s.
+        let mut net_drop_farewell = farewell_audio;
+        net_drop_farewell.recent_network_drop = true;
+        assert_eq!(
+            evaluate_windows_auto_stop_v2(net_drop_farewell),
+            WindowsAutoStopDecision::NoChange
+        );
+        let mut net_drop_window_farewell = farewell_window;
+        net_drop_window_farewell.recent_network_drop = true;
+        assert_eq!(
+            evaluate_windows_auto_stop_v2(net_drop_window_farewell),
+            WindowsAutoStopDecision::NoChange
+        );
+        net_drop_window_farewell.any_audio_silent_secs = 21.0;
+        assert_eq!(
+            evaluate_windows_auto_stop_v2(net_drop_window_farewell),
+            WindowsAutoStopDecision::ArmWindowGone
+        );
+        let mut net_drop_30s = base_input;
+        net_drop_30s.recent_network_drop = true;
+        assert_eq!(
+            evaluate_windows_auto_stop_v2(net_drop_30s),
+            WindowsAutoStopDecision::ArmTrackedAppAudioEnded
+        );
+
+        let started_utc = Utc::now();
+        let short_deadline = started_utc + chrono::Duration::seconds(2);
+        assert_eq!(
+            reconnecting_hold_upgrade(
+                WindowsAutoStopSource::WindowGoneFarewell,
+                started_utc,
+                short_deadline,
+                true,
+                false,
+                true,
+                false,
+            ),
+            Some((
+                WindowsAutoStopSource::WindowGone,
+                started_utc + chrono::Duration::seconds(60)
+            ))
+        );
+        assert_eq!(
+            reconnecting_hold_upgrade(
+                WindowsAutoStopSource::TrackedAppAudioEndedFarewell,
+                started_utc,
+                short_deadline,
+                true,
+                true,
+                false,
+                false,
+            ),
+            Some((
+                WindowsAutoStopSource::TrackedAppAudioEnded,
+                started_utc + chrono::Duration::seconds(60)
+            ))
+        );
+        assert_eq!(
+            reconnecting_hold_upgrade(
+                WindowsAutoStopSource::WindowGone,
+                started_utc,
+                short_deadline,
+                true,
+                false,
+                true,
+                true,
+            ),
+            None
         );
 
         // Shadow tracker captures hypothetical stop and flags post-stop speech as false positive.
@@ -8376,6 +12653,96 @@ mod tests {
         let after_finish: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
         assert_eq!(after_finish["lastSessionCleanExit"], true);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_meeting_notes_autosave_startup_recovery_and_shutdown_durability() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(tmp.path());
+        let state =
+            AppState::new(paths.clone(), tokio::runtime::Handle::current()).unwrap();
+
+        // 1. Live meeting autosaves notes & bookmarks into SQLite while recording.
+        let sid = {
+            let mut m = state.meeting.lock().unwrap();
+            let id = m.start_session(
+                "Quarterly Architecture Review".into(),
+                Some("Zoom".into()),
+                None,
+                None,
+                false,
+            );
+            m.notes = "Initial live note".into();
+            m.add_bookmark(Some("Key decision".into()));
+            id
+        };
+        state.persist_active_meeting_row();
+        let live_row = state.store.get_meeting(&sid).unwrap().unwrap();
+        assert_eq!(live_row.active_jsonl_path.as_deref(), Some("live"));
+        assert_eq!(live_row.user_notes.as_deref(), Some("Initial live note"));
+        assert_eq!(live_row.bookmarks.len(), 1);
+
+        {
+            let mut m = state.meeting.lock().unwrap();
+            m.notes = "Updated live note with action item".into();
+        }
+        state.autosave_active_meeting();
+        let updated_row = state.store.get_meeting(&sid).unwrap().unwrap();
+        assert_eq!(
+            updated_row.user_notes.as_deref(),
+            Some("Updated live note with action item")
+        );
+
+        // 2. Shutdown flushes live meeting, clears `active_jsonl_path`, writes marker, and is idempotent.
+        state.prepare_for_shutdown();
+        assert!(state.is_app_terminating());
+        state.prepare_for_shutdown();
+        let flushed = state.store.get_meeting(&sid).unwrap().unwrap();
+        assert!(flushed.active_jsonl_path.is_none());
+        assert!(flushed.ended_at.is_some());
+        assert_eq!(
+            flushed.user_notes.as_deref(),
+            Some("Updated live note with action item")
+        );
+        let marker = InterruptedMeetingMarkerStore::load_valid(
+            &paths.interrupted_meeting_file(),
+            Utc::now(),
+        )
+        .expect("interrupted marker saved on shutdown");
+        assert_eq!(marker.meeting_id, sid);
+
+        // 3. Startup recovery finalizes lingering `active_jsonl_path` rows after an ungraceful crash.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let paths2 = AppPaths::from_root(tmp2.path());
+        {
+            let pre_crash =
+                AppState::new(paths2.clone(), tokio::runtime::Handle::current()).unwrap();
+            let crash_sid = {
+                let mut m = pre_crash.meeting.lock().unwrap();
+                let id = m.start_session("Crashed Sync".into(), Some("Zoom".into()), None, None, false);
+                m.notes = "Survived crash".into();
+                id
+            };
+            pre_crash.persist_active_meeting_row();
+            let active = pre_crash.store.list_active_meetings().unwrap();
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0].id, crash_sid);
+        }
+        let relaunched =
+            AppState::new(paths2.clone(), tokio::runtime::Handle::current()).unwrap();
+        assert!(relaunched.store.list_active_meetings().unwrap().is_empty());
+        let rec_marker = InterruptedMeetingMarkerStore::load_valid(
+            &paths2.interrupted_meeting_file(),
+            Utc::now(),
+        )
+        .expect("startup recovery records interrupted meeting marker");
+        let recovered = relaunched
+            .store
+            .get_meeting(&rec_marker.meeting_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.user_notes.as_deref(), Some("Survived crash"));
+        assert!(recovered.ended_at.is_some());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8673,5 +13040,812 @@ mod tests {
             !torn.load(Ordering::Acquire),
             "concurrent select_dictation_model must never publish ready == true before loading state is recorded"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn screen_context_worker_does_not_spawn_when_feature_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::new(AppPaths::from_root(tmp.path()), tokio::runtime::Handle::current())
+            .unwrap();
+        {
+            let mut m = state.meeting.lock().unwrap();
+            m.phase = Some(crate::meetings::MeetingPhase::Recording);
+            m.session_id = Some("sess-screen-off".to_string());
+        }
+        assert!(!state.settings.snapshot().meeting_screen_context_enabled);
+        state.sync_meeting_screen_worker();
+        assert!(
+            state.meeting_screen_stop.lock().unwrap().is_none(),
+            "screen worker must not spawn when meetingScreenContextEnabled is false"
+        );
+
+        state
+            .settings
+            .update(|s| {
+                s.meeting_screen_context_enabled = true;
+            })
+            .unwrap();
+        state.sync_meeting_screen_worker();
+        assert!(
+            state.meeting_screen_stop.lock().unwrap().is_some(),
+            "screen worker should spawn once meetingScreenContextEnabled is true"
+        );
+
+        state
+            .settings
+            .update(|s| {
+                s.meeting_screen_context_enabled = false;
+            })
+            .unwrap();
+        state.sync_meeting_screen_worker();
+        assert!(
+            state.meeting_screen_stop.lock().unwrap().is_none(),
+            "screen worker should stop immediately when meetingScreenContextEnabled becomes false"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn screen_worker_gate_checks_stop_flag_settings_session_and_pause() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::new(AppPaths::from_root(tmp.path()), tokio::runtime::Handle::current())
+            .unwrap();
+        let flag = AtomicBool::new(false);
+
+        assert!(matches!(
+            state.screen_worker_gate("sess-gate", &flag),
+            ScreenWorkerGate::Stop
+        ));
+
+        state
+            .settings
+            .update(|s| {
+                s.meeting_screen_context_enabled = true;
+            })
+            .unwrap();
+        assert!(matches!(
+            state.screen_worker_gate("sess-gate", &flag),
+            ScreenWorkerGate::Stop
+        ));
+
+        {
+            let mut m = state.meeting.lock().unwrap();
+            m.phase = Some(crate::meetings::MeetingPhase::Recording);
+            m.session_id = Some("sess-gate".to_string());
+        }
+        assert!(matches!(
+            state.screen_worker_gate("sess-gate", &flag),
+            ScreenWorkerGate::Active(_)
+        ));
+        assert!(matches!(
+            state.screen_worker_gate("other-session", &flag),
+            ScreenWorkerGate::Stop
+        ));
+
+        {
+            let mut m = state.meeting.lock().unwrap();
+            m.paused = true;
+        }
+        assert!(matches!(
+            state.screen_worker_gate("sess-gate", &flag),
+            ScreenWorkerGate::Paused
+        ));
+        {
+            let mut m = state.meeting.lock().unwrap();
+            m.paused = false;
+            m.screen_capture_paused = true;
+        }
+        assert!(matches!(
+            state.screen_worker_gate("sess-gate", &flag),
+            ScreenWorkerGate::Paused
+        ));
+        {
+            let mut m = state.meeting.lock().unwrap();
+            m.screen_capture_paused = false;
+        }
+        assert!(matches!(
+            state.screen_worker_gate("sess-gate", &flag),
+            ScreenWorkerGate::Active(_)
+        ));
+
+        flag.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            state.screen_worker_gate("sess-gate", &flag),
+            ScreenWorkerGate::Stop
+        ));
+        flag.store(false, Ordering::SeqCst);
+
+        state
+            .settings
+            .update(|s| {
+                s.meeting_screen_context_enabled = false;
+            })
+            .unwrap();
+        assert!(matches!(
+            state.screen_worker_gate("sess-gate", &flag),
+            ScreenWorkerGate::Stop
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_meeting_screen_worker_serializes_concurrent_starts_and_stops_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::new(AppPaths::from_root(tmp.path()), tokio::runtime::Handle::current())
+            .unwrap();
+        state
+            .settings
+            .update(|s| {
+                s.meeting_screen_context_enabled = true;
+            })
+            .unwrap();
+        {
+            let mut m = state.meeting.lock().unwrap();
+            m.phase = Some(crate::meetings::MeetingPhase::Recording);
+            m.session_id = Some("sess-concurrent".to_string());
+        }
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let st = Arc::clone(&state);
+            handles.push(std::thread::spawn(move || {
+                st.sync_meeting_screen_worker();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let (sid, first_flag) = {
+            let guard = state.meeting_screen_stop.lock().unwrap();
+            let slot = guard
+                .as_ref()
+                .expect("exactly one screen worker slot should be registered");
+            (slot.0.clone(), Arc::clone(&slot.1))
+        };
+        assert_eq!(sid, "sess-concurrent");
+        assert!(
+            !first_flag.load(Ordering::SeqCst),
+            "winning worker slot must remain active after concurrent sync calls"
+        );
+
+        let mut second_wave = Vec::new();
+        for _ in 0..4 {
+            let st = Arc::clone(&state);
+            second_wave.push(std::thread::spawn(move || {
+                st.sync_meeting_screen_worker();
+            }));
+        }
+        for h in second_wave {
+            h.join().unwrap();
+        }
+        {
+            let guard = state.meeting_screen_stop.lock().unwrap();
+            let slot = guard.as_ref().unwrap();
+            assert!(
+                Arc::ptr_eq(&slot.1, &first_flag),
+                "re-syncing an active session must keep the existing stop flag instance"
+            );
+            assert!(!first_flag.load(Ordering::SeqCst));
+        }
+
+        state
+            .settings
+            .update(|s| {
+                s.meeting_screen_context_enabled = false;
+            })
+            .unwrap();
+        state.sync_meeting_screen_worker();
+        assert!(state.meeting_screen_stop.lock().unwrap().is_none());
+        assert!(
+            first_flag.load(Ordering::SeqCst),
+            "disabling must set the original worker stop flag"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evaluate_screen_visual_ai_gate_blocks_on_pause_disable_mode_visual_off_and_hipaa() {
+        use crate::meetings::screen_context::{
+            ScreenFrameAnalysis, ScreenSceneEntities, ScreenSceneKind, ScreenShareCue,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::new(AppPaths::from_root(tmp.path()), tokio::runtime::Handle::current())
+            .unwrap();
+        state
+            .settings
+            .update(|s| {
+                s.ai_processing_mode = "local_ai".to_string();
+                s.meeting_screen_context_enabled = true;
+                s.meeting_screen_context_mode = "auto_share".to_string();
+                s.meeting_screen_context_visual_ai = "all".to_string();
+            })
+            .unwrap();
+        {
+            let mut m = state.meeting.lock().unwrap();
+            m.phase = Some(crate::meetings::MeetingPhase::Recording);
+            m.session_id = Some("sess-vis".to_string());
+        }
+
+        let stop_flag = AtomicBool::new(false);
+        let auto_guard = ScreenCaptureGuard::Auto {
+            session_id: "sess-vis",
+            stop_flag: &stop_flag,
+        };
+        let manual_guard = ScreenCaptureGuard::Manual {
+            session_id: "sess-vis",
+        };
+        let analysis = ScreenFrameAnalysis {
+            kind: ScreenSceneKind::Diagram,
+            title: "Architecture".to_string(),
+            ocr_text: "Service A -> Service B".to_string(),
+            key_points: Vec::new(),
+            entities: ScreenSceneEntities::default(),
+            visual_complexity: 0.5,
+        };
+        let cue = ScreenShareCue {
+            is_sharing: true,
+            presenter: Some("Alice".to_string()),
+            is_local_share: false,
+            app_name: "Zoom".to_string(),
+        };
+
+        assert!(matches!(
+            state.evaluate_screen_visual_ai_gate(auto_guard, &analysis, &cue, false),
+            Some(Some(ref cfg)) if !cfg.hipaa_mode
+        ));
+        assert!(matches!(
+            state.evaluate_screen_visual_ai_gate(manual_guard, &analysis, &cue, true),
+            Some(Some(ref cfg)) if !cfg.hipaa_mode
+        ));
+
+        state.meeting.lock().unwrap().screen_capture_paused = true;
+        assert!(state
+            .evaluate_screen_visual_ai_gate(auto_guard, &analysis, &cue, false)
+            .is_none());
+        state.meeting.lock().unwrap().screen_capture_paused = false;
+
+        state.meeting.lock().unwrap().paused = true;
+        assert!(state
+            .evaluate_screen_visual_ai_gate(auto_guard, &analysis, &cue, false)
+            .is_none());
+        state.meeting.lock().unwrap().paused = false;
+
+        state
+            .settings
+            .update(|s| {
+                s.meeting_screen_context_visual_ai = "off".to_string();
+            })
+            .unwrap();
+        assert!(matches!(
+            state.evaluate_screen_visual_ai_gate(auto_guard, &analysis, &cue, false),
+            Some(None)
+        ));
+        assert!(matches!(
+            state.evaluate_screen_visual_ai_gate(manual_guard, &analysis, &cue, true),
+            Some(None)
+        ));
+
+        state
+            .settings
+            .update(|s| {
+                s.meeting_screen_context_visual_ai = "all".to_string();
+                s.hipaa_mode = true;
+            })
+            .unwrap();
+        assert!(matches!(
+            state.evaluate_screen_visual_ai_gate(auto_guard, &analysis, &cue, false),
+            Some(None)
+        ));
+
+        state
+            .settings
+            .update(|s| {
+                s.hipaa_mode = false;
+                s.meeting_screen_context_mode = "manual".to_string();
+            })
+            .unwrap();
+        assert!(state
+            .evaluate_screen_visual_ai_gate(auto_guard, &analysis, &cue, false)
+            .is_none());
+
+        state
+            .settings
+            .update(|s| {
+                s.meeting_screen_context_mode = "auto_share".to_string();
+                s.meeting_screen_context_enabled = false;
+            })
+            .unwrap();
+        assert!(state
+            .evaluate_screen_visual_ai_gate(auto_guard, &analysis, &cue, false)
+            .is_none());
+
+        state
+            .settings
+            .update(|s| {
+                s.meeting_screen_context_enabled = true;
+            })
+            .unwrap();
+        stop_flag.store(true, Ordering::SeqCst);
+        assert!(state
+            .evaluate_screen_visual_ai_gate(auto_guard, &analysis, &cue, false)
+            .is_none());
+
+        // Manual guard must also block vision once session switches or meeting stops recording.
+        state.meeting.lock().unwrap().session_id = Some("other-session".to_string());
+        assert!(state
+            .evaluate_screen_visual_ai_gate(manual_guard, &analysis, &cue, true)
+            .is_none());
+        state.meeting.lock().unwrap().phase = None;
+        assert!(state
+            .evaluate_screen_visual_ai_gate(manual_guard, &analysis, &cue, true)
+            .is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publish_auto_screen_scene_revalidates_pause_hipaa_and_thumbnail_setting() {
+        use crate::meetings::screen_context::{
+            MeetingScreenScene, ScreenCaptureSource, ScreenSceneEntities, ScreenSceneKind,
+            ScreenShareCue,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::new(AppPaths::from_root(tmp.path()), tokio::runtime::Handle::current())
+            .unwrap();
+        state
+            .settings
+            .update(|s| {
+                s.meeting_screen_context_enabled = true;
+                s.meeting_screen_context_mode = "auto_share".to_string();
+                s.meeting_screen_context_save_thumbnails = true;
+            })
+            .unwrap();
+        {
+            let mut m = state.meeting.lock().unwrap();
+            m.phase = Some(crate::meetings::MeetingPhase::Recording);
+            m.session_id = Some("sess-pub".to_string());
+        }
+
+        let stop_flag = AtomicBool::new(false);
+        let cue = ScreenShareCue {
+            is_sharing: true,
+            presenter: Some("Bob".to_string()),
+            is_local_share: false,
+            app_name: "Teams".to_string(),
+        };
+        let make_scene = |id: &str| MeetingScreenScene {
+            id: id.to_string(),
+            started_at_seconds: 1.0,
+            ended_at_seconds: 1.0,
+            dwell_seconds: 0.0,
+            presenter: Some("Bob".to_string()),
+            capture_source: ScreenCaptureSource::RemoteShare,
+            app_name: Some("Teams".to_string()),
+            kind: ScreenSceneKind::Slide,
+            title: "Deck".to_string(),
+            ocr_text: "Slide text".to_string(),
+            visual_summary: None,
+            key_points: Vec::new(),
+            entities: ScreenSceneEntities::default(),
+            change_score: 0.5,
+            frame_count: 1,
+            has_thumbnail: true,
+        };
+        let png_bytes = b"fake-png-bytes";
+
+        // Paused: must not write PNG or publish scene.
+        state.meeting.lock().unwrap().screen_capture_paused = true;
+        assert!(state
+            .publish_auto_screen_scene(
+                "sess-pub",
+                &stop_flag,
+                &cue,
+                make_scene("sc-paused"),
+                Some(png_bytes),
+            )
+            .is_none());
+        assert!(state.meeting.lock().unwrap().screen_scenes.is_empty());
+        assert!(!state
+            .paths
+            .meeting_screen_scene_file("sess-pub", "sc-paused")
+            .unwrap()
+            .exists());
+        state.meeting.lock().unwrap().screen_capture_paused = false;
+
+        // Thumbnails disabled after preparation: must publish scene with has_thumbnail=false and zero PNG.
+        state
+            .settings
+            .update(|s| {
+                s.meeting_screen_context_save_thumbnails = false;
+            })
+            .unwrap();
+        assert_eq!(
+            state.publish_auto_screen_scene(
+                "sess-pub",
+                &stop_flag,
+                &cue,
+                make_scene("sc-nothumb"),
+                Some(png_bytes),
+            ),
+            Some(false)
+        );
+        assert!(!state
+            .paths
+            .meeting_screen_scene_file("sess-pub", "sc-nothumb")
+            .unwrap()
+            .exists());
+
+        // HIPAA enabled during analysis: must publish scene with has_thumbnail=false and zero PNG.
+        state
+            .settings
+            .update(|s| {
+                s.meeting_screen_context_save_thumbnails = true;
+                s.hipaa_mode = true;
+            })
+            .unwrap();
+        assert_eq!(
+            state.publish_auto_screen_scene(
+                "sess-pub",
+                &stop_flag,
+                &cue,
+                make_scene("sc-hipaa"),
+                Some(png_bytes),
+            ),
+            Some(false)
+        );
+        assert!(!state
+            .paths
+            .meeting_screen_scene_file("sess-pub", "sc-hipaa")
+            .unwrap()
+            .exists());
+
+        // Normal permitted publish writes PNG and records has_thumbnail=true.
+        state
+            .settings
+            .update(|s| {
+                s.hipaa_mode = false;
+            })
+            .unwrap();
+        assert_eq!(
+            state.publish_auto_screen_scene(
+                "sess-pub",
+                &stop_flag,
+                &cue,
+                make_scene("sc-ok"),
+                Some(png_bytes),
+            ),
+            Some(true)
+        );
+        let ok_path = state
+            .paths
+            .meeting_screen_scene_file("sess-pub", "sc-ok")
+            .unwrap();
+        assert_eq!(std::fs::read(&ok_path).unwrap(), png_bytes);
+        assert_eq!(state.meeting.lock().unwrap().screen_scenes.len(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn complete_with_image_guarded_aborts_on_pause_during_probe_and_before_fallback() {
+        use axum::{
+            http::StatusCode,
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        use crate::meetings::screen_context::{
+            ScreenFrameAnalysis, ScreenSceneEntities, ScreenSceneKind, ScreenShareCue,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::new(AppPaths::from_root(tmp.path()), tokio::runtime::Handle::current())
+            .unwrap();
+        {
+            let mut m = state.meeting.lock().unwrap();
+            m.phase = Some(crate::meetings::MeetingPhase::Recording);
+            m.session_id = Some("sess-probe".to_string());
+        }
+
+        let stop_flag = AtomicBool::new(false);
+        let guard = ScreenCaptureGuard::Auto {
+            session_id: "sess-probe",
+            stop_flag: &stop_flag,
+        };
+        let analysis = ScreenFrameAnalysis {
+            kind: ScreenSceneKind::Diagram,
+            title: "Diagram".to_string(),
+            ocr_text: "diagram".to_string(),
+            key_points: Vec::new(),
+            entities: ScreenSceneEntities::default(),
+            visual_complexity: 0.5,
+        };
+        let cue = ScreenShareCue {
+            is_sharing: true,
+            presenter: Some("Alice".to_string()),
+            is_local_share: false,
+            app_name: "Zoom".to_string(),
+        };
+
+        let probe_hits = Arc::new(AtomicUsize::new(0));
+        let local_chat_hits = Arc::new(AtomicUsize::new(0));
+        let byok_chat_hits = Arc::new(AtomicUsize::new(0));
+
+        let st_probe = Arc::clone(&state);
+        let probe_ctr = Arc::clone(&probe_hits);
+        let pause_during_probe = Arc::new(AtomicBool::new(true));
+        let probe_pause_flag = Arc::clone(&pause_during_probe);
+        let hipaa_during_probe = Arc::new(AtomicBool::new(false));
+        let probe_hipaa_flag = Arc::clone(&hipaa_during_probe);
+
+        let local_ctr = Arc::clone(&local_chat_hits);
+        let st_byok = Arc::clone(&state);
+        let byok_ctr = Arc::clone(&byok_chat_hits);
+
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(move || {
+                    let st = Arc::clone(&st_probe);
+                    let ctr = Arc::clone(&probe_ctr);
+                    let pause_flag = Arc::clone(&probe_pause_flag);
+                    let hipaa_flag = Arc::clone(&probe_hipaa_flag);
+                    async move {
+                        ctr.fetch_add(1, Ordering::SeqCst);
+                        if pause_flag.load(Ordering::SeqCst) {
+                            st.meeting.lock().unwrap().screen_capture_paused = true;
+                        }
+                        if hipaa_flag.load(Ordering::SeqCst) {
+                            let _ = st.settings.update(|s| {
+                                s.hipaa_mode = true;
+                            });
+                        }
+                        Json(json!({ "data": [{ "id": "llava" }] }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let ctr = Arc::clone(&local_ctr);
+                    async move {
+                        ctr.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "choices": [{ "message": { "content": "{}" } }] }))
+                    }
+                }),
+            )
+            .route(
+                "/byok/v1/chat/completions",
+                post(move || {
+                    let st = Arc::clone(&st_byok);
+                    let ctr = Arc::clone(&byok_ctr);
+                    async move {
+                        ctr.fetch_add(1, Ordering::SeqCst);
+                        let _ = st.settings.update(|s| {
+                            s.meeting_screen_context_visual_ai = "off".to_string();
+                        });
+                        (StatusCode::INTERNAL_SERVER_ERROR, "byok failed")
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        AIEngineService::invalidate_probe_cache();
+        state
+            .settings
+            .update(|s| {
+                s.ai_processing_mode = "local_ai".to_string();
+                s.local_ai_endpoint_url = format!("http://{addr}/v1");
+                s.local_ai_model_name = "llava".to_string();
+                s.meeting_screen_context_enabled = true;
+                s.meeting_screen_context_mode = "auto_share".to_string();
+                s.meeting_screen_context_visual_ai = "all".to_string();
+            })
+            .unwrap();
+
+        let res_a = AIEngineService::complete_with_image_guarded(
+            "sys",
+            "prompt",
+            "AAAA",
+            "image/png",
+            128,
+            || {
+                state
+                    .evaluate_screen_visual_ai_gate(guard, &analysis, &cue, false)
+                    .flatten()
+            },
+        )
+        .await;
+        assert!(res_a.is_none());
+        assert_eq!(probe_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            local_chat_hits.load(Ordering::SeqCst),
+            0,
+            "pausing capture while capability probe runs must block image request"
+        );
+
+        // Part B: in `auto` mode, disable visual AI while BYOK fails; local fallback must not fire.
+        pause_during_probe.store(false, Ordering::SeqCst);
+        state.meeting.lock().unwrap().screen_capture_paused = false;
+        state
+            .settings
+            .set_secret(SECRET_BYOK_API_KEY, "sk-test-123")
+            .unwrap();
+        AIEngineService::invalidate_probe_cache();
+        state
+            .settings
+            .update(|s| {
+                s.ai_processing_mode = "auto".to_string();
+                s.ai_byok_provider = "custom".to_string();
+                s.ai_byok_base_url = format!("http://{addr}/byok/v1");
+                s.ai_byok_model = "gpt-4o-mini".to_string();
+                s.meeting_screen_context_visual_ai = "all".to_string();
+            })
+            .unwrap();
+
+        let res_b = AIEngineService::complete_with_image_guarded(
+            "sys",
+            "prompt",
+            "AAAA",
+            "image/png",
+            128,
+            || {
+                state
+                    .evaluate_screen_visual_ai_gate(guard, &analysis, &cue, false)
+                    .flatten()
+            },
+        )
+        .await;
+        assert!(res_b.is_none());
+        assert_eq!(byok_chat_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            local_chat_hits.load(Ordering::SeqCst),
+            0,
+            "disabling visual AI during primary failure must abort before local fallback"
+        );
+
+        // Part C: enabling HIPAA mode while probing a reachable loopback model must abort vision.
+        hipaa_during_probe.store(true, Ordering::SeqCst);
+        AIEngineService::invalidate_probe_cache();
+        state
+            .settings
+            .update(|s| {
+                s.ai_processing_mode = "local_ai".to_string();
+                s.hipaa_mode = false;
+                s.meeting_screen_context_visual_ai = "all".to_string();
+            })
+            .unwrap();
+
+        let res_c = AIEngineService::complete_with_image_guarded(
+            "sys",
+            "prompt",
+            "AAAA",
+            "image/png",
+            128,
+            || {
+                state
+                    .evaluate_screen_visual_ai_gate(guard, &analysis, &cue, false)
+                    .flatten()
+            },
+        )
+        .await;
+        server_task.abort();
+        assert!(res_c.is_none());
+        assert_eq!(
+            local_chat_hits.load(Ordering::SeqCst),
+            0,
+            "enabling HIPAA mode while capability probe runs must block loopback image request"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejected_coalesced_auto_screen_scene_does_not_leak_into_later_capture() {
+        use crate::meetings::screen_context::{
+            CapturedFrame, ScreenCaptureSource, ScreenFrameAnalysis, ScreenSceneEntities,
+            ScreenSceneKind, ScreenSceneTracker, ScreenShareCue, TrackerStepOutcome,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::new(AppPaths::from_root(tmp.path()), tokio::runtime::Handle::current())
+            .unwrap();
+        state
+            .settings
+            .update(|s| {
+                s.meeting_screen_context_enabled = true;
+                s.meeting_screen_context_mode = "auto_share".to_string();
+                s.meeting_screen_context_save_thumbnails = false;
+            })
+            .unwrap();
+        {
+            let mut m = state.meeting.lock().unwrap();
+            m.phase = Some(crate::meetings::MeetingPhase::Recording);
+            m.session_id = Some("sess-coalesce".to_string());
+        }
+
+        let stop_flag = AtomicBool::new(false);
+        let mut tracker = ScreenSceneTracker::default();
+        let cue = ScreenShareCue {
+            is_sharing: true,
+            presenter: Some("Carol".to_string()),
+            is_local_share: false,
+            app_name: "Zoom".to_string(),
+        };
+        let frame = CapturedFrame {
+            width: 32,
+            height: 18,
+            rgba: vec![96; 32 * 18 * 4],
+        };
+        let make_candidate = |offset: f64, ocr: &str, t: &mut ScreenSceneTracker| {
+            let TrackerStepOutcome::ReadyToAnalyze(cand) = t.observe_frame(
+                frame.clone(),
+                offset,
+                cue.clone(),
+                ScreenCaptureSource::RemoteShare,
+                "Slides".to_string(),
+                true,
+            ) else {
+                panic!("expected immediate ReadyToAnalyze");
+            };
+            (
+                cand,
+                PreparedScreenCandidate {
+                    analysis: ScreenFrameAnalysis {
+                        kind: ScreenSceneKind::Slide,
+                        title: "Slides".to_string(),
+                        ocr_text: ocr.to_string(),
+                        key_points: Vec::new(),
+                        entities: ScreenSceneEntities::default(),
+                        visual_complexity: 0.4,
+                    },
+                    visual_summary: None,
+                    thumb_bytes: None,
+                },
+            )
+        };
+
+        let base_words = "Quarterly revenue metrics dashboard total customers growth target plan summary alpha beta gamma delta";
+        let (cand_1, prep_1) = make_candidate(1.0, base_words, &mut tracker);
+        assert!(state.commit_and_publish_auto_screen_scene(
+            &mut tracker,
+            "sess-coalesce",
+            &stop_flag,
+            &cand_1,
+            prep_1,
+        ));
+        assert_eq!(tracker.scenes.len(), 1);
+
+        // Pause capture and attempt to publish a coalescing update; it must reject and leave tracker untouched.
+        state.meeting.lock().unwrap().screen_capture_paused = true;
+        let paused_words = format!("{base_words}\nPAUSED_SECRET_OCR_LINE");
+        let (cand_2, prep_2) = make_candidate(3.0, &paused_words, &mut tracker);
+        assert!(!state.commit_and_publish_auto_screen_scene(
+            &mut tracker,
+            "sess-coalesce",
+            &stop_flag,
+            &cand_2,
+            prep_2,
+        ));
+        assert!(!tracker.scenes[0].ocr_text.contains("PAUSED_SECRET_OCR_LINE"));
+        assert!(!state.meeting.lock().unwrap().screen_scenes[0]
+            .ocr_text
+            .contains("PAUSED_SECRET_OCR_LINE"));
+
+        // Resume and publish a later coalescing scene; the previously rejected OCR line must not appear.
+        state.meeting.lock().unwrap().screen_capture_paused = false;
+        let resumed_words = format!("{base_words}\nRESUMED_OK_LINE");
+        let (cand_3, prep_3) = make_candidate(5.0, &resumed_words, &mut tracker);
+        assert!(state.commit_and_publish_auto_screen_scene(
+            &mut tracker,
+            "sess-coalesce",
+            &stop_flag,
+            &cand_3,
+            prep_3,
+        ));
+        let published = &state.meeting.lock().unwrap().screen_scenes;
+        assert_eq!(published.len(), 1);
+        assert!(published[0].ocr_text.contains("RESUMED_OK_LINE"));
+        assert!(!published[0].ocr_text.contains("PAUSED_SECRET_OCR_LINE"));
     }
 }

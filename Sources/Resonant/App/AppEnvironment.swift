@@ -82,17 +82,45 @@ enum AppEnvironment: String, CaseIterable {
         )
     }
 
+    static func isCommunityDistribution(
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) -> Bool {
+        if let distribution = (infoDictionary?["ResonantDistribution"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           distribution == "community" {
+            return true
+        }
+        if let bundleID = (infoDictionary?["CFBundleIdentifier"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           bundleID == "org.resonant.community" {
+            return true
+        }
+        return false
+    }
+
     var defaultsSuiteName: String {
+        defaultsSuiteName(infoDictionary: Bundle.main.infoDictionary)
+    }
+
+    func defaultsSuiteName(infoDictionary: [String: Any]?) -> String {
+        let baseSuite = Self.isCommunityDistribution(infoDictionary: infoDictionary)
+            ? "org.resonant.community"
+            : "com.resonance.resonant"
         switch self {
         case .development:
-            "com.resonance.resonant.dev"
+            return "\(baseSuite).dev"
         case .production:
-            "com.resonance.resonant"
+            return baseSuite
         }
     }
 
     var keychainServiceName: String {
-        defaultsSuiteName
+        keychainServiceName(infoDictionary: Bundle.main.infoDictionary)
+    }
+
+    func keychainServiceName(infoDictionary: [String: Any]?) -> String {
+        defaultsSuiteName(infoDictionary: infoDictionary)
     }
 
     var sentryEnvironmentName: String {

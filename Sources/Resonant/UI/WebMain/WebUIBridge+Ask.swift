@@ -55,9 +55,48 @@ extension WebUIBridge {
         let humanNotes: String
         let enhancedNotes: String?
         let bookmarks: [MeetingBookmark]
+        let screenScenes: [MeetingScreenScene]
         let markdownPath: String?
         let refinedTranscriptPath: String?
         let isActive: Bool
+    }
+
+    static func buildAskPrompt(
+        question: String,
+        context: LocalMeetingQAEngine.Context,
+        citationsText: String
+    ) -> String {
+        var promptParts: [String] = [
+            "Meeting: \(context.title)",
+            "Question: \(question)",
+        ]
+        if !context.humanNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            promptParts.append("Human notes:\n\(context.humanNotes)")
+        }
+        if let enhanced = context.enhancedNotes?.trimmingCharacters(in: .whitespacesAndNewlines), !enhanced.isEmpty {
+            promptParts.append("Enhanced notes:\n\(String(enhanced.prefix(4_000)))")
+        }
+        if !citationsText.isEmpty {
+            promptParts.append("Top grounded excerpts:\n\(citationsText)")
+        }
+        if !context.screenScenes.isEmpty {
+            let interleaved = MeetingScreenContextAnalyzer.formatInterleavedContext(
+                lines: context.transcriptLines,
+                scenes: context.screenScenes,
+                maxChars: 14_000
+            )
+            if !interleaved.isEmpty {
+                promptParts.append("Transcript and shared screens:\n\(interleaved)")
+            }
+        } else {
+            let transcriptExcerpt = context.transcriptLines
+                .map { "[\($0.formattedTimestamp)] \($0.speakerLabel): \($0.text)" }
+                .joined(separator: "\n")
+            if !transcriptExcerpt.isEmpty {
+                promptParts.append("Transcript:\n\(String(transcriptExcerpt.prefix(14_000)))")
+            }
+        }
+        return promptParts.joined(separator: "\n\n")
     }
 
     func handleAsk(params: [String: Any]) async throws -> AskAnswer {
@@ -89,7 +128,8 @@ extension WebUIBridge {
                 humanNotes: manager.notepad.liveNotes,
                 enhancedNotes: nil,
                 transcriptLines: MeetingTranscriptLine.parseLines(from: manager.liveUtterances, startedAt: startedAt),
-                bookmarks: manager.notepad.bookmarks
+                bookmarks: manager.notepad.bookmarks,
+                screenScenes: manager.liveScreenScenes
             )
         }
 
@@ -118,35 +158,21 @@ extension WebUIBridge {
         let citationsText = localAnswer.citations
             .map { "[\(Self.stamp($0.seconds))] \($0.speaker): \($0.excerpt)" }
             .joined(separator: "\n")
-        let transcriptExcerpt = context.transcriptLines
-            .map { "[\($0.formattedTimestamp)] \($0.speakerLabel): \($0.text)" }
-            .joined(separator: "\n")
 
         let system = """
         You answer questions accurately and concisely about a meeting transcript.
-        Use ONLY facts present in the transcript, notes, and cited excerpts.
+        Use ONLY facts present in the transcript, shared screens, notes, and cited excerpts.
         Cite speakers and [m:ss] timestamps when relevant. If something was not discussed, state that plainly.
         """
-        var promptParts: [String] = [
-            "Meeting: \(context.title)",
-            "Question: \(resolvedQuestion)",
-        ]
-        if !context.humanNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            promptParts.append("Human notes:\n\(context.humanNotes)")
-        }
-        if let enhanced = context.enhancedNotes?.trimmingCharacters(in: .whitespacesAndNewlines), !enhanced.isEmpty {
-            promptParts.append("Enhanced notes:\n\(String(enhanced.prefix(4_000)))")
-        }
-        if !citationsText.isEmpty {
-            promptParts.append("Top grounded excerpts:\n\(citationsText)")
-        }
-        if !transcriptExcerpt.isEmpty {
-            promptParts.append("Transcript:\n\(String(transcriptExcerpt.prefix(14_000)))")
-        }
+        let prompt = Self.buildAskPrompt(
+            question: resolvedQuestion,
+            context: context,
+            citationsText: citationsText
+        )
 
         if let aiReply = await AIEngineService.complete(
             system: system,
-            user: promptParts.joined(separator: "\n\n"),
+            user: prompt,
             task: .transcriptAsk,
             settings: appState.settingsManager,
             maxTokens: 900
@@ -177,6 +203,7 @@ extension WebUIBridge {
                 humanNotes: humanNotes,
                 enhancedNotes: entry.enhancedNotes,
                 bookmarks: entry.bookmarks,
+                screenScenes: entry.screenScenes,
                 markdownPath: entry.markdownPath,
                 refinedTranscriptPath: entry.refinedTranscriptPath,
                 isActive: entry.activeJSONLPath != nil
@@ -190,6 +217,12 @@ extension WebUIBridge {
             WorkspaceQueryEngine.loadMeetingTranscript(markdownPath: path)
         }.value ?? ""
         let lines = MeetingTranscriptLine.parseLines(fromMarkdownTranscript: transcript)
+        let resolvedScenes = Self.resolvedDetailScreenScenes(
+            rowID: id,
+            rowScenes: row.screenScenes,
+            activeSessionID: appState.meetingRecorderManager?.activeSession?.id,
+            liveScenes: appState.meetingRecorderManager?.liveScreenScenes ?? []
+        )
         return LocalMeetingQAEngine.Context(
             title: row.title,
             startedAt: row.startedAt,
@@ -198,7 +231,8 @@ extension WebUIBridge {
             humanNotes: row.humanNotes,
             enhancedNotes: row.enhancedNotes,
             transcriptLines: lines,
-            bookmarks: row.bookmarks
+            bookmarks: row.bookmarks,
+            screenScenes: resolvedScenes
         )
     }
 

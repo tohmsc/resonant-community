@@ -348,6 +348,37 @@ final class SidebarOrderStore {
         onChange?()
     }
 
+    func restoreSnapshot(_ previous: SidebarOrderSnapshot, notify: Bool = false) throws {
+        try ensureLoadedForWrite()
+        guard previous != snapshot else { return }
+        try persist(previous)
+        snapshot = previous
+        if notify { onChange?() }
+    }
+
+    @discardableResult
+    func restorePeopleSectionIfUnmodified(
+        previousOrder: [String],
+        previousHidden: [String],
+        expectedCurrentOrder: [String],
+        expectedCurrentHidden: [String],
+        notify: Bool = false
+    ) throws -> Bool {
+        try ensureLoadedForWrite()
+        guard snapshot.customOrder[.people] == expectedCurrentOrder,
+              snapshot.hidden.people == expectedCurrentHidden else {
+            return false
+        }
+        var next = snapshot
+        next.customOrder[.people] = previousOrder
+        next.hidden.people = previousHidden
+        guard next != snapshot else { return false }
+        try persist(next)
+        snapshot = next
+        if notify { onChange?() }
+        return true
+    }
+
     /// Removes a deleted item key from a section's custom order.
     func removeCustomItem(_ key: String, in section: SidebarSection, notify: Bool = true) {
         do {

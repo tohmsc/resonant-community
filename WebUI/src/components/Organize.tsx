@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { PersonFace, useDomainIcon } from "./PersonFace";
+import { companyDomainsById } from "../personIdentity";
 import { BrandMark, luminance } from "./AppLogo";
 import { resolveBrand, type BrandSource } from "../brands";
 import { companyGlyph } from "../companies";
@@ -181,7 +182,7 @@ export function buildItemMenuSpec(item: FeedItem, folders: FolderSummary[], acti
         onSelect: () => actions.onOpenTranscript!(item),
       });
     }
-    if (actions.onContinueMeeting && !isWindowsPlatform()) {
+    if (actions.onContinueMeeting) {
       entries.push({
         type: "item",
         label: "Continue Recording",
@@ -1945,6 +1946,7 @@ export function SidebarLibrary({
 
   const starterTemplates = templates.filter((t) => ["sales_calls", "one_on_ones", "hiring"].includes(t.id));
   const resolvedProjectMeetingCount = projectMeetingCount ?? folders.reduce((sum, f) => sum + f.count, 0);
+  const companyDomainById = useMemo(() => companyDomainsById(companies), [companies]);
 
   return (
     <>
@@ -2442,7 +2444,15 @@ export function SidebarLibrary({
               aria-current={active && scope.type === "person" && scope.key === p.key ? "page" : undefined}
               onClick={() => setScope({ type: "person", key: p.key })}
             >
-              <PersonFace className="face nav-face" name={p.name} email={p.email} letters={2} />
+              <PersonFace
+                className="face nav-face"
+                name={p.name}
+                email={p.email}
+                aliasEmails={p.emails}
+                seed={p.key}
+                companyDomain={p.companyId ? companyDomainById.get(p.companyId) : undefined}
+                letters={2}
+              />
               <span className="nav-l">{p.name}</span>
               <span className="c">{p.count}</span>
             </button>

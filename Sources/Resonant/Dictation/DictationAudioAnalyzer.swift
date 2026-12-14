@@ -9,7 +9,7 @@ enum DictationAudioAnalyzer {
     // Keep the pre-ASR gate conservative: adaptive segmentation can miss clips
     // that are mostly continuous speech, so only reject captures that are too
     // short to contain useful speech or sit at low background-noise levels.
-    private static let preTranscriptionNoSpeechPeakRMS: Float = 0.002
+    static let preTranscriptionNoSpeechPeakRMS: Float = 0.002
     private static let minimumPotentialSpeechDuration: TimeInterval = 0.12
     /// Absolute sample magnitude treated as saturated. Decoders can round true
     /// full-scale clips to just under 1.0, so this sits slightly below 1.0.

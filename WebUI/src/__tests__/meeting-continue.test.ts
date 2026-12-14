@@ -89,6 +89,7 @@ beforeEach(() => {
                 },
               });
             case "meetings.record":
+            case "meetings.joinAndRecord":
               return JSON.stringify({
                 ...todayState,
                 live: {
@@ -98,6 +99,8 @@ beforeEach(() => {
                   startedAt: "2026-12-03T10:35:00Z",
                 },
               });
+            case "meetings.dismiss":
+              return JSON.stringify({ ...todayState, live: null });
             case "meetings.detail":
               return JSON.stringify(detailState);
             case "templates.list":
@@ -323,7 +326,9 @@ describe("Continue meeting recording UI", () => {
     });
     await flush();
 
-    expect(host.textContent).toContain("Rejoined meeting — continue recording?");
+    expect(host.textContent).toContain("Design Review");
+    expect(host.textContent).toContain("Rejoined");
+    expect(host.textContent).toContain("Zoom");
     const contBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Continue");
     const newBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Start new");
     expect(contBtn).toBeTruthy();
@@ -386,7 +391,7 @@ describe("Continue meeting recording UI", () => {
     expect(host.querySelector(".companion-root")).toBeNull();
   });
 
-  it("includes Continue Recording in Organize menu on macOS and hides all Continue UI on Windows", () => {
+  it("includes Continue Recording in Organize menu on both macOS and Windows", () => {
     const macSpec = buildItemMenuSpec(dummyItem, [], {
       onContinueMeeting: () => {},
       onNewFolder: () => {},
@@ -400,10 +405,10 @@ describe("Continue meeting recording UI", () => {
       onNewFolder: () => {},
       onEditTags: () => {},
     });
-    expect(winSpec.entries.some((entry) => entry.type === "item" && entry.label === "Continue Recording")).toBe(false);
+    expect(winSpec.entries.some((entry) => entry.type === "item" && entry.label === "Continue Recording")).toBe(true);
   });
 
-  it("hides Continue buttons across Detail, Panel, Controller, and Companion on Windows", async () => {
+  it("renders Continue buttons across Detail, Panel, and Controller on Windows", async () => {
     document.documentElement.classList.add("platform-win");
     todayState = {
       calendarAccess: true,
@@ -457,8 +462,8 @@ describe("Continue meeting recording UI", () => {
     await flush();
     await flush();
 
-    const anyContinue = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Continue");
-    expect(anyContinue).toBeUndefined();
+    const continueButtons = [...host.querySelectorAll("button")].filter((b) => b.textContent?.trim() === "Continue");
+    expect(continueButtons.length).toBeGreaterThanOrEqual(3);
   });
 
   it("shows role=alert error without unhandled rejection across MeetingPanel, MeetingController, and MeetingDetailScreen", async () => {
@@ -631,5 +636,84 @@ describe("Continue meeting recording UI", () => {
     });
     await flush();
     expect(calls.some((c) => c.method === "meetings.record" && (c.params as { forceNew?: boolean }).forceNew === true)).toBe(true);
+  });
+
+  it("renders rejoined DetectCard with verticalized Glass Pill structure, Join + Continue, Start new, and tooltip-free Not now", async () => {
+    window.history.replaceState(null, "", "?mode=detect");
+    const rejoinLive = {
+      phase: "detecting" as const,
+      title: "Weekly Product Sync",
+      appName: "Google Meet",
+      startedAt: null,
+      detectUrl: "https://meet.google.com/abc-defg-hij",
+      continuingMeetingId: "m-rejoin-url",
+      continuingMeetingTitle: "Weekly Product Sync",
+    };
+    todayState = {
+      calendarAccess: true,
+      events: [],
+      live: rejoinLive,
+      recentContinuable: null,
+    };
+    act(() => {
+      root.render(createElement(MeetingsProvider, null, createElement(Companion)));
+    });
+    await flush();
+
+    const head = host.querySelector(".comp-detect-head");
+    const body = host.querySelector(".comp-detect-w");
+    const actions = host.querySelector(".comp-detect-a");
+    expect(head).not.toBeNull();
+    expect(body).not.toBeNull();
+    expect(actions).not.toBeNull();
+    expect(head?.classList.contains("comp-cap")).toBe(true);
+    expect(body?.classList.contains("comp-cap")).toBe(true);
+    expect(head?.querySelector(".comp-detect-disc .comp-d-dot")).not.toBeNull();
+    expect(head?.querySelector(".comp-detect-eyebrow")?.textContent).toBe("Rejoined");
+    expect(body?.querySelector(".comp-detect-q")?.textContent).toBe("Weekly Product Sync");
+    expect(body?.querySelector(".comp-detect-sub")?.textContent).toBe("Google Meet");
+    expect(head?.contains(body!)).toBe(false);
+
+    const closeBtn = head?.querySelector<HTMLButtonElement>('button.comp-x[aria-label="Not now"]');
+    expect(closeBtn).not.toBeNull();
+    expect(closeBtn?.hasAttribute("title")).toBe(false);
+    expect(actions?.contains(closeBtn!)).toBe(false);
+
+    const joinContinueBtn = actions?.querySelector<HTMLButtonElement>("button.comp-d-btn.pri");
+    const startNewBtn = actions?.querySelector<HTMLButtonElement>("button.comp-d-btn.sec");
+    expect(joinContinueBtn?.classList.contains("comp-cap")).toBe(true);
+    expect(startNewBtn?.classList.contains("comp-cap")).toBe(true);
+    expect(joinContinueBtn?.textContent?.trim()).toBe("Join + Continue");
+    expect(startNewBtn?.textContent?.trim()).toBe("Start new");
+
+    act(() => {
+      joinContinueBtn!.click();
+    });
+    await flush();
+    expect(calls.some((c) => c.method === "meetings.joinAndRecord")).toBe(true);
+
+    // Remount cleanly in detect state and verify Not now dismisses and closes companion.
+    act(() => root.unmount());
+    root = createRoot(host);
+    calls = [];
+    todayState = {
+      calendarAccess: true,
+      events: [],
+      live: rejoinLive,
+      recentContinuable: null,
+    };
+    act(() => {
+      root.render(createElement(MeetingsProvider, null, createElement(Companion)));
+    });
+    await flush();
+
+    const freshCloseBtn = host.querySelector<HTMLButtonElement>('button.comp-x[aria-label="Not now"]');
+    expect(freshCloseBtn).not.toBeNull();
+    act(() => {
+      freshCloseBtn!.click();
+    });
+    await flush();
+    expect(calls.some((c) => c.method === "meetings.dismiss")).toBe(true);
+    expect(calls.some((c) => c.method === "companion.mode" && (c.params as { mode?: string })?.mode === "close")).toBe(true);
   });
 });

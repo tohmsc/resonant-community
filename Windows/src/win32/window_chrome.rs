@@ -40,10 +40,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
     SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_LBUTTONUP, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SETTINGCHANGE,
-    WM_SYSCOMMAND, WS_CAPTION, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_SYSMENU, WS_THICKFRAME,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ENDSESSION, WM_LBUTTONUP, WM_NCCALCSIZE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
+    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_WTSSESSION_CHANGE,
+    WS_CAPTION, WS_EX_LAYERED,
+    WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use winreg::RegKey;
@@ -100,6 +101,71 @@ pub fn is_windows_11() -> bool {
 /// Returns `true` on Windows 11 22H2+ (build >= 22621) supporting `DWMWA_SYSTEMBACKDROP_TYPE`.
 pub fn supports_system_backdrop() -> bool {
     windows_build_number() >= 22621
+}
+
+pub(crate) fn format_windows_os_version(
+    build: u32,
+    display_version: Option<&str>,
+    ubr: Option<u32>,
+    product_name: Option<&str>,
+) -> String {
+    if build == 0 {
+        return "Windows".to_string();
+    }
+    let is_server = product_name.is_some_and(|p| p.trim_start().starts_with("Windows Server"));
+    let os_label = if build >= 10240 && is_server {
+        // Server 2022/2025 share client build numbers (20348, 26100), so check this first.
+        "Windows Server"
+    } else if build >= 22000 {
+        "Windows 11"
+    } else if build >= 10240 {
+        "Windows 10"
+    } else {
+        "Windows"
+    };
+    let display = display_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let build_part = match ubr {
+        Some(rev) => format!("Build {build}.{rev}"),
+        None => format!("Build {build}"),
+    };
+    match display {
+        Some(dv) => format!("{os_label} {dv} ({build_part})"),
+        None => format!("{os_label} ({build_part})"),
+    }
+}
+
+/// Returns a sanitized human-readable Windows OS version string (cached per process),
+/// normalizing Windows 11's `ProductName` registry quirk (`build >= 22000`).
+pub fn windows_os_version_string() -> String {
+    static OS_VERSION: OnceLock<String> = OnceLock::new();
+    OS_VERSION
+        .get_or_init(|| {
+            let build = windows_build_number();
+            let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+            let Ok(key) = hklm.open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") else {
+                return format_windows_os_version(build, None, None, None);
+            };
+            let display_version: Option<String> = key
+                .get_value::<String, _>("DisplayVersion")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    key.get_value::<String, _>("ReleaseId")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            let ubr: Option<u32> = key.get_value::<u32, _>("UBR").ok();
+            let product_name: Option<String> = key.get_value::<String, _>("ProductName").ok();
+            format_windows_os_version(
+                build,
+                display_version.as_deref(),
+                ubr,
+                product_name.as_deref(),
+            )
+        })
+        .clone()
 }
 
 /// Returns WebView2 initial/dynamic background RGBA matching WebUI's exact dark/light `--bg`.
@@ -168,6 +234,23 @@ pub fn apply_window_chrome(
             )
             .is_ok();
             return ok;
+        } else if supports_system_backdrop() {
+            let none = DWMSBT_NONE.0;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&none as *const i32).cast::<c_void>(),
+                size_of::<i32>() as u32,
+            );
+            if corners == WindowCornerStyle::DoNotRound {
+                let zero_margins = MARGINS {
+                    cxLeftWidth: 0,
+                    cxRightWidth: 0,
+                    cyTopHeight: 0,
+                    cyBottomHeight: 0,
+                };
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &zero_margins);
+            }
         }
 
         if corners != WindowCornerStyle::DoNotRound {
@@ -526,6 +609,10 @@ pub fn monitor_work_area_for_display_or_active_context(
 
 type HoverCb = Arc<dyn Fn(bool) + Send + Sync>;
 type ThemeCb = Arc<dyn Fn(bool) + Send + Sync>;
+type SessionEndCb = Arc<dyn Fn() + Send + Sync>;
+pub type SessionPowerCb =
+    Arc<dyn Fn(crate::win32::session_power::SessionPowerEvent) + Send + Sync>;
+pub type SessionPowerDestroyCb = Arc<dyn Fn(isize) + Send + Sync>;
 
 struct FramelessChromeState {
     resizable: bool,
@@ -534,6 +621,10 @@ struct FramelessChromeState {
     max_hovered: bool,
     on_max_hover: Option<HoverCb>,
     on_theme_changed: Option<ThemeCb>,
+    on_session_end: Option<SessionEndCb>,
+    session_power_cb: Option<SessionPowerCb>,
+    on_session_power_destroy: Option<SessionPowerDestroyCb>,
+    wts_registered: bool,
 }
 
 static CHROME_STATES: OnceLock<Mutex<HashMap<isize, Arc<Mutex<FramelessChromeState>>>>> =
@@ -850,9 +941,63 @@ unsafe extern "system" fn main_subclass_proc(
                 }
             }
         }
+        WM_QUERYENDSESSION => {
+            if let Some(ref st_arc) = entry {
+                if let Some(cb) = st_arc.lock().ok().and_then(|s| s.on_session_end.clone()) {
+                    cb();
+                }
+            }
+            return LRESULT(1);
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                if let Some(ref st_arc) = entry {
+                    if let Some(cb) = st_arc.lock().ok().and_then(|s| s.on_session_end.clone()) {
+                        cb();
+                    }
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_WTSSESSION_CHANGE => {
+            if let Some(ev) = crate::win32::session_power::parse_wts_session_change(wparam.0) {
+                if let Some(cb) = entry
+                    .as_ref()
+                    .and_then(|s| s.lock().ok().and_then(|st| st.session_power_cb.clone()))
+                {
+                    cb(ev);
+                }
+            }
+        }
+        WM_POWERBROADCAST => {
+            if let Some(ev) = crate::win32::session_power::parse_power_broadcast(wparam.0) {
+                if let Some(cb) = entry
+                    .as_ref()
+                    .and_then(|s| s.lock().ok().and_then(|st| st.session_power_cb.clone()))
+                {
+                    cb(ev);
+                }
+            }
+        }
         WM_NCDESTROY => {
+            let (was_wts, on_destroy) = entry
+                .as_ref()
+                .and_then(|s| {
+                    s.lock().ok().map(|mut st| {
+                        let reg = st.wts_registered;
+                        st.wts_registered = false;
+                        (reg, st.on_session_power_destroy.take())
+                    })
+                })
+                .unwrap_or((false, None));
+            if was_wts {
+                crate::win32::session_power::unregister_session_notifications(key);
+            }
             if let Ok(mut m) = chrome_map().lock() {
                 m.remove(&key);
+            }
+            if let Some(cb) = on_destroy {
+                cb(key);
             }
             unsafe {
                 let _ = RemoveWindowSubclass(hwnd, Some(main_subclass_proc), uid_subclass);
@@ -912,6 +1057,10 @@ pub fn install_frameless_window_chrome(
         max_hovered: false,
         on_max_hover,
         on_theme_changed,
+        on_session_end: None,
+        session_power_cb: None,
+        on_session_power_destroy: None,
+        wts_registered: false,
     }));
     if let Ok(mut m) = chrome_map().lock() {
         m.insert(hwnd_raw, state);
@@ -935,6 +1084,84 @@ pub fn install_frameless_window_chrome(
         );
         let _ = SetWindowSubclass(hwnd, Some(main_subclass_proc), SUBCLASS_ID_MAIN, 0);
     }
+}
+
+/// Registers an OS session-end / shutdown callback triggered on `WM_QUERYENDSESSION`
+/// and `WM_ENDSESSION` so live meeting recordings and notes flush before logoff.
+pub fn set_session_end_handler(hwnd_raw: isize, cb: SessionEndCb) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    if let Ok(m) = chrome_map().lock() {
+        if let Some(st_arc) = m.get(&hwnd_raw) {
+            if let Ok(mut st) = st_arc.lock() {
+                st.on_session_end = Some(cb);
+            }
+        }
+    }
+}
+
+/// Attaches a session/power event listener to an already-subclassed window and registers
+/// it for `WM_WTSSESSION_CHANGE` notifications (automatically unregistered on `WM_NCDESTROY`).
+/// Returns `true` only when `WM_WTSSESSION_CHANGE` registration succeeded or was already active.
+pub fn install_session_power_listener(
+    hwnd_raw: isize,
+    cb: SessionPowerCb,
+    on_destroy: Option<SessionPowerDestroyCb>,
+) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let Some(st_arc) = chrome_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&hwnd_raw).cloned())
+    else {
+        return false;
+    };
+    let need_register = {
+        let Ok(mut st) = st_arc.lock() else {
+            return false;
+        };
+        st.session_power_cb = Some(cb);
+        st.on_session_power_destroy = on_destroy;
+        !st.wts_registered
+    };
+    if need_register {
+        let ok = crate::win32::session_power::register_session_notifications(hwnd_raw);
+        if ok {
+            if let Ok(mut st) = st_arc.lock() {
+                st.wts_registered = true;
+            }
+        }
+        return ok;
+    }
+    true
+}
+
+/// Retries `WTSRegisterSessionNotification` on a previously installed listener window
+/// if an earlier registration attempt failed.
+pub fn retry_session_power_registration(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let Some(st_arc) = chrome_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&hwnd_raw).cloned())
+    else {
+        return false;
+    };
+    if st_arc.lock().ok().is_some_and(|st| st.wts_registered) {
+        return true;
+    }
+    let ok = crate::win32::session_power::register_session_notifications(hwnd_raw);
+    if ok {
+        if let Ok(mut st) = st_arc.lock() {
+            st.wts_registered = true;
+        }
+    }
+    ok
 }
 
 /// Subclasses WebView2 `Chrome_WidgetWin_*` child windows so edge resize hits and `HTMAXBUTTON`
@@ -1362,5 +1589,31 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn format_windows_os_version_normalizes_win11_and_handles_missing_fields() {
+        assert_eq!(
+            format_windows_os_version(26100, Some("24H2"), Some(3476), Some("Windows 10 Pro")),
+            "Windows 11 24H2 (Build 26100.3476)"
+        );
+        assert_eq!(
+            format_windows_os_version(19045, Some("22H2"), Some(4291), Some("Windows 10 Home")),
+            "Windows 10 22H2 (Build 19045.4291)"
+        );
+        assert_eq!(
+            format_windows_os_version(22631, None, None, Some("Windows 10 Enterprise")),
+            "Windows 11 (Build 22631)"
+        );
+        assert_eq!(
+            format_windows_os_version(20348, Some("21H2"), None, Some("Windows Server 2022")),
+            "Windows Server 21H2 (Build 20348)"
+        );
+        assert_eq!(
+            format_windows_os_version(26100, Some("24H2"), Some(1742), Some("Windows Server 2025 Datacenter")),
+            "Windows Server 24H2 (Build 26100.1742)"
+        );
+        assert_eq!(format_windows_os_version(0, Some("24H2"), Some(1), None), "Windows");
+        assert!(!windows_os_version_string().is_empty());
     }
 }

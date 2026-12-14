@@ -73,6 +73,12 @@ extension WebUIBridge {
         var savedRuleCompanyHasOffer: Bool = false
         var aiEngineId: String? = nil
         var aiEngineLabel: String? = nil
+        var screenContextEnabled: Bool = false
+        var screenShareActive: Bool = false
+        var screenCapturePaused: Bool = false
+        var screenSharePresenter: String? = nil
+        var screenSceneCount: Int = 0
+        var latestScreenScene: LiveScreenScenePreview? = nil
     }
 
     struct Mic: Encodable, Equatable {
@@ -118,6 +124,38 @@ extension WebUIBridge {
     private struct NotesParams: Decodable {
         var text: String?
         var session: String?
+    }
+
+    private struct CaptureScreenParams: Decodable {
+        var label: String?
+    }
+
+    private struct CaptureScreenResult: Encodable, Equatable {
+        let ok: Bool
+        let scene: MeetingScreenScene?
+        let error: String?
+    }
+
+    private struct ScreenImageParams: Decodable {
+        let meetingId: String
+        let sceneId: String
+    }
+
+    private struct ScreenImageResult: Encodable, Equatable {
+        let dataUrl: String?
+    }
+
+    private struct ScreenPermissionResult: Encodable, Equatable {
+        let authorized: Bool
+    }
+
+    private struct SetScreenCapturePausedParams: Decodable {
+        let paused: Bool
+    }
+
+    private struct SetScreenCapturePausedResult: Encodable, Equatable {
+        let ok: Bool
+        let paused: Bool
     }
 
     /// `mode` is required: a missing or null mode is a malformed request, not "close".
@@ -305,6 +343,40 @@ extension WebUIBridge {
                 await appState.endMemo()
             }
             return recordingState(of: appState)
+        case .meetingsCaptureScreenNow:
+            let p = try BridgeParams.decode(CaptureScreenParams.self, from: params)
+            guard let manager = appState.meetingRecorderManager else {
+                return CaptureScreenResult(ok: false, scene: nil, error: "Meeting recorder unavailable.")
+            }
+            let outcome = await manager.captureScreenNow(label: p.label)
+            if outcome.ok {
+                push("meeting.changed", payload: nil)
+            }
+            return CaptureScreenResult(ok: outcome.ok, scene: outcome.scene, error: outcome.error)
+        case .meetingsScreenImage:
+            let p = try BridgeParams.decode(
+                ScreenImageParams.self,
+                from: params,
+                errorDescription: "meetings.screenImage needs meetingId and sceneId"
+            )
+            let dataUrl = MeetingScreenThumbnailStore.readDataURL(
+                meetingID: p.meetingId,
+                sceneID: p.sceneId,
+                appSupportRoot: appState.archiveWriter.appSupportRoot
+            )
+            return ScreenImageResult(dataUrl: dataUrl)
+        case .meetingsRequestScreenPermission:
+            let authorized = MeetingScreenContextObserver.isAuthorized
+                || MeetingScreenContextObserver.requestPermission()
+            return ScreenPermissionResult(authorized: authorized)
+        case .meetingsSetScreenCapturePaused:
+            let p = try BridgeParams.decode(SetScreenCapturePausedParams.self, from: params)
+            if let manager = appState.meetingRecorderManager {
+                manager.setScreenCaptureUserPaused(p.paused)
+                push("meeting.changed", payload: nil)
+                return SetScreenCapturePausedResult(ok: true, paused: p.paused)
+            }
+            return SetScreenCapturePausedResult(ok: false, paused: false)
         default:
             throw BridgeError(errorDescription: "Unknown method \(rpc.rawValue)")
         }
@@ -529,6 +601,12 @@ extension WebUIBridge {
             live?.audioHealth = companion.audioHealthMessage
             live?.error = companion.errorMessage
             live?.micName = manager?.activeMicrophoneName
+            live?.screenContextEnabled = appState.settingsManager.meetingScreenContextEnabled
+            live?.screenShareActive = manager?.screenShareActive ?? false
+            live?.screenCapturePaused = manager?.screenCaptureUserPaused ?? false
+            live?.screenSharePresenter = manager?.screenSharePresenter
+            live?.screenSceneCount = manager?.liveScreenScenes.count ?? 0
+            live?.latestScreenScene = manager?.liveScreenScenes.last?.toLivePreview()
             if let manager, manager.isRecording {
                 live?.systemAudio = manager.captureMode == .onlineCall
             }

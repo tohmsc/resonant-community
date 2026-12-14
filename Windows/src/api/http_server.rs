@@ -1,3 +1,4 @@
+use crate::api::mcp_oauth::constant_time_eq;
 use crate::api::workspace_tools::{WorkspaceToolCallResult, WorkspaceTools};
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, Request, State};
@@ -72,17 +73,6 @@ pub fn load_or_create_api_token(dot_resonant_dir: &Path) -> anyhow::Result<Strin
     );
     std::fs::write(&token_path, &token)?;
     Ok(token)
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 pub fn build_router(

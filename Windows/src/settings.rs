@@ -7,7 +7,7 @@
 //! they are encrypted via Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`)
 //! under `<data_root>\secrets\<name>.dpapi`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -174,6 +174,9 @@ pub struct FullSettings {
     pub overlay_mode: String,
     pub dictation_indicator_style: String,
     pub bottom_pill_layout: String,
+    pub glass_circle_enabled: bool,
+    pub glass_circle_hide_when_idle: bool,
+    pub is_glass_circle_at_home: bool,
     pub glass_orb_size: String,
     pub glass_orb_tint: String,
     pub glass_orb_opacity: f64,
@@ -234,12 +237,21 @@ pub struct FullSettings {
     pub meeting_summary_style: String,
     pub meeting_enhancement_mode: String,
     pub meeting_auto_open_enhanced_notes: bool,
+    pub meeting_auto_open_floating_notes: bool,
     pub meeting_voiceprint_learning_enabled: bool,
+    pub meeting_screen_context_enabled: bool,
+    pub meeting_screen_context_mode: String,
+    #[serde(rename = "meetingScreenContextVisualAI")]
+    pub meeting_screen_context_visual_ai: String,
+    pub meeting_screen_context_save_thumbnails: bool,
+    pub screen_recording_authorized: bool,
     pub meeting_webhook_enabled: bool,
     #[serde(rename = "meetingWebhookURL")]
     pub meeting_webhook_url: String,
     pub meeting_webhook_secret: String,
     pub people_gravatar_lookup_enabled: bool,
+    pub self_emails: Vec<String>,
+    pub detected_self_emails: Vec<String>,
 
     pub history_retention_days: i32,
     pub context_metadata_enabled: bool,
@@ -249,6 +261,10 @@ pub struct FullSettings {
     pub analytics_enabled: bool,
     pub extended_telemetry_enabled: bool,
     pub labs_smart_auto_stop_enabled: bool,
+    pub labs_meeting_tags_enabled: bool,
+    pub labs_all_indicators_enabled: bool,
+    /// The WebUI offers only the Glass Pill and its meeting tab while this is true.
+    pub glass_only_indicators: bool,
     #[serde(rename = "localAPIEnabled")]
     pub local_api_enabled: bool,
     #[serde(rename = "localAPIPort")]
@@ -325,6 +341,12 @@ pub struct PersistedSettings {
     pub overlay_mode: String,
     pub dictation_indicator_style: String,
     pub bottom_pill_layout: String,
+    pub bottom_pill_position_x: Option<f64>,
+    pub bottom_pill_position_y: Option<f64>,
+    pub glass_circle_enabled: bool,
+    pub glass_circle_hide_when_idle: bool,
+    pub glass_circle_position_x: Option<f64>,
+    pub glass_circle_position_y: Option<f64>,
     pub glass_orb_size: String,
     pub glass_orb_tint: String,
     pub glass_orb_opacity: f64,
@@ -371,11 +393,21 @@ pub struct PersistedSettings {
     pub meeting_summary_style: String,
     pub meeting_enhancement_mode: String,
     pub meeting_auto_open_enhanced_notes: bool,
+    pub meeting_auto_open_floating_notes: bool,
     pub meeting_voiceprint_learning_enabled: bool,
+    pub meeting_screen_context_enabled: bool,
+    pub meeting_screen_context_mode: String,
+    #[serde(rename = "meetingScreenContextVisualAI")]
+    pub meeting_screen_context_visual_ai: String,
+    pub meeting_screen_context_save_thumbnails: bool,
     pub meeting_webhook_enabled: bool,
     #[serde(rename = "meetingWebhookURL")]
     pub meeting_webhook_url: String,
     pub people_gravatar_lookup_enabled: bool,
+    #[serde(default)]
+    pub self_emails: Vec<String>,
+    #[serde(default)]
+    pub not_self_emails: Vec<String>,
 
     // --- Apple Notes (always false on Windows) ---
     pub apple_notes_sync_enabled: bool,
@@ -390,7 +422,17 @@ pub struct PersistedSettings {
     pub analytics_enabled: bool,
     pub extended_telemetry_enabled: bool,
     pub labs_smart_auto_stop_enabled: bool,
+    pub labs_meeting_tags_enabled: bool,
+    pub labs_all_indicators_enabled: bool,
     pub mcp_server_enabled: bool,
+    #[serde(rename = "communityRemoteMcpEnabled")]
+    pub remote_mcp_enabled: bool,
+    #[serde(rename = "remoteMcpEnabled", skip_serializing_if = "Option::is_none")]
+    pub official_remote_mcp_enabled: Option<bool>,
+    pub remote_mcp_mode: String,
+    #[serde(rename = "remoteMCPCustomURL")]
+    pub remote_mcp_custom_url: String,
+    pub remote_mcp_secret_path_enabled: bool,
     #[serde(rename = "localAPIEnabled")]
     pub local_api_enabled: bool,
     pub auto_learn_vocabulary_enabled: bool,
@@ -470,10 +512,10 @@ impl Default for PersistedSettings {
             hotkey_double_tap_lock_enabled: false,
             command_shortcut_enabled: true,
 
-            selected_model_id: "parakeet-tdt-0.6b-v3".to_string(),
+            selected_model_id: crate::models::DEFAULT_DICTATION_MODEL_ID.to_string(),
             transcription_language: "auto".to_string(),
             primed_languages: Vec::new(),
-            meeting_transcription_backend: "parakeet".to_string(),
+            meeting_transcription_backend: crate::models::DEFAULT_MEETING_BACKEND_ID.to_string(),
 
             input_device_uid: None,
             follow_system_microphone: false,
@@ -493,7 +535,13 @@ impl Default for PersistedSettings {
             notch_idle_visible: true,
             overlay_mode: "notch".to_string(),
             dictation_indicator_style: "bottomPill".to_string(),
-            bottom_pill_layout: "classic".to_string(),
+            bottom_pill_layout: "glass".to_string(),
+            bottom_pill_position_x: None,
+            bottom_pill_position_y: None,
+            glass_circle_enabled: false,
+            glass_circle_hide_when_idle: false,
+            glass_circle_position_x: None,
+            glass_circle_position_y: None,
             glass_orb_size: "medium".to_string(),
             glass_orb_tint: "clear".to_string(),
             glass_orb_opacity: 1.0,
@@ -537,10 +585,17 @@ impl Default for PersistedSettings {
             meeting_summary_style: "detailedNotes".to_string(),
             meeting_enhancement_mode: "automatic".to_string(),
             meeting_auto_open_enhanced_notes: true,
+            meeting_auto_open_floating_notes: false,
             meeting_voiceprint_learning_enabled: false,
+            meeting_screen_context_enabled: false,
+            meeting_screen_context_mode: "auto_share".to_string(),
+            meeting_screen_context_visual_ai: "off".to_string(),
+            meeting_screen_context_save_thumbnails: true,
             meeting_webhook_enabled: false,
             meeting_webhook_url: String::new(),
             people_gravatar_lookup_enabled: false,
+            self_emails: Vec::new(),
+            not_self_emails: Vec::new(),
 
             apple_notes_sync_enabled: false,
 
@@ -553,7 +608,14 @@ impl Default for PersistedSettings {
             analytics_enabled: true,
             extended_telemetry_enabled: false,
             labs_smart_auto_stop_enabled: false,
+            labs_meeting_tags_enabled: false,
+            labs_all_indicators_enabled: false,
             mcp_server_enabled: false,
+            remote_mcp_enabled: false,
+            official_remote_mcp_enabled: None,
+            remote_mcp_mode: "cloudflare_quick".to_string(),
+            remote_mcp_custom_url: String::new(),
+            remote_mcp_secret_path_enabled: false,
             local_api_enabled: false,
             auto_learn_vocabulary_enabled: true,
 
@@ -617,6 +679,13 @@ impl PersistedSettings {
         self.glass_orb_opacity = clamp_orb_opacity(self.glass_orb_opacity);
         self.glass_orb_position_x = clamp_unit(self.glass_orb_position_x, 0.5);
         self.glass_orb_position_y = clamp_unit(self.glass_orb_position_y, 0.0);
+        self.bottom_pill_position_x = clamp_optional_edge_unit(self.bottom_pill_position_x);
+        self.bottom_pill_position_y = clamp_optional_edge_unit(self.bottom_pill_position_y);
+        self.glass_circle_position_x = clamp_optional_edge_unit(self.glass_circle_position_x);
+        self.glass_circle_position_y = clamp_optional_edge_unit(self.glass_circle_position_y);
+        if !is_valid_bottom_pill_layout(&self.bottom_pill_layout) {
+            self.bottom_pill_layout = "classic".to_string();
+        }
         self.dictation_orb_hue = clamp_unit(self.dictation_orb_hue, DEFAULT_ORB_HUE);
         self.sounds_volume = clamp_unit(self.sounds_volume, 0.6);
         if self.history_retention_days <= 0 {
@@ -625,7 +694,100 @@ impl PersistedSettings {
         self.welcome_cards_dismissed =
             normalized_welcome_card_ids(&self.welcome_cards_dismissed);
         self.primed_languages = normalize_primed_languages(&self.primed_languages);
+        self.self_emails = normalized_email_list(&self.self_emails);
+        self.not_self_emails = normalized_email_list(&self.not_self_emails);
         self.dictation_at_bottom = self.dictation_indicator_style == "bottomPill";
+    }
+
+    /// Returns whether Glass Circle sits at its default top-center home position.
+    pub fn is_glass_circle_at_home(&self) -> bool {
+        match (self.glass_circle_position_x, self.glass_circle_position_y) {
+            (None, None) => true,
+            (Some(x), Some(y)) => (x - 0.5).abs() < 0.01 && y.abs() < 0.01,
+            _ => false,
+        }
+    }
+
+    /// Returns true if any indicator has been moved from its default home position.
+    pub fn has_custom_indicator_position(&self) -> bool {
+        self.bottom_pill_position_x.is_some()
+            || self.bottom_pill_position_y.is_some()
+            || (self.glass_orb_position_x - 0.5).abs() > 0.005
+            || self.glass_orb_position_y.abs() > 0.005
+            || !self.is_glass_circle_at_home()
+    }
+
+    /// Returns detected primary account emails (normalized lowercase).
+    pub fn detected_self_emails(&self) -> Vec<String> {
+        self.user_email
+            .as_deref()
+            .and_then(normalize_self_email)
+            .into_iter()
+            .collect()
+    }
+
+    /// Combines account `user_email` and explicit `self_emails` minus `not_self_emails`.
+    pub fn effective_self_emails(&self) -> Vec<String> {
+        let excluded: BTreeSet<String> = self
+            .not_self_emails
+            .iter()
+            .filter_map(|e| normalize_self_email(e))
+            .collect();
+        let mut out = BTreeSet::new();
+        if let Some(primary) = self.user_email.as_deref().and_then(normalize_self_email) {
+            if !excluded.contains(&primary) {
+                out.insert(primary);
+            }
+        }
+        for raw in &self.self_emails {
+            if let Some(email) = normalize_self_email(raw) {
+                if !excluded.contains(&email) {
+                    out.insert(email);
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Marks `raw` as self or not-self, mirroring macOS `OrganizationStore.setSelf`.
+    pub fn set_self_email(&mut self, raw: &str, is_self: bool) {
+        let Some(email) = normalize_self_email(raw) else {
+            return;
+        };
+        if is_self {
+            self.not_self_emails.retain(|e| normalize_self_email(e).as_deref() != Some(email.as_str()));
+            if !self.self_emails.iter().any(|e| normalize_self_email(e).as_deref() == Some(email.as_str())) {
+                self.self_emails.push(email);
+            }
+        } else {
+            self.self_emails.retain(|e| normalize_self_email(e).as_deref() != Some(email.as_str()));
+            if !self.not_self_emails.iter().any(|e| normalize_self_email(e).as_deref() == Some(email.as_str())) {
+                self.not_self_emails.push(email);
+            }
+        }
+        self.self_emails = normalized_email_list(&self.self_emails);
+        self.not_self_emails = normalized_email_list(&self.not_self_emails);
+    }
+
+    /// Replaces explicit `self_emails` while recording removed auto-detected emails in `not_self_emails`.
+    pub fn replace_self_emails(&mut self, raw_emails: &[String]) {
+        let desired: BTreeSet<String> = raw_emails
+            .iter()
+            .filter_map(|e| normalize_self_email(e))
+            .collect();
+        let mut excluded: BTreeSet<String> = self
+            .not_self_emails
+            .iter()
+            .filter_map(|e| normalize_self_email(e))
+            .collect();
+        if let Some(primary) = self.user_email.as_deref().and_then(normalize_self_email) {
+            excluded.insert(primary);
+        }
+        for e in &desired {
+            excluded.remove(e);
+        }
+        self.not_self_emails = excluded.into_iter().collect();
+        self.self_emails = desired.into_iter().collect();
     }
 
     /// Returns effective cloud personalization consent (`explicit && !hipaa_mode`).
@@ -693,9 +855,24 @@ impl SettingsManager {
         &self.paths
     }
 
-    /// Returns a cloned snapshot of persisted settings.
-    pub fn snapshot(&self) -> PersistedSettings {
+    /// The settings as chosen and stored, with nothing hidden by Labs. For backups.
+    pub fn stored(&self) -> PersistedSettings {
         self.state.read().expect("settings lock poisoned").clone()
+    }
+
+    /// Returns a cloned snapshot of persisted settings.
+    ///
+    /// Like the Mac, only the Glass Pill and its meeting tab are offered until Labs unlocks the
+    /// other indicators. An earlier choice stays on disk and comes back with the flag.
+    pub fn snapshot(&self) -> PersistedSettings {
+        let mut s = self.stored();
+        if !s.labs_all_indicators_enabled {
+            s.dictation_indicator_style = "bottomPill".to_string();
+            s.dictation_at_bottom = true;
+            s.bottom_pill_layout = "glass".to_string();
+            s.meeting_indicator_style = "screenEdge".to_string();
+        }
+        s
     }
 
     /// Mutates settings in-memory, normalizes invariants, and atomically saves `settings.json`.
@@ -836,6 +1013,9 @@ impl SettingsManager {
             overlay_mode: s.overlay_mode.clone(),
             dictation_indicator_style: s.dictation_indicator_style.clone(),
             bottom_pill_layout: s.bottom_pill_layout.clone(),
+            glass_circle_enabled: s.glass_circle_enabled,
+            glass_circle_hide_when_idle: s.glass_circle_hide_when_idle,
+            is_glass_circle_at_home: s.is_glass_circle_at_home(),
             glass_orb_size: s.glass_orb_size.clone(),
             glass_orb_tint: s.glass_orb_tint.clone(),
             glass_orb_opacity: s.glass_orb_opacity,
@@ -897,11 +1077,19 @@ impl SettingsManager {
             meeting_summary_style: s.meeting_summary_style.clone(),
             meeting_enhancement_mode: s.meeting_enhancement_mode.clone(),
             meeting_auto_open_enhanced_notes: s.meeting_auto_open_enhanced_notes,
+            meeting_auto_open_floating_notes: s.meeting_auto_open_floating_notes,
             meeting_voiceprint_learning_enabled: s.meeting_voiceprint_learning_enabled,
+            meeting_screen_context_enabled: s.meeting_screen_context_enabled,
+            meeting_screen_context_mode: s.meeting_screen_context_mode.clone(),
+            meeting_screen_context_visual_ai: s.meeting_screen_context_visual_ai.clone(),
+            meeting_screen_context_save_thumbnails: s.meeting_screen_context_save_thumbnails,
+            screen_recording_authorized: true,
             meeting_webhook_enabled: s.meeting_webhook_enabled,
             meeting_webhook_url: s.meeting_webhook_url.clone(),
             meeting_webhook_secret: webhook_secret,
             people_gravatar_lookup_enabled: s.people_gravatar_lookup_enabled,
+            self_emails: s.effective_self_emails(),
+            detected_self_emails: s.detected_self_emails(),
 
             history_retention_days: s.history_retention_days,
             context_metadata_enabled: s.context_metadata_enabled,
@@ -911,6 +1099,9 @@ impl SettingsManager {
             analytics_enabled: s.analytics_enabled,
             extended_telemetry_enabled: s.effective_extended_telemetry_enabled(),
             labs_smart_auto_stop_enabled: s.labs_smart_auto_stop_enabled,
+            labs_meeting_tags_enabled: s.labs_meeting_tags_enabled,
+            labs_all_indicators_enabled: s.labs_all_indicators_enabled,
+            glass_only_indicators: !s.labs_all_indicators_enabled,
             local_api_enabled: s.local_api_enabled,
             local_api_port: local_port,
             local_api_running: ctx.local_api_running,
@@ -1018,6 +1209,30 @@ pub fn apply_indicator_customization_patch(settings: &mut PersistedSettings, pat
             settings.bottom_pill_layout = raw.to_string();
         }
     }
+    apply_optional_edge_coord(obj, "bottomPillPositionX", &mut settings.bottom_pill_position_x);
+    apply_optional_edge_coord(obj, "bottomPillPositionY", &mut settings.bottom_pill_position_y);
+    if let Some(v) = bool_field(obj, "glassCircleEnabled") {
+        settings.glass_circle_enabled = v;
+    }
+    if let Some(v) = bool_field(obj, "glassCircleHideWhenIdle") {
+        settings.glass_circle_hide_when_idle = v;
+    }
+    if obj.get("resetGlassCirclePosition").and_then(Value::as_bool) == Some(true) {
+        settings.glass_circle_position_x = None;
+        settings.glass_circle_position_y = None;
+    }
+    if obj.get("resetBottomPillPosition").and_then(Value::as_bool) == Some(true)
+        || obj.get("resetIndicatorPosition").and_then(Value::as_bool) == Some(true)
+    {
+        settings.bottom_pill_position_x = None;
+        settings.bottom_pill_position_y = None;
+        settings.glass_circle_position_x = None;
+        settings.glass_circle_position_y = None;
+        settings.glass_orb_position_x = 0.5;
+        settings.glass_orb_position_y = 0.0;
+    }
+    apply_optional_edge_coord(obj, "glassCirclePositionX", &mut settings.glass_circle_position_x);
+    apply_optional_edge_coord(obj, "glassCirclePositionY", &mut settings.glass_circle_position_y);
     if let Some(raw) = obj.get("glassOrbSize").and_then(Value::as_str) {
         if is_valid_glass_orb_size(raw) {
             settings.glass_orb_size = raw.to_string();
@@ -1082,6 +1297,7 @@ pub fn apply_settings_patch_to(settings: &mut PersistedSettings, patch: &Value) 
         };
     }
 
+    let prev_glass_circle = settings.glass_circle_enabled;
     apply_indicator_customization_patch(settings, patch);
 
     if let Some(raw) = str_field(obj, "hotkeyTrigger") {
@@ -1373,8 +1589,27 @@ pub fn apply_settings_patch_to(settings: &mut PersistedSettings, patch: &Value) 
     if let Some(v) = bool_field(obj, "meetingAutoOpenEnhancedNotes") {
         settings.meeting_auto_open_enhanced_notes = v;
     }
+    if let Some(v) = bool_field(obj, "meetingAutoOpenFloatingNotes") {
+        settings.meeting_auto_open_floating_notes = v;
+    }
     if let Some(v) = bool_field(obj, "meetingVoiceprintLearningEnabled") {
         settings.meeting_voiceprint_learning_enabled = v;
+    }
+    if let Some(v) = bool_field(obj, "meetingScreenContextEnabled") {
+        settings.meeting_screen_context_enabled = v;
+    }
+    if let Some(raw) = str_field(obj, "meetingScreenContextMode") {
+        if matches!(raw, "remote_only" | "auto_share" | "call_window" | "manual") {
+            settings.meeting_screen_context_mode = raw.to_string();
+        }
+    }
+    if let Some(raw) = str_field(obj, "meetingScreenContextVisualAI") {
+        if matches!(raw, "off" | "diagrams" | "all") {
+            settings.meeting_screen_context_visual_ai = raw.to_string();
+        }
+    }
+    if let Some(v) = bool_field(obj, "meetingScreenContextSaveThumbnails") {
+        settings.meeting_screen_context_save_thumbnails = v;
     }
     if let Some(v) = bool_field(obj, "meetingWebhookEnabled") {
         settings.meeting_webhook_enabled = v;
@@ -1384,6 +1619,14 @@ pub fn apply_settings_patch_to(settings: &mut PersistedSettings, patch: &Value) 
     }
     if let Some(v) = bool_field(obj, "peopleGravatarLookupEnabled") {
         settings.people_gravatar_lookup_enabled = v;
+    }
+    if let Some(arr) = obj.get("selfEmails").and_then(Value::as_array) {
+        let raw_emails: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect();
+        settings.replace_self_emails(&raw_emails);
     }
     if let Some(v) = bool_field(obj, "contextMetadataEnabled") {
         settings.context_metadata_enabled = v;
@@ -1400,15 +1643,28 @@ pub fn apply_settings_patch_to(settings: &mut PersistedSettings, patch: &Value) 
             settings.extended_telemetry_enabled = false;
         }
     }
-    let prev_smart_auto_stop = settings.labs_smart_auto_stop_enabled;
+    let prev_labs = (
+        settings.labs_smart_auto_stop_enabled,
+        settings.labs_all_indicators_enabled,
+        settings.labs_meeting_tags_enabled,
+    );
     if let Some(v) = bool_field(obj, "labsSmartAutoStopEnabled") {
         settings.labs_smart_auto_stop_enabled = v;
     }
+    if let Some(v) = bool_field(obj, "labsAllIndicatorsEnabled") {
+        settings.labs_all_indicators_enabled = v;
+    }
+    if let Some(v) = bool_field(obj, "labsMeetingTagsEnabled") {
+        settings.labs_meeting_tags_enabled = v;
+    }
+    let turned_on_labs_flag = (!prev_labs.0 && settings.labs_smart_auto_stop_enabled)
+        || (!prev_labs.1 && settings.labs_all_indicators_enabled)
+        || (!prev_glass_circle && settings.glass_circle_enabled)
+        || (!prev_labs.2 && settings.labs_meeting_tags_enabled);
     if let Some(v) = bool_field(obj, "extendedTelemetryEnabled") {
         settings.extended_telemetry_enabled =
             v && settings.analytics_enabled && !settings.hipaa_mode;
-    } else if !prev_smart_auto_stop
-        && settings.labs_smart_auto_stop_enabled
+    } else if turned_on_labs_flag
         && settings.analytics_enabled
         && !settings.hipaa_mode
         && !settings.extended_telemetry_enabled
@@ -1526,6 +1782,24 @@ pub fn normalized_welcome_card_ids(raw: &[String]) -> Vec<String> {
     ids
 }
 
+/// Normalizes an email address (trimmed lowercase, requiring `@`).
+pub fn normalize_self_email(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || !trimmed.contains('@') {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn normalized_email_list(raw: &[String]) -> Vec<String> {
+    let unique: BTreeSet<String> = raw
+        .iter()
+        .filter_map(|e| normalize_self_email(e))
+        .collect();
+    unique.into_iter().collect()
+}
+
 /// Normalizes up to 2 primed language codes: trimmed lowercase, excluding empty and "auto", deduplicated.
 pub fn normalize_primed_languages(raw: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
@@ -1567,6 +1841,24 @@ fn clamp_unit(value: f64, fallback: f64) -> f64 {
     value.clamp(0.0, 1.0)
 }
 
+fn clamp_optional_edge_unit(val: Option<f64>) -> Option<f64> {
+    val.filter(|v| v.is_finite()).map(|v| v.clamp(0.02, 0.98))
+}
+
+fn apply_optional_edge_coord(
+    obj: &Map<String, Value>,
+    key: &str,
+    target: &mut Option<f64>,
+) {
+    if let Some(val) = obj.get(key) {
+        if val.is_null() {
+            *target = None;
+        } else if let Some(n) = val.as_f64().filter(|v| v.is_finite()) {
+            *target = Some(n.clamp(0.02, 0.98));
+        }
+    }
+}
+
 fn is_valid_dictation_indicator_style(raw: &str) -> bool {
     matches!(
         raw,
@@ -1583,7 +1875,7 @@ fn is_valid_dictation_indicator_style(raw: &str) -> bool {
 }
 
 fn is_valid_bottom_pill_layout(raw: &str) -> bool {
-    matches!(raw, "compact" | "classic" | "minimal")
+    matches!(raw, "glass" | "compact" | "classic" | "minimal")
 }
 
 fn is_valid_glass_orb_size(raw: &str) -> bool {
@@ -1906,6 +2198,35 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn only_the_glass_indicators_are_offered_until_labs_unlocks_the_rest() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = SettingsManager::load(AppPaths::from_root(tmp.path())).unwrap();
+        let styles = |mgr: &SettingsManager| {
+            let s = mgr.snapshot();
+            (s.dictation_indicator_style, s.bottom_pill_layout, s.meeting_indicator_style)
+        };
+        let of = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+        let glass = of("bottomPill", "glass", "screenEdge");
+        assert_eq!(styles(&mgr), glass);
+
+        // An older choice is kept on disk, out of sight until the flag is on.
+        mgr.apply_settings_patch(&json!({
+            "dictationIndicatorStyle": "notch",
+            "bottomPillLayout": "classic",
+            "meetingIndicatorStyle": "notch",
+        }))
+        .unwrap();
+        assert_eq!(styles(&mgr), glass);
+        assert!(mgr.snapshot().dictation_at_bottom);
+
+        mgr.apply_settings_patch(&json!({ "labsAllIndicatorsEnabled": true })).unwrap();
+        assert_eq!(styles(&mgr), of("notch", "classic", "notch"));
+        assert!(mgr.snapshot().extended_telemetry_enabled);
+        mgr.apply_settings_patch(&json!({ "labsAllIndicatorsEnabled": false })).unwrap();
+        assert_eq!(styles(&mgr), glass);
+    }
+
+    #[test]
     fn settings_persistence_and_full_settings_camel_case_contract() {
         let tmp = TempDir::new().unwrap();
         let paths = AppPaths::from_root(tmp.path());
@@ -1915,6 +2236,7 @@ mod tests {
             "showInDock": false,
             "launchAtLogin": true,
             "betaUpdates": true,
+            "labsAllIndicatorsEnabled": true,
             "dictationIndicatorStyle": "glassOrb",
             "bottomPillLayout": "compact",
             "glassOrbSize": "large",
@@ -2030,6 +2352,66 @@ mod tests {
     }
 
     #[test]
+    fn glass_circle_and_pill_position_settings_and_telemetry_auto_enable() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path());
+        let mgr = SettingsManager::load(paths).unwrap();
+
+        let initial = mgr.snapshot();
+        assert_eq!(initial.bottom_pill_layout, "glass");
+        assert!(!initial.glass_circle_enabled);
+        assert!(initial.is_glass_circle_at_home());
+        assert!(!initial.has_custom_indicator_position());
+
+        // Enabling Glass Circle turns on extended telemetry (when analytics on and not HIPAA),
+        // accepts `"glass"` layout, and clamps pill / circle positions to edge-safe bounds.
+        mgr.apply_settings_patch(&json!({
+            "bottomPillLayout": "glass",
+            "bottomPillPositionX": -0.5,
+            "bottomPillPositionY": 1.5,
+            "glassCircleEnabled": true,
+            "glassCircleHideWhenIdle": true,
+            "glassCirclePositionX": 0.99,
+            "glassCirclePositionY": 0.01,
+            "meetingAutoOpenFloatingNotes": true,
+            "labsMeetingTagsEnabled": true,
+        }))
+        .unwrap();
+
+        let s = mgr.snapshot();
+        assert_eq!(s.bottom_pill_layout, "glass");
+        assert_eq!(s.bottom_pill_position_x, Some(0.02));
+        assert_eq!(s.bottom_pill_position_y, Some(0.98));
+        assert!(s.glass_circle_enabled);
+        assert!(s.glass_circle_hide_when_idle);
+        assert_eq!(s.glass_circle_position_x, Some(0.98));
+        assert_eq!(s.glass_circle_position_y, Some(0.02));
+        assert!(s.meeting_auto_open_floating_notes);
+        assert!(s.labs_meeting_tags_enabled);
+        assert!(!s.is_glass_circle_at_home());
+        assert!(s.has_custom_indicator_position());
+        assert!(s.extended_telemetry_enabled);
+
+        let full = mgr.full_settings(&FullSettingsRuntimeContext::default());
+        assert!(full.glass_circle_enabled);
+        assert!(full.glass_circle_hide_when_idle);
+        assert!(!full.is_glass_circle_at_home);
+        assert_eq!(full.bottom_pill_layout, "glass");
+        assert!(full.meeting_auto_open_floating_notes);
+        assert!(full.labs_meeting_tags_enabled);
+
+        mgr.apply_settings_patch(&json!({
+            "bottomPillPositionX": null,
+            "bottomPillPositionY": null,
+            "resetGlassCirclePosition": true,
+        }))
+        .unwrap();
+        let reset = mgr.snapshot();
+        assert!(reset.is_glass_circle_at_home());
+        assert!(!reset.has_custom_indicator_position());
+    }
+
+    #[test]
     fn dpapi_secret_roundtrip_and_key_hint() {
         let tmp = TempDir::new().unwrap();
         let paths = AppPaths::from_root(tmp.path());
@@ -2084,5 +2466,59 @@ mod tests {
 
         // Clean up temporary test subkey.
         let _ = winreg::HKCU.delete_subkey_all(&test_subkey);
+    }
+
+    #[test]
+    fn default_meeting_backend_matches_onboarding_model_and_preserves_explicit() {
+        assert_eq!(
+            PersistedSettings::default().meeting_transcription_backend,
+            "cohere2Nano"
+        );
+        let legacy: PersistedSettings =
+            serde_json::from_str(r#"{"meetingTranscriptionBackend":"parakeet"}"#).unwrap();
+        assert_eq!(legacy.meeting_transcription_backend, "parakeet");
+    }
+
+    #[test]
+    fn self_emails_persist_and_handle_user_email_overrides() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path());
+        let mgr = SettingsManager::load(paths.clone()).unwrap();
+
+        mgr.update(|s| {
+            s.user_email = Some("Alex@Resonant.ai".to_string());
+        })
+        .unwrap();
+        assert_eq!(mgr.snapshot().detected_self_emails(), vec!["alex@resonant.ai"]);
+        assert_eq!(mgr.snapshot().effective_self_emails(), vec!["alex@resonant.ai"]);
+
+        mgr.apply_settings_patch(&json!({
+            "selfEmails": ["  WORK@Example.com ", "invalid-no-at", "alex@resonant.ai"]
+        }))
+        .unwrap();
+        assert_eq!(
+            mgr.snapshot().effective_self_emails(),
+            vec!["alex@resonant.ai", "work@example.com"]
+        );
+
+        // Removing detected user_email via replace_self_emails keeps it excluded in not_self_emails.
+        mgr.apply_settings_patch(&json!({
+            "selfEmails": ["work@example.com"]
+        }))
+        .unwrap();
+        assert_eq!(mgr.snapshot().effective_self_emails(), vec!["work@example.com"]);
+
+        // org.setSelf can re-enable or exclude emails cleanly.
+        mgr.update(|s| s.set_self_email("Alex@Resonant.ai", true)).unwrap();
+        assert_eq!(
+            mgr.snapshot().effective_self_emails(),
+            vec!["alex@resonant.ai", "work@example.com"]
+        );
+
+        let reloaded = SettingsManager::load(paths).unwrap();
+        assert_eq!(
+            reloaded.snapshot().effective_self_emails(),
+            vec!["alex@resonant.ai", "work@example.com"]
+        );
     }
 }

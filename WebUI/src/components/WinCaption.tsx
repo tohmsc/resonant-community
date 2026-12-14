@@ -17,7 +17,7 @@ function useMaximized() {
   return max;
 }
 
-export function WinCaption({ floating = false, maximizable = true }: { floating?: boolean; maximizable?: boolean }) {
+export function WinCaption({ placement, maximizable = true }: { placement: "floating" | "docked"; maximizable?: boolean }) {
   const win = isWindowsPlatform();
   const maximized = useMaximized();
   const maxBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -45,7 +45,7 @@ export function WinCaption({ floating = false, maximizable = true }: { floating?
 
   if (!win) return null;
   return (
-    <div className={"win-caption" + (floating ? " floating" : "")} role="group" aria-label="Window controls">
+    <div className={`win-caption ${placement}`} role="group" aria-label="Window controls">
       <button type="button" className="wc-btn" aria-label="Minimize" data-tip="Minimize" onClick={() => winChrome("minimize")}>
         <svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M0 5.5h10" stroke="currentColor" strokeWidth="1" /></svg>
       </button>

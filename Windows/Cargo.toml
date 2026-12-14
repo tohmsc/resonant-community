@@ -22,6 +22,7 @@ hound = "3.5"
 image = { version = "0.25", features = ["png", "ico"] }
 muda = { version = "0.22", default-features = false, features = ["common-controls-v6"] }
 parakeet-rs = { version = "0.4.4", features = ["directml", "sortformer", "cohere"] }
+regex = "1.13"
 reqwest = { version = "0.13", features = ["json", "stream", "rustls"] }
 rusqlite = { version = "0.43", features = ["bundled", "backup", "chrono", "uuid", "serde_json"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -44,10 +45,18 @@ zip = "2.4"
 [dependencies.windows]
 version = "0.101"
 features = [
+  "Foundation",
+  "Foundation_Collections",
+  "Globalization",
+  "Graphics_Imaging",
+  "Media_Ocr",
+  "Storage_Streams",
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
   "Win32_Media_Audio",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_Networking_WinSock",
   "Win32_Security_Credentials",
   "Win32_Security_Cryptography",
   "Win32_Storage_FileSystem",
@@ -58,6 +67,8 @@ features = [
   "Win32_System_LibraryLoader",
   "Win32_System_Memory",
   "Win32_System_ProcessStatus",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_SystemInformation",
   "Win32_System_Threading",
   "Win32_UI_Accessibility",
   "Win32_UI_Controls",

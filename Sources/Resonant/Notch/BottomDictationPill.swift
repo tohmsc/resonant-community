@@ -2727,7 +2727,7 @@ struct BottomDictationPill: View {
     @ViewBuilder
     private func recordingDetails(holdLabel: String, layout: BottomPillLayout) -> some View {
         let live = Self.trimmedNonEmpty(coordinator.recordingLiveText)
-        let hint = Self.trimmedNonEmpty(coordinator.recordingHint)
+        let hint = Self.trimmedNonEmpty(coordinator.effectiveRecordingHint)
         let selection = Self.trimmedNonEmpty(coordinator.recordingSelectionLabel)
         let metrics = Self.metrics(for: layout)
 
@@ -4032,7 +4032,7 @@ struct BottomDictationPill: View {
         vendor: SpeechModelVendor
     ) -> some View {
         let isLocked = coordinator.recordingLocked
-        let hint = Self.trimmedNonEmpty(coordinator.recordingHint)
+        let hint = Self.trimmedNonEmpty(coordinator.effectiveRecordingHint)
         let glyph: GlassPillStateSlot.Glyph = if isLocked {
             .lock
         } else {
@@ -4124,50 +4124,7 @@ struct BottomDictationPill: View {
                     size: metrics.orbSize
                 )
                 .fixedSize()
-                switch layout {
-                case .classic:
-                    BottomPillTextColumnLayout(spacing: 5, maxWidth: metrics.liveTextMaxWidth) {
-                        RecordingMetaLine(
-                            hold: holdLabel,
-                            hotkey: hotkey,
-                            micInfo: coordinator.recordingMicInfo,
-                            isAudioSilent: coordinator.isAudioInputSilent,
-                            tooltipEdge: pillTooltipEdge,
-                            micDisplay: .name
-                        )
-                        .layoutValue(key: BottomPillFlexibleMetaRowKey.self, value: true)
-                    }
-                case .compact:
-                    HStack(alignment: .center, spacing: metrics.detailSpacing) {
-                        RecordingMetaLine(
-                            hold: holdLabel,
-                            hotkey: hotkey,
-                            tooltipEdge: pillTooltipEdge,
-                            expandsWidth: false
-                        )
-                            .fixedSize(horizontal: true, vertical: false)
-                        if let micInfo = coordinator.recordingMicInfo {
-                            RecordingMicChip(
-                                info: micInfo,
-                                isAudioSilent: coordinator.isAudioInputSilent,
-                                tooltipEdge: pillTooltipEdge,
-                                display: .glyphUnlessProblem,
-                                hasProblem: micInfo.isFallback
-                            )
-                            .fixedSize(horizontal: true, vertical: false)
-                        }
-                    }
-                case .minimal, .glass:
-                    if let micInfo = coordinator.recordingMicInfo {
-                        RecordingMicChip(
-                            info: micInfo,
-                            isAudioSilent: coordinator.isAudioInputSilent,
-                            tooltipEdge: pillTooltipEdge,
-                            display: .glyph
-                        )
-                        .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
+                recordingDetails(holdLabel: holdLabel, layout: layout)
             }
 
         case .thinking(let status):

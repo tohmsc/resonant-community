@@ -1,6 +1,6 @@
-use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use chrono::{Local, Utc};
@@ -8,19 +8,49 @@ use serde_json::{json, Map, Value};
 use zip::write::SimpleFileOptions;
 
 use crate::app_state::{AppState, HostEvent, Surface};
+use crate::diagnostics::{
+    build_support_diagnostic_report, diagnostic_posthog_id, sanitize_url_for_diagnostics,
+};
 use crate::importers::{import_transcript_files, ImportProgress};
 use crate::memory::MemorySourceType;
 use crate::organization::{
     add_rule, add_to_folder, auto_file_meetings, auto_tags, create_folder, delete_folder,
-    delete_tag, ensure_built_in_folders, load_sidebar_order, organize_feed_items,
-    remove_from_folder, remove_rule, rename_folder, set_entity_rule, set_hidden, set_item_tags,
-    set_sidebar_order, undo_entity_rule, EntityRuleUndo, Item, SidebarSection, SidebarSortMode,
+    delete_tag, dismiss_filing_suggestion, dismiss_person_link, dismiss_rule_offer,
+    ensure_built_in_folders, load_sidebar_order, merge_companies, organize_feed_items_with_context,
+    remove_from_folder, remove_rule, rename_folder, rename_tag, set_entity_rule, set_hidden,
+    set_item_tags, set_sidebar_order, undo_entity_rule, EntityRuleUndo, Item, OrgGraphContext,
+    SidebarSection, SidebarSortMode,
 };
 use crate::paths::sanitize_filename_component;
+use crate::person_merges::{
+    dismiss_person_merge, merge_people, undo_merge_people, unmerge_person_alias,
+};
 use crate::ui::bridge::{opt_str, req_str, BridgeError};
 use crate::win32::icons::icon_data_url_for_app;
 use crate::win32::paste::{copy_to_clipboard, read_clipboard_text};
 use crate::win32::shell::{open_url, pick_open_files, reveal_in_explorer, FileDialogFilter};
+
+fn parse_str_array(
+    params: &Map<String, Value>,
+    key: &str,
+    required: bool,
+) -> Result<Vec<String>, BridgeError> {
+    let Some(val) = params.get(key) else {
+        return if required {
+            Err(BridgeError::new("Malformed parameters"))
+        } else {
+            Ok(Vec::new())
+        };
+    };
+    let Some(arr) = val.as_array() else {
+        return Err(BridgeError::new("Malformed parameters"));
+    };
+    Ok(arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(String::from)
+        .collect())
+}
 
 pub async fn handle(
     state: Arc<AppState>,
@@ -43,6 +73,7 @@ pub async fn handle(
             if state.store.delete_dictation(&id)? {
                 let _ = state.archive.delete_dictation(&id);
                 state.memory.remove_source(MemorySourceType::Dictation, &id);
+                state.refresh_has_any_dictation();
                 deleted = true;
             } else if state.store.delete_memo(&id)? {
                 let _ = state.archive.delete_memo(&id);
@@ -50,6 +81,9 @@ pub async fn handle(
                 deleted = true;
             } else if state.store.delete_meeting(&id)? {
                 let _ = state.archive.delete_meeting(&id);
+                if let Ok(screens_dir) = state.paths.meeting_screens_session_dir(&id) {
+                    let _ = std::fs::remove_dir_all(screens_dir);
+                }
                 state.memory.remove_source(MemorySourceType::Meeting, &id);
                 deleted = true;
             }
@@ -336,6 +370,7 @@ pub async fn handle(
                 order_vec.as_deref(),
             )
             .map_err(|e| BridgeError::new(e.to_string()))?;
+            state.person_merges.invalidate_undo_snapshots();
             state.push("feed.changed", Value::Null);
             Ok(json!({
                 "ok": true,
@@ -360,6 +395,7 @@ pub async fn handle(
                 .collect();
             let updated = set_hidden(&state.store, section, &keys, hidden)
                 .map_err(|e| BridgeError::new(e.to_string()))?;
+            state.person_merges.invalidate_undo_snapshots();
             state.push("feed.changed", Value::Null);
             Ok(json!({
                 "ok": true,
@@ -387,15 +423,113 @@ pub async fn handle(
             };
             let _ = set_hidden(&state.store, section, &[key], hidden)
                 .map_err(|e| BridgeError::new(e.to_string()))?;
+            state.person_merges.invalidate_undo_snapshots();
             state.push("feed.changed", Value::Null);
             Ok(json!({ "ok": true }))
         }
-        "org.renameTag"
-        | "org.mergeCompanies"
-        | "org.setSelf"
-        | "org.dismissFilingSuggestion"
-        | "org.dismissRuleOffer"
-        | "org.dismissPersonLink" => {
+        "org.mergePeople" => {
+            let primary_key = req_str(params, "primaryKey")?;
+            let source_keys = parse_str_array(params, "sourceKeys", true)?;
+            let display_name = opt_str(params, "displayName");
+            let rejected_keys = parse_str_array(params, "rejectedKeys", false)?;
+            let res = merge_people(
+                &state,
+                &primary_key,
+                &source_keys,
+                display_name.as_deref(),
+                &rejected_keys,
+            )
+            .map_err(|e| BridgeError::new(e.to_string()))?;
+            state.push("feed.changed", Value::Null);
+            state.push(
+                "voice.enrollState",
+                serde_json::to_value(state.voice_status_dto()).unwrap_or(Value::Null),
+            );
+            Ok(res)
+        }
+        "org.undoMergePeople" => {
+            let undo_token = req_str(params, "undoToken")?;
+            let res = undo_merge_people(&state, &undo_token)
+                .map_err(|e| BridgeError::new(e.to_string()))?;
+            if res.get("restored").and_then(Value::as_bool) == Some(true) {
+                state.push("feed.changed", Value::Null);
+                state.push(
+                    "voice.enrollState",
+                    serde_json::to_value(state.voice_status_dto()).unwrap_or(Value::Null),
+                );
+            }
+            Ok(res)
+        }
+        "org.unmergePersonAlias" => {
+            let primary_key = req_str(params, "primaryKey")?;
+            let alias_key = req_str(params, "aliasKey")?;
+            let res = unmerge_person_alias(&state, &primary_key, &alias_key)
+                .map_err(|e| BridgeError::new(e.to_string()))?;
+            if res.get("changed").and_then(Value::as_bool) == Some(true) {
+                state.push("feed.changed", Value::Null);
+                state.push(
+                    "voice.enrollState",
+                    serde_json::to_value(state.voice_status_dto()).unwrap_or(Value::Null),
+                );
+            }
+            Ok(res)
+        }
+        "org.dismissPersonMerge" => {
+            let keys = parse_str_array(params, "keys", true)?;
+            let res =
+                dismiss_person_merge(&state, &keys).map_err(|e| BridgeError::new(e.to_string()))?;
+            state.push("feed.changed", Value::Null);
+            Ok(res)
+        }
+        "org.renameTag" => {
+            let old_name = req_str(params, "oldName")?;
+            let new_name = req_str(params, "newName")?;
+            rename_tag(&state.store, &old_name, &new_name)
+                .map_err(|e| BridgeError::new(e.to_string()))?;
+            state.push("feed.changed", Value::Null);
+            Ok(json!({ "ok": true }))
+        }
+        "org.mergeCompanies" => {
+            let from_id = req_str(params, "fromId")?;
+            let into_id = req_str(params, "intoId")?;
+            merge_companies(&state.store, &from_id, &into_id)
+                .map_err(|e| BridgeError::new(e.to_string()))?;
+            state.person_merges.invalidate_undo_snapshots();
+            state.push("feed.changed", Value::Null);
+            Ok(json!({ "ok": true }))
+        }
+        "org.setSelf" => {
+            let email = req_str(params, "email")?;
+            let is_self = params
+                .get("isSelf")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            state.settings.update(|s| {
+                s.set_self_email(&email, is_self);
+            })?;
+            state.push("feed.changed", Value::Null);
+            Ok(json!({ "ok": true }))
+        }
+        "org.dismissFilingSuggestion" => {
+            let meeting_id = req_str(params, "meetingId")?;
+            dismiss_filing_suggestion(&state.store, &meeting_id)
+                .map_err(|e| BridgeError::new(e.to_string()))?;
+            state.push("feed.changed", Value::Null);
+            Ok(json!({ "ok": true }))
+        }
+        "org.dismissRuleOffer" => {
+            let company_id = req_str(params, "companyId")?;
+            dismiss_rule_offer(&state.store, &company_id)
+                .map_err(|e| BridgeError::new(e.to_string()))?;
+            state.push("feed.changed", Value::Null);
+            Ok(json!({ "ok": true }))
+        }
+        "org.dismissPersonLink" => {
+            let company_id = req_str(params, "companyId")?;
+            let email = req_str(params, "email")?;
+            dismiss_person_link(&state.store, &company_id, &email)
+                .map_err(|e| BridgeError::new(e.to_string()))?;
+            state.person_merges.invalidate_undo_snapshots();
             state.push("feed.changed", Value::Null);
             Ok(json!({ "ok": true }))
         }
@@ -423,13 +557,17 @@ pub async fn handle(
             let value = req_str(params, "value")?;
             let rule = add_rule(&state.store, &folder_id, &kind, &value)
                 .map_err(|e| BridgeError::new(e.to_string()))?;
+            state.person_merges.invalidate_undo_snapshots();
             state.push("feed.changed", Value::Null);
             Ok(json!({ "ok": true, "folderId": rule.folder_id, "ruleId": rule.id }))
         }
         "org.removeRule" => {
             let rule_id = req_str(params, "ruleId")?;
-            let _ = remove_rule(&state.store, &rule_id)
+            let removed = remove_rule(&state.store, &rule_id)
                 .map_err(|e| BridgeError::new(e.to_string()))?;
+            if removed {
+                state.person_merges.invalidate_undo_snapshots();
+            }
             state.push("feed.changed", Value::Null);
             Ok(json!({ "ok": true }))
         }
@@ -454,6 +592,7 @@ pub async fn handle(
             )
             .map_err(|e| BridgeError::new(e.to_string()))?;
             if outcome.changed {
+                state.person_merges.invalidate_undo_snapshots();
                 state.push("feed.changed", Value::Null);
             }
             let mut body = json!({
@@ -476,6 +615,7 @@ pub async fn handle(
             let outcome =
                 undo_entity_rule(&state.store, &undo).map_err(|e| BridgeError::new(e.to_string()))?;
             if outcome.changed {
+                state.person_merges.invalidate_undo_snapshots();
                 state.push("feed.changed", Value::Null);
             }
             Ok(json!({
@@ -488,9 +628,10 @@ pub async fn handle(
         | "org.addCompanyDomain"
         | "org.removeCompanyDomain"
         | "org.undoCompanyLink" => {
-            let company_id = opt_str(params, "companyId");
-            state.push("feed.changed", Value::Null);
-            Ok(json!({ "ok": true, "companyId": company_id, "changed": false, "undo": Value::Null }))
+            // Say so instead of reporting a change that was never saved.
+            Err(BridgeError::new(
+                "Changing who or what belongs to a company isn\u{2019}t available on Windows yet.",
+            ))
         }
         "icons.native" => {
             let bids: Vec<String> = params
@@ -512,6 +653,7 @@ pub async fn handle(
             Ok(Value::Object(map))
         }
         "icons.domains" => Ok(json!({})),
+        "icons.people" => Ok(json!({})),
         "window.drag" => {
             state.emit_host(HostEvent::DragWindow(surface));
             Ok(json!({ "ok": true }))
@@ -525,10 +667,14 @@ pub async fn handle(
             let next_gen = state.bump_generation();
             state.emit_host(HostEvent::SyncGeneration(next_gen));
             state.store.clear_all()?;
+            state.has_any_dictation.store(false, Ordering::Relaxed);
             state.archive.clear_all()?;
+            let _ = std::fs::remove_dir_all(&state.paths.meeting_screens_dir);
+            let _ = std::fs::create_dir_all(&state.paths.meeting_screens_dir);
             state.memory.clear_for_workspace_wipe()?;
             let _ = state.voice_enrollment.clear_voiceprints();
             let _ = state.voice_enrollment.delete_self_profile();
+            state.person_merges.invalidate_undo_snapshots();
             let _ = ensure_built_in_folders(&state.store);
             state.push("feed.changed", Value::Null);
             state.push(
@@ -742,6 +888,8 @@ pub fn build_feed_items(state: &AppState) -> Result<Vec<Item>, BridgeError> {
             notes_preview: None,
             has_notes: false,
             has_transcript: false,
+            calendar_event_id: None,
+            can_continue: None,
             reply_text,
             command_steps,
         });
@@ -768,6 +916,8 @@ pub fn build_feed_items(state: &AppState) -> Result<Vec<Item>, BridgeError> {
             notes_preview: None,
             has_notes: false,
             has_transcript: false,
+            calendar_event_id: None,
+            can_continue: None,
             reply_text: None,
             command_steps: None,
         });
@@ -803,6 +953,7 @@ pub fn build_feed_items(state: &AppState) -> Result<Vec<Item>, BridgeError> {
         if let Some(fid) = mtg.folder_id {
             folder_ids.push(fid);
         }
+        let can_continue = mtg.active_jsonl_path.is_none();
         items.push(Item {
             id: mtg.id,
             kind: "meeting".to_string(),
@@ -824,6 +975,8 @@ pub fn build_feed_items(state: &AppState) -> Result<Vec<Item>, BridgeError> {
             notes_preview,
             has_notes,
             has_transcript,
+            calendar_event_id: mtg.calendar_event_id,
+            can_continue: Some(can_continue),
             reply_text: None,
             command_steps: None,
         });
@@ -847,9 +1000,11 @@ pub fn home_snapshot(state: &AppState) -> Result<Value, BridgeError> {
         .map_err(|e| BridgeError::new(e.to_string()))?;
     let sidebar_order =
         load_sidebar_order(&state.store).map_err(|e| BridgeError::new(e.to_string()))?;
+    let org_ctx =
+        OrgGraphContext::load_from_store(&state.store).map_err(|e| BridgeError::new(e.to_string()))?;
 
     let mut items = build_feed_items(state)?;
-    let org = organize_feed_items(
+    let org = organize_feed_items_with_context(
         &mut items,
         &folders,
         &rules,
@@ -858,6 +1013,7 @@ pub fn home_snapshot(state: &AppState) -> Result<Value, BridgeError> {
         sidebar_order,
         24,
         None,
+        &org_ctx,
     );
 
     let today_local = Local::now().format("%Y-%m-%d").to_string();
@@ -900,15 +1056,7 @@ pub fn home_snapshot(state: &AppState) -> Result<Value, BridgeError> {
         Err(_) => (false, None, None, None),
     };
 
-    let _unused: HashMap<String, String> = HashMap::new();
-    let _unused_set: HashSet<String> = HashSet::new();
-    let self_emails: Vec<String> = s
-        .user_email
-        .as_deref()
-        .map(str::trim)
-        .filter(|e| !e.is_empty())
-        .map(|e| vec![e.to_lowercase()])
-        .unwrap_or_default();
+    let self_emails = s.effective_self_emails();
 
     Ok(json!({
         "firstName": first_name,
@@ -939,245 +1087,6 @@ pub fn home_snapshot(state: &AppState) -> Result<Value, BridgeError> {
     }))
 }
 
-fn sanitize_url_for_diagnostics(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let Ok(parsed) = url::Url::parse(trimmed) else {
-        return "[INVALID_URL]".to_string();
-    };
-    let scheme = parsed.scheme();
-    let host = parsed.host_str().unwrap_or("");
-    if host.is_empty() {
-        return format!("{scheme}://[REDACTED]");
-    }
-    match parsed.port() {
-        Some(p) => format!("{scheme}://{host}:{p}/[REDACTED]"),
-        None => format!("{scheme}://{host}/[REDACTED]"),
-    }
-}
-
-const BUILTIN_SCRUB_KEYS: &[&str] = &[
-    "commandwebhooksecret",
-    "command_webhook_secret",
-    "x-resonant-signature",
-    "webhook_secret",
-    "webhooksecret",
-    "refresh_token",
-    "refreshtoken",
-    "access_token",
-    "accesstoken",
-    "authorization",
-    "set-cookie",
-    "x-api-key",
-    "id_token",
-    "idtoken",
-    "password",
-    "api_key",
-    "apikey",
-    "secret",
-    "cookie",
-    "token",
-];
-
-#[cfg(test)]
-fn sanitize_log_text(raw: &str) -> String {
-    sanitize_log_text_with_extra_keys(raw, &[])
-}
-
-fn sanitize_log_text_with_extra_keys(raw: &str, extra_keys: &[String]) -> String {
-    const REDACTED: &str = "[REDACTED]";
-    let mut keys: Vec<String> = BUILTIN_SCRUB_KEYS.iter().map(|s| (*s).to_string()).collect();
-    for raw_k in extra_keys {
-        let lower = raw_k.trim().to_ascii_lowercase();
-        if !lower.is_empty() && !keys.iter().any(|existing| existing == &lower) {
-            keys.push(lower);
-        }
-    }
-    keys.sort_by(|a, b| b.len().cmp(&a.len()));
-
-    let mut out = String::with_capacity(raw.len());
-    for line in raw.lines() {
-        let mut s = line.to_string();
-
-        // 1. Scrub all HTTP(S) URLs to scheme://host(:port)/[REDACTED].
-        let mut cursor = 0;
-        while cursor < s.len() {
-            let lower = s[cursor..].to_ascii_lowercase();
-            let next_http = lower.find("http://");
-            let next_https = lower.find("https://");
-            let rel = match (next_http, next_https) {
-                (Some(a), Some(b)) => a.min(b),
-                (Some(a), None) => a,
-                (None, Some(b)) => b,
-                (None, None) => break,
-            };
-            let start = cursor + rel;
-            let end = s[start..]
-                .find(|c: char| {
-                    c.is_whitespace()
-                        || matches!(c, '"' | '\'' | ')' | ']' | '}' | '<' | '>' | ',' | ';')
-                })
-                .map(|r| start + r)
-                .unwrap_or(s.len());
-            let clean_url = sanitize_url_for_diagnostics(&s[start..end]);
-            s.replace_range(start..end, &clean_url);
-            cursor = start + clean_url.len();
-        }
-
-        // 2. Scrub query parameters, headers, key=value pairs, and quoted JSON secret fields.
-        for key in &keys {
-            let key = key.as_str();
-            let mut cursor = 0;
-            while cursor < s.len() {
-                let lower = s[cursor..].to_ascii_lowercase();
-                let Some(rel) = lower.find(key) else {
-                    break;
-                };
-                let key_start = cursor + rel;
-                let key_end = key_start + key.len();
-                let prev_ok = key_start == 0
-                    || !s.as_bytes()[key_start - 1].is_ascii_alphanumeric()
-                        && s.as_bytes()[key_start - 1] != b'_';
-                if !prev_ok {
-                    cursor = key_end;
-                    continue;
-                }
-                let mut pos = key_end;
-                let bytes = s.as_bytes();
-                if matches!(bytes.get(pos), Some(b'"' | b'\'')) {
-                    pos += 1;
-                }
-                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-                    pos += 1;
-                }
-                if !matches!(bytes.get(pos), Some(b'=' | b':')) {
-                    cursor = key_end;
-                    continue;
-                }
-                pos += 1;
-                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-                    pos += 1;
-                }
-                let quote = match bytes.get(pos).copied() {
-                    Some(b'"') => Some(b'"'),
-                    Some(b'\'') => Some(b'\''),
-                    _ => None,
-                };
-                if let Some(q) = quote {
-                    let val_start = pos + 1;
-                    let mut idx = val_start;
-                    let b = s.as_bytes();
-                    while idx < b.len() {
-                        if b[idx] == b'\\' && idx + 1 < b.len() {
-                            idx += 2;
-                            continue;
-                        }
-                        if b[idx] == q {
-                            break;
-                        }
-                        idx += 1;
-                    }
-                    let val_end = idx;
-                    if val_end > val_start {
-                        s.replace_range(val_start..val_end, REDACTED);
-                        cursor = val_start + REDACTED.len();
-                    } else {
-                        cursor = val_start;
-                    }
-                } else {
-                    let val_start = pos;
-                    let is_cookie_header = key == "cookie" || key == "set-cookie";
-                    let val_end = if is_cookie_header {
-                        s.len()
-                    } else {
-                        s[val_start..]
-                            .find(|c: char| {
-                                c.is_whitespace()
-                                    || matches!(c, '&' | ',' | '}' | ']' | ';' | '"' | '\'')
-                            })
-                            .map(|r| val_start + r)
-                            .unwrap_or(s.len())
-                    };
-                    if val_end > val_start {
-                        // Preserve auth scheme label while redacting credential payload.
-                        let slice_lower = s[val_start..val_end].to_ascii_lowercase();
-                        if !is_cookie_header
-                            && (slice_lower == "bearer" || slice_lower == "basic")
-                            && val_end < s.len()
-                        {
-                            let mut cred_start = val_end;
-                            while cred_start < s.len()
-                                && s.as_bytes()[cred_start].is_ascii_whitespace()
-                            {
-                                cred_start += 1;
-                            }
-                            let cred_end = s[cred_start..]
-                                .find(|c: char| {
-                                    c.is_whitespace()
-                                        || matches!(c, '&' | ',' | '}' | ']' | ';' | '"' | '\'')
-                                })
-                                .map(|r| cred_start + r)
-                                .unwrap_or(s.len());
-                            if cred_end > cred_start {
-                                s.replace_range(cred_start..cred_end, REDACTED);
-                                cursor = cred_start + REDACTED.len();
-                                continue;
-                            }
-                        }
-                        s.replace_range(val_start..val_end, REDACTED);
-                        cursor = val_start + REDACTED.len();
-                    } else {
-                        cursor = key_end;
-                    }
-                }
-            }
-        }
-
-        // 3. Scrub standalone secret prefixes and JWTs anywhere in free text.
-        for prefix in ["sk-ant-", "sk-or-", "sk-", "bearer ", "ghp_", "gho_", "eyj"] {
-            let mut cursor = 0;
-            while cursor < s.len() {
-                let lower = s[cursor..].to_ascii_lowercase();
-                let Some(rel) = lower.find(prefix) else {
-                    break;
-                };
-                let match_start = cursor + rel;
-                let start = if prefix == "bearer " || prefix == "eyj" {
-                    if prefix == "eyj" {
-                        match_start
-                    } else {
-                        match_start + prefix.len()
-                    }
-                } else {
-                    match_start + prefix.len()
-                };
-                if s[start..].starts_with(REDACTED) {
-                    cursor = start + REDACTED.len();
-                    continue;
-                }
-                let end = s[start..]
-                    .find(|c: char| {
-                        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '&' | '}' | ']' | ';')
-                    })
-                    .map(|r| start + r)
-                    .unwrap_or(s.len());
-                if end > start {
-                    s.replace_range(start..end, REDACTED);
-                    cursor = start + REDACTED.len();
-                } else {
-                    cursor = start.max(cursor + 1);
-                }
-            }
-        }
-
-        out.push_str(&s);
-        out.push('\n');
-    }
-    out
-}
-
 fn export_diagnostics_zip(state: &AppState) -> Result<PathBuf, BridgeError> {
     std::fs::create_dir_all(&state.paths.logs_dir)
         .map_err(|e| BridgeError::new(e.to_string()))?;
@@ -1194,10 +1103,7 @@ fn export_diagnostics_zip(state: &AppState) -> Result<PathBuf, BridgeError> {
     let ps = state.settings.snapshot();
     let s = state.full_settings_dto();
     let has_webhook_secret = !s.meeting_webhook_secret.is_empty();
-    let posthog_id = state
-        .analytics
-        .distinct_id()
-        .unwrap_or_else(|| "off".to_string());
+    let posthog_id = diagnostic_posthog_id(state, &ps);
     let sanitized_settings = json!({
         "platform": "windows",
         "hipaaMode": s.hipaa_mode,
@@ -1252,29 +1158,12 @@ fn export_diagnostics_zip(state: &AppState) -> Result<PathBuf, BridgeError> {
     zip.write_all(&summary_json)
         .map_err(|e| BridgeError::new(e.to_string()))?;
 
-    let mut extra_scrub_keys: Vec<String> = Vec::new();
-    for wh in &ps.ai_command_webhooks {
-        if let Some(ref auth_hdr) = wh.auth_header_name {
-            extra_scrub_keys.push(auth_hdr.clone());
-        }
-        extra_scrub_keys.extend(wh.extra_header_names.iter().cloned());
-    }
-
-    if let Ok(entries) = std::fs::read_dir(&state.paths.logs_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("log")) {
-                if let (Some(fname), Ok(raw)) = (
-                    p.file_name().and_then(|n| n.to_str()),
-                    std::fs::read_to_string(&p),
-                ) {
-                    let clean = sanitize_log_text_with_extra_keys(&raw, &extra_scrub_keys);
-                    let _ = zip.start_file(format!("logs/{fname}"), opts);
-                    let _ = zip.write_all(clean.as_bytes());
-                }
-            }
-        }
-    }
+    let (report_filename, report_body) = build_support_diagnostic_report(state, Utc::now());
+    let entry_name = format!("logs/{report_filename}");
+    zip.start_file(&entry_name, opts)
+        .map_err(|e| BridgeError::new(e.to_string()))?;
+    zip.write_all(report_body.as_bytes())
+        .map_err(|e| BridgeError::new(e.to_string()))?;
 
     zip.finish().map_err(|e| BridgeError::new(e.to_string()))?;
     Ok(out_path)
@@ -1283,6 +1172,7 @@ fn export_diagnostics_zip(state: &AppState) -> Result<PathBuf, BridgeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diagnostics::{sanitize_log_text, sanitize_log_text_with_extra_keys};
 
     #[test]
     fn diagnostics_scrubs_webhook_urls_and_log_tokens() {
@@ -1322,5 +1212,105 @@ mod tests {
         assert!(!custom_scrubbed.contains("my-super-secret-value"));
         assert!(!custom_scrubbed.contains("hdr-999"));
         assert!(custom_scrubbed.contains("ok=true"));
+    }
+
+    #[test]
+    fn org_merge_and_gap3_rpc_handlers_persist_end_to_end() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = rt.block_on(async {
+            AppState::new(
+                crate::paths::AppPaths::from_root(tmp.path()),
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap()
+        });
+
+        state
+            .store
+            .insert_memo(&crate::db::MemoRecord {
+                id: "memo-1".into(),
+                title: "M".into(),
+                text: "hello".into(),
+                created_at: "2026-12-01T10:00:00Z".into(),
+                duration_seconds: 1.0,
+                word_count: 1,
+                audio_path: None,
+                tags: vec!["OldTag".into()],
+            })
+            .unwrap();
+
+        rt.block_on(async {
+            let merge_p = serde_json::from_value::<Map<String, Value>>(json!({
+                "primaryKey": "alice@acme.com",
+                "sourceKeys": ["alice@personal.com"],
+                "displayName": "Alice A"
+            }))
+            .unwrap();
+            let merged = handle(Arc::clone(&state), Surface::Main, "org.mergePeople", &merge_p)
+                .await
+                .unwrap();
+            assert_eq!(merged["ok"], json!(true));
+            let token = merged["undoToken"].as_str().unwrap().to_string();
+
+            let rename_p = serde_json::from_value::<Map<String, Value>>(json!({
+                "oldName": "OldTag",
+                "newName": "NewTag"
+            }))
+            .unwrap();
+            let renamed = handle(Arc::clone(&state), Surface::Main, "org.renameTag", &rename_p)
+                .await
+                .unwrap();
+            assert_eq!(renamed["ok"], json!(true));
+            assert_eq!(state.store.list_memos(None).unwrap()[0].tags, vec!["NewTag"]);
+
+            let co_p = serde_json::from_value::<Map<String, Value>>(json!({
+                "fromId": "co_dom_sub.io",
+                "intoId": "co_dom_acme.com"
+            }))
+            .unwrap();
+            let co_res = handle(Arc::clone(&state), Surface::Main, "org.mergeCompanies", &co_p)
+                .await
+                .unwrap();
+            assert_eq!(co_res["ok"], json!(true));
+            assert_eq!(state.store.list_company_profiles().unwrap().len(), 1);
+
+            let dismiss_f = serde_json::from_value::<Map<String, Value>>(json!({
+                "meetingId": "mtg-1"
+            }))
+            .unwrap();
+            assert_eq!(
+                handle(
+                    Arc::clone(&state),
+                    Surface::Main,
+                    "org.dismissFilingSuggestion",
+                    &dismiss_f
+                )
+                .await
+                .unwrap()["ok"],
+                json!(true)
+            );
+            assert!(
+                state
+                    .store
+                    .list_dismissed_filing_suggestions()
+                    .unwrap()
+                    .contains("mtg-1")
+            );
+
+            // Undo was invalidated by org.mergeCompanies (returns restored: false safely without corrupting).
+            let undo_p =
+                serde_json::from_value::<Map<String, Value>>(json!({ "undoToken": token }))
+                    .unwrap();
+            let undo_res =
+                handle(Arc::clone(&state), Surface::Main, "org.undoMergePeople", &undo_p)
+                    .await
+                    .unwrap();
+            assert_eq!(undo_res["restored"], json!(false));
+            assert_eq!(state.store.list_person_profiles().unwrap().len(), 1);
+        });
     }
 }

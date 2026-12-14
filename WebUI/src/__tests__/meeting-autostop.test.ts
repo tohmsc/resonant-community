@@ -22,12 +22,16 @@ function liveMeeting(overrides: Partial<LiveMeeting> = {}): LiveMeeting {
 describe("autoStopHeadline and autoStopLeft", () => {
   it("formats reason-aware headlines across macOS and Windows stop reasons", () => {
     expect(autoStopHeadline(liveMeeting({ autoStopReason: "tracked_app_audio_ended", appName: "Zoom" }))).toBe("Zoom audio ended");
+    expect(autoStopHeadline(liveMeeting({ autoStopReason: "tracked_app_audio_ended_farewell", appName: "Zoom" }))).toBe("Zoom audio ended");
     expect(autoStopHeadline(liveMeeting({ autoStopReason: "tracked_app_audio_ended", appName: null }))).toBe("Call audio ended");
+    expect(autoStopHeadline(liveMeeting({ autoStopReason: "alone_in_call", appName: "Google Meet" }))).toBe("Everyone else left");
     expect(autoStopHeadline(liveMeeting({ autoStopReason: "continuous_silence" }))).toBe("No speech for 15m");
     expect(autoStopHeadline(liveMeeting({ autoStopReason: "extended_silence" }))).toBe("No speech for 15m");
     expect(autoStopHeadline(liveMeeting({ autoStopReason: "calendar_inactivity" }))).toBe("Meeting time ended");
     expect(autoStopHeadline(liveMeeting({ autoStopReason: "strong_lifecycle_end", appName: "Google Meet" }))).toBe("Google Meet ended");
+    expect(autoStopHeadline(liveMeeting({ autoStopReason: "strong_lifecycle_end_farewell", appName: "Google Meet" }))).toBe("Google Meet ended");
     expect(autoStopHeadline(liveMeeting({ autoStopReason: "window_gone", appName: "Microsoft Teams" }))).toBe("Microsoft Teams ended");
+    expect(autoStopHeadline(liveMeeting({ autoStopReason: "window_gone_farewell", appName: "Microsoft Teams" }))).toBe("Microsoft Teams ended");
     expect(autoStopHeadline(liveMeeting({ autoStopReason: null }))).toBe("Call ended");
   });
 

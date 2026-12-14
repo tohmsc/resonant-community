@@ -2,7 +2,18 @@ import type { ReactNode } from "react";
 import type { FullSettings } from "../bridge";
 import { Icons } from "./Icons";
 import { SettingsRow, SettingsSection } from "./SettingsLayout";
-import { languageLabel, normalizeLanguage, normalizePrimedLanguages } from "../modelRecommend";
+import {
+  effectiveTargetLanguages,
+  languageCoverage,
+  languageLabel,
+  normalizeLanguage,
+  normalizePrimedLanguages,
+  type SpeechModelLike,
+} from "../modelRecommend";
+import { MakerLogo } from "./MakerLogo";
+import { LanguageChips, sortLanguagesForDisplay } from "./LanguageChips";
+
+export { LanguageChips, sortLanguagesForDisplay } from "./LanguageChips";
 import { byPlatform, modShortcut } from "../platform";
 
 // Settings › Dictation and Settings › Speech Models › Languages.
@@ -44,10 +55,12 @@ export type LanguagePatch = { transcriptionLanguage?: string; primedLanguages?: 
 export function primedLanguagesPatch(s: LangSettings | null, next: readonly string[]): LanguagePatch {
   const before = normalizePrimedLanguages(s?.primedLanguages);
   const primed = normalizePrimedLanguages(next);
-  const active = (s?.transcriptionLanguage ?? "auto").trim().toLowerCase() || "auto";
+  const activeBase = normalizeLanguage(s?.transcriptionLanguage);
+  const beforeBases = before.map((c) => normalizeLanguage(c));
+  const primedBases = primed.map((c) => normalizeLanguage(c));
   const patch: LanguagePatch = { primedLanguages: primed };
-  if (active !== "auto" && before.includes(active) && !primed.includes(active)) {
-    const slot = before.indexOf(active);
+  if (activeBase !== "auto" && beforeBases.includes(activeBase) && !primedBases.includes(activeBase)) {
+    const slot = beforeBases.indexOf(activeBase);
     const follow = primed[slot] ?? primed[0];
     if (follow) patch.transcriptionLanguage = follow;
   }
@@ -56,11 +69,42 @@ export function primedLanguagesPatch(s: LangSettings | null, next: readonly stri
 
 /** The one-click choices: Auto, the primed languages, and the current language if it isn't primed. */
 export function nextDictationChoices(s: LangSettings | null): string[] {
-  const primed = normalizePrimedLanguages(s?.primedLanguages);
-  const active = (s?.transcriptionLanguage ?? "auto").trim().toLowerCase() || "auto";
-  const out = ["auto", ...primed];
-  if (!out.includes(active)) out.push(active);
+  const seen = new Set<string>(["auto"]);
+  const out = ["auto"];
+  for (const raw of [...normalizePrimedLanguages(s?.primedLanguages), s?.transcriptionLanguage ?? "auto"]) {
+    const c = raw.trim().toLowerCase();
+    const base = normalizeLanguage(c);
+    if (!c || seen.has(base)) continue;
+    seen.add(base);
+    out.push(c);
+  }
   return out;
+}
+
+/** "Nemotron Unified (Beta)" → "Nemotron Unified". */
+const modelShortName = (m: Pick<SpeechModelLike, "displayName">) => m.displayName.replace(/\s*\(beta\)\s*$/i, "");
+
+/** How a picker splits its menu: the model's languages first, the rest after. */
+type OptionGrouping = { supported: ReadonlySet<string>; label: string } | null;
+
+function optionGrouping(model: SpeechModelLike | null | undefined): OptionGrouping {
+  const supported = new Set(sortLanguagesForDisplay(model?.supportedLanguages ?? []));
+  if (!model || supported.size === 0) return null;
+  return { supported, label: `Supported by ${modelShortName(model)}` };
+}
+
+/** A picker's language options, in two groups when the menu holds both kinds. */
+function LanguageOptions({ codes, grouping }: { codes: readonly string[]; grouping: OptionGrouping }) {
+  const option = (c: string) => <option key={c} value={c}>{languageLabel(c)}</option>;
+  const fits = grouping ? codes.filter((c) => grouping.supported.has(c)) : [];
+  const rest = grouping ? codes.filter((c) => !grouping.supported.has(c)) : [];
+  if (!grouping || fits.length === 0 || rest.length === 0) return <>{codes.map(option)}</>;
+  return (
+    <>
+      <optgroup label={grouping.label}>{fits.map(option)}</optgroup>
+      <optgroup label="Other languages">{rest.map(option)}</optgroup>
+    </>
+  );
 }
 
 function LanguageSelect({
@@ -70,6 +114,7 @@ function LanguageSelect({
   exclude,
   disabled,
   noneLabel,
+  grouping = null,
   onChange,
 }: {
   label: string;
@@ -78,29 +123,142 @@ function LanguageSelect({
   exclude?: string;
   disabled?: boolean;
   noneLabel: string;
+  grouping?: OptionGrouping;
   onChange: (code: string) => void;
 }) {
   const normalizedValue = value ? normalizeLanguage(value) : "";
   const selectedValue = normalizedValue === "auto" ? "" : normalizedValue;
   const normalizedExclude = exclude ? normalizeLanguage(exclude) : undefined;
   const codes: string[] = options.filter((c) => c !== normalizedExclude);
-  if (selectedValue && !codes.includes(selectedValue)) codes.unshift(selectedValue);
+  const custom = selectedValue && !codes.includes(selectedValue) ? selectedValue : null;
   return (
     <span className="set-select-wrap">
       <select className="set-select" aria-label={label} disabled={disabled} value={selectedValue} onChange={(e) => onChange(e.target.value)}>
         <option value="">{noneLabel}</option>
-        {codes.map((c) => <option key={c} value={c}>{languageLabel(c)}</option>)}
+        {custom && <option value={custom}>{languageLabel(custom)}</option>}
+        <LanguageOptions codes={codes} grouping={grouping} />
       </select>
       <span className="set-select-chev" aria-hidden="true"><Icons.chevDown /></span>
     </span>
   );
 }
 
-/** The Languages section: the next dictation's language, and the two primed languages. */
+/** "Your languages are filled in." when any of them is in the model's list. */
+function activeModelNote(codes: readonly string[], targets: readonly string[]): string {
+  const known = new Set(sortLanguagesForDisplay(codes));
+  return targets.some((t) => known.has(normalizeLanguage(t)))
+    ? "The dictation model in use. Your languages are filled in."
+    : "The dictation model in use.";
+}
+
+/** Inside the Languages card: the dictation model in use and every language it understands. */
+export function ActiveModelLanguages({
+  model,
+  targets,
+  onOpenSpeechModels,
+}: {
+  model: SpeechModelLike;
+  targets: readonly string[];
+  onOpenSpeechModels?: () => void;
+}) {
+  const coverage = languageCoverage(model);
+  if (!coverage) return null;
+  const name = modelShortName(model);
+  const codes = model.supportedLanguages ?? [];
+  const multi = sortLanguagesForDisplay(codes).length > 1;
+  return (
+    <div className="lp-model set-flush">
+      <div className="lp-model-h">
+        <MakerLogo model={model} />
+        <div className="lp-model-w">
+          <b>{name}<span className="lp-model-cov"> · {coverage}</span></b>
+          <small>{multi ? activeModelNote(codes, targets) : "The dictation model in use."}</small>
+        </div>
+        {onOpenSpeechModels && (
+          <button type="button" className="btn g sm sm-link" onClick={onOpenSpeechModels}>
+            Change model<Icons.chev />
+          </button>
+        )}
+      </div>
+      {multi && <LanguageChips codes={codes} targets={targets} className="lp-langs" label={`Languages ${name} understands`} />}
+    </div>
+  );
+}
+
+/** "Primed" setup row: one-click next-dictation language, or the single picker when nothing is primed. */
+function NextDictationRow({
+  s,
+  languageCodes,
+  grouping,
+  onUpdate,
+}: {
+  s: LangSettings | null;
+  languageCodes: readonly string[];
+  grouping: OptionGrouping;
+  onUpdate: (patch: LanguagePatch) => void;
+}) {
+  const primed = normalizePrimedLanguages(s?.primedLanguages);
+  const active = normalizeLanguage(s?.transcriptionLanguage);
+  if (primed.length > 0) {
+    const quickHint = byPlatform(
+      `Switch here, from the menu bar, the pill, or ${modShortcut("K")}.`,
+      `Switch here, from the tray, or ${modShortcut("K")}.`,
+    );
+    return (
+      <SettingsRow title="Next dictation" description={quickHint} className="lp-next">
+        <div className="set-seg lp-seg" role="group" aria-label="Next dictation language">
+          {nextDictationChoices(s).map((code) => (
+            <button
+              key={code}
+              type="button"
+              className="set-seg-btn"
+              aria-pressed={active === normalizeLanguage(code)}
+              disabled={!s}
+              onClick={() => { if (active !== normalizeLanguage(code)) onUpdate({ transcriptionLanguage: code }); }}
+            >
+              {code === "auto" ? "Auto" : languageLabel(code)}
+            </button>
+          ))}
+        </div>
+      </SettingsRow>
+    );
+  }
+  const custom = !languageCodes.includes(active) && active !== "auto" ? active : null;
+  return (
+    <SettingsRow title="Dictation language" description="Auto-detect, or lock every dictation to one language.">
+      <span className="set-select-wrap">
+        <select
+          className="set-select"
+          aria-label="Dictation language"
+          disabled={!s}
+          value={active}
+          onChange={(e) => onUpdate({ transcriptionLanguage: e.target.value })}
+        >
+          <option value="auto">Auto-detect</option>
+          {custom && <option value={custom}>{languageLabel(custom)}</option>}
+          <LanguageOptions codes={languageCodes} grouping={grouping} />
+        </select>
+        <span className="set-select-chev" aria-hidden="true"><Icons.chevDown /></span>
+      </span>
+    </SettingsRow>
+  );
+}
+
+const secondaryDescription = (first: string, second: string) =>
+  second
+    ? `Slot 2 · switch to ${languageLabel(second)} before you speak it.`
+    : first
+      ? "Prime a second language you switch to, like German next to English."
+      : "Pick a primary language first.";
+
+/** The Languages section: the next dictation's language, the two primed languages,
+ *  and (when known) the dictation model in use with every language it understands. */
 export function LanguagePrimingSection({
   s,
   onUpdate,
   models,
+  activeModel,
+  onOpenSpeechModels,
   title = "Languages",
   description = "Prime up to two languages you switch between. Models and warnings then cover both.",
   warning,
@@ -110,6 +268,10 @@ export function LanguagePrimingSection({
   onUpdate: (patch: LanguagePatch) => void;
   /** Registered models whose `supportedLanguages` should also appear in the pickers. */
   models?: readonly ModelWithLanguages[] | null;
+  /** The dictation model in use: its languages show in the card and lead each picker. */
+  activeModel?: SpeechModelLike | null;
+  /** "Change model" next to the model in use. */
+  onOpenSpeechModels?: () => void;
   title?: string;
   description?: ReactNode;
   /** A mismatch between the model in use and these languages. */
@@ -118,14 +280,10 @@ export function LanguagePrimingSection({
   footer?: ReactNode;
 }) {
   const languageCodes = availableLanguageCodes(models);
+  const grouping = optionGrouping(activeModel);
   const primed = normalizePrimedLanguages(s?.primedLanguages);
-  const active = normalizeLanguage(s?.transcriptionLanguage);
   const [first = "", second = ""] = primed;
   const setPrimed = (next: string[]) => onUpdate(primedLanguagesPatch(s, next));
-  const quickHint = byPlatform(
-    `Switch here, from the menu bar, the pill, or ${modShortcut("K")}.`,
-    `Switch here, from the tray, or ${modShortcut("K")}.`,
-  );
 
   return (
     <SettingsSection
@@ -147,43 +305,7 @@ export function LanguagePrimingSection({
         ) : undefined
       }
     >
-      {primed.length > 0 ? (
-        <SettingsRow title="Next dictation" description={quickHint} className="lp-next">
-          <div className="set-seg lp-seg" role="group" aria-label="Next dictation language">
-            {nextDictationChoices(s).map((code) => (
-              <button
-                key={code}
-                type="button"
-                className="set-seg-btn"
-                aria-pressed={active === normalizeLanguage(code)}
-                disabled={!s}
-                onClick={() => { if (active !== normalizeLanguage(code)) onUpdate({ transcriptionLanguage: code }); }}
-              >
-                {code === "auto" ? "Auto" : languageLabel(code)}
-              </button>
-            ))}
-          </div>
-        </SettingsRow>
-      ) : (
-        <SettingsRow title="Dictation language" description="Auto-detect, or lock every dictation to one language.">
-          <span className="set-select-wrap">
-            <select
-              className="set-select"
-              aria-label="Dictation language"
-              disabled={!s}
-              value={active}
-              onChange={(e) => onUpdate({ transcriptionLanguage: e.target.value })}
-            >
-              <option value="auto">Auto-detect</option>
-              {!languageCodes.includes(active) && active !== "auto" && (
-                <option value={active}>{languageLabel(active)}</option>
-              )}
-              {languageCodes.map((c) => <option key={c} value={c}>{languageLabel(c)}</option>)}
-            </select>
-            <span className="set-select-chev" aria-hidden="true"><Icons.chevDown /></span>
-          </span>
-        </SettingsRow>
-      )}
+      <NextDictationRow s={s} languageCodes={languageCodes} grouping={grouping} onUpdate={onUpdate} />
 
       <SettingsRow
         title="Primary language"
@@ -196,20 +318,12 @@ export function LanguagePrimingSection({
           exclude={second || undefined}
           disabled={!s}
           noneLabel="None"
+          grouping={grouping}
           onChange={(code) => setPrimed(code ? [code, second] : second ? [second] : [])}
         />
       </SettingsRow>
 
-      <SettingsRow
-        title="Secondary language"
-        description={
-          second
-            ? `Slot 2 · switch to ${languageLabel(second)} before you speak it.`
-            : first
-              ? "Prime a second language you switch to, like German next to English."
-              : "Pick a primary language first."
-        }
-      >
+      <SettingsRow title="Secondary language" description={secondaryDescription(first, second)}>
         <LanguageSelect
           label="Secondary language"
           value={second}
@@ -217,10 +331,18 @@ export function LanguagePrimingSection({
           exclude={first || undefined}
           disabled={!s || !first}
           noneLabel={first ? "Add a language…" : "None"}
+          grouping={grouping}
           onChange={(code) => setPrimed(code ? [first, code] : [first])}
         />
       </SettingsRow>
 
+      {activeModel && (
+        <ActiveModelLanguages
+          model={activeModel}
+          targets={effectiveTargetLanguages(s?.transcriptionLanguage, s?.primedLanguages)}
+          onOpenSpeechModels={onOpenSpeechModels}
+        />
+      )}
       {warning && (
         <div className="set-warn lp-warn" role="status">
           <span className="mdl-tag mismatch">Mismatch</span>

@@ -106,11 +106,101 @@ pub struct DetectedMeetingApp {
     pub can_start_room_mode: bool,
 }
 
+const EXPLICIT_END_KEYWORDS: &[&str] = &[
+    "meeting ended",
+    "call ended",
+    "you left the meeting",
+    "you left the call",
+    "left the meeting",
+    "you've left the meeting",
+    "this meeting has ended",
+    "this call has ended",
+    "huddle ended",
+    "webinar has ended",
+    "you have left",
+    "return to home screen",
+    "you were removed from the meeting",
+];
+
+const ACTIVE_CALL_CONTROL_HINTS: &[&str] = &[
+    "mute",
+    "unmute",
+    "participants",
+    "share screen",
+    "screen share",
+    "recording",
+    "raise hand",
+    "leave call",
+    "end call",
+    "disconnect",
+    "deafen",
+    "present now",
+    "watch stream",
+    "leave huddle",
+];
+
+fn is_browser_process_or_title(lower_proc: &str, lower_title: &str) -> bool {
+    const BROWSER_HINTS: &[&str] = &[
+        "chrome",
+        "msedge",
+        "edge",
+        "firefox",
+        "brave",
+        "opera",
+        "vivaldi",
+        "arc",
+        "chromium",
+        "browser",
+    ];
+    BROWSER_HINTS.iter().any(|b| lower_proc.contains(b))
+        || lower_title.contains(" - google chrome")
+        || lower_title.contains(" - microsoft edge")
+        || lower_title.contains(" - mozilla firefox")
+        || lower_title.contains(" - brave")
+}
+
+fn has_active_call_controls_hint(lower_title: &str) -> bool {
+    ACTIVE_CALL_CONTROL_HINTS
+        .iter()
+        .any(|k| lower_title.contains(k))
+}
+
+fn has_explicit_end_signal(lower_title: &str) -> bool {
+    EXPLICIT_END_KEYWORDS
+        .iter()
+        .any(|k| lower_title.contains(k))
+}
+
+fn contains_google_meet_code(lower_title: &str) -> bool {
+    for part in lower_title.split(|c: char| !c.is_ascii_lowercase() && c != '-') {
+        let segs: Vec<&str> = part.split('-').collect();
+        if segs.len() == 3
+            && segs[0].len() == 3
+            && segs[1].len() == 4
+            && segs[2].len() == 3
+            && segs.iter().all(|s| s.chars().all(|c| c.is_ascii_lowercase()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn detect_meeting_from_window(process_or_title: &str, window_title: &str) -> Option<DetectedMeetingApp> {
     let lower_proc = process_or_title.to_ascii_lowercase();
     let lower_title = window_title.to_ascii_lowercase();
+    let is_browser = is_browser_process_or_title(&lower_proc, &lower_title);
+
+    // Browser tabs showing an explicit "meeting ended" / "you left" banner without live
+    // call controls must not be treated as an active call (PR #193).
+    if is_browser && !has_active_call_controls_hint(&lower_title) && has_explicit_end_signal(&lower_title) {
+        return None;
+    }
 
     if lower_proc.contains("zoom") || lower_title.contains("zoom meeting") || lower_title.contains("zoom workplace") {
+        if has_explicit_end_signal(&lower_title) && !has_active_call_controls_hint(&lower_title) {
+            return None;
+        }
         if lower_title.contains("zoom meeting")
             || lower_title.contains("webinar")
             || (lower_proc.contains("zoom") && lower_title.contains("meeting"))
@@ -136,6 +226,7 @@ pub fn detect_meeting_from_window(process_or_title: &str, window_title: &str) ->
             || lower_title.starts_with("assignments |")
             || lower_title.starts_with("teams and channels |");
         if !idle_teams_nav
+            && (!has_explicit_end_signal(&lower_title) || has_active_call_controls_hint(&lower_title))
             && (lower_title.contains("meeting")
                 || lower_title.contains("call")
                 || lower_title.contains("huddle")
@@ -151,14 +242,21 @@ pub fn detect_meeting_from_window(process_or_title: &str, window_title: &str) ->
         }
     }
 
-    if lower_title.contains("meet - ") || lower_title.contains("google meet") {
-        return Some(DetectedMeetingApp {
-            app_name: "Google Meet".to_string(),
-            window_title: window_title.to_string(),
-            process_hint: process_or_title.to_string(),
-            conferencing_url: extract_meeting_url(window_title, "meet.google.com"),
-            can_start_room_mode: false,
-        });
+    if lower_title.starts_with("meet - ") || lower_title.contains("google meet") {
+        // Reject bare Google Meet landing/home pages unless an active call title ("Meet - ...")
+        // or room slug (`xxx-yyyy-zzz`) is present.
+        let is_call_tab_title =
+            lower_title.starts_with("meet - ") || lower_title.contains(" | meet - ");
+        if is_call_tab_title || contains_google_meet_code(&lower_title) {
+            return Some(DetectedMeetingApp {
+                app_name: "Google Meet".to_string(),
+                window_title: window_title.to_string(),
+                process_hint: process_or_title.to_string(),
+                conferencing_url: extract_meeting_url(window_title, "meet.google.com"),
+                can_start_room_mode: false,
+            });
+        }
+        return None;
     }
 
     if lower_proc.contains("webex") || lower_title.contains("webex") {
@@ -192,6 +290,45 @@ pub fn detect_meeting_from_window(process_or_title: &str, window_title: &str) ->
     }
 
     None
+}
+
+/// Returns true when a detected meeting window title looks like a pre-join lobby
+/// or waiting room rather than an active live call.
+pub fn is_likely_lobby_title(window_title: &str) -> bool {
+    let lower = window_title.to_ascii_lowercase();
+    let active_cues = [
+        "leave call",
+        "end call",
+        "leave huddle",
+        "share screen",
+        "screen share",
+        "present now",
+        "raise hand",
+        "participants",
+        "call in progress",
+        "return to call",
+        "disconnect",
+    ];
+    if active_cues.iter().any(|cue| lower.contains(cue)) {
+        return false;
+    }
+    let lobby_cues = [
+        "ready to join",
+        "ask to join",
+        "join now",
+        "join a meeting",
+        "waiting for host",
+        "waiting for the host",
+        "waiting for the organizer",
+        "waiting room",
+        "choose your audio",
+        "pre-join",
+        "prejoin",
+        "| lobby",
+        "- lobby",
+        "(lobby)",
+    ];
+    lobby_cues.iter().any(|cue| lower.contains(cue))
 }
 
 fn extract_meeting_url(title: &str, domain: &str) -> Option<String> {
@@ -246,24 +383,88 @@ pub fn matches_tracked_process_exe(tracked_hint: &str, exe_name: &str) -> bool {
     false
 }
 
+fn any_pid_matches_with<F>(
+    pids: Option<&HashSet<u32>>,
+    process_hint: &str,
+    mut lookup: F,
+) -> Option<bool>
+where
+    F: FnMut(u32) -> Option<String>,
+{
+    if process_hint.trim().is_empty() {
+        return None;
+    }
+    pids.map(|set| {
+        set.iter().any(|&pid| {
+            lookup(pid).is_some_and(|exe| matches_tracked_process_exe(process_hint, &exe))
+        })
+    })
+}
+
+fn any_pid_matches(pids: Option<&HashSet<u32>>, process_hint: &str, now: Instant) -> Option<bool> {
+    any_pid_matches_with(pids, process_hint, |pid| cached_process_exe_name(pid, now))
+}
+
 /// Inspects active WASAPI capture (`eCapture`) and render (`eRender`) audio sessions to report
 /// whether the tracked meeting process currently holds a mic or audio output session.
 pub fn inspect_tracked_app_audio_activity(process_hint: &str) -> TrackedAppAudioActivity {
+    inspect_tracked_app_audio_and_endpoints(Some(process_hint), false).0
+}
+
+/// Inspects only active WASAPI capture (`eCapture`) sessions for a single tracked process hint.
+pub fn inspect_tracked_app_mic_activity(process_hint: &str) -> Option<bool> {
     if process_hint.trim().is_empty() {
-        return TrackedAppAudioActivity::default();
+        return None;
     }
-    let (capture_pids, render_pids) = crate::audio::cues::active_capture_and_render_pids();
+    let probe = crate::audio::cues::inspect_audio_sessions_and_endpoints(true, false, false);
+    any_pid_matches(probe.capture_pids.as_ref(), process_hint, Instant::now())
+}
+
+/// Inspects active WASAPI capture (`eCapture`) sessions once and checks both `hint_a` and `hint_b`.
+pub fn inspect_two_apps_mic_activity(
+    hint_a: &str,
+    hint_b: Option<&str>,
+) -> (Option<bool>, Option<bool>) {
+    if hint_a.trim().is_empty() && hint_b.is_none_or(|b| b.trim().is_empty()) {
+        return (None, None);
+    }
+    let probe = crate::audio::cues::inspect_audio_sessions_and_endpoints(true, false, false);
     let now = Instant::now();
-    let any_match = |pids: HashSet<u32>| -> bool {
-        pids.into_iter().any(|pid| {
-            cached_process_exe_name(pid, now)
-                .is_some_and(|exe| matches_tracked_process_exe(process_hint, &exe))
-        })
+    let cap_ref = probe.capture_pids.as_ref();
+    let a = any_pid_matches(cap_ref, hint_a, now);
+    let b = match hint_b {
+        Some(hb) if hb.eq_ignore_ascii_case(hint_a) => a,
+        Some(hb) => any_pid_matches(cap_ref, hb, now),
+        None => None,
     };
-    TrackedAppAudioActivity {
-        mic_active: capture_pids.map(any_match),
-        output_active: render_pids.map(any_match),
-    }
+    (a, b)
+}
+
+/// Inspects tracked app capture/render audio activity and/or default audio endpoint fingerprint
+/// in a single COM/WASAPI pass.
+pub fn inspect_tracked_app_audio_and_endpoints(
+    process_hint: Option<&str>,
+    include_fingerprint: bool,
+) -> (
+    TrackedAppAudioActivity,
+    Option<crate::audio::cues::AudioEndpointFingerprint>,
+) {
+    let hint = process_hint.filter(|h| !h.trim().is_empty());
+    let need_audio = hint.is_some();
+    let probe = crate::audio::cues::inspect_audio_sessions_and_endpoints(
+        need_audio,
+        need_audio,
+        include_fingerprint,
+    );
+    let now = Instant::now();
+    let activity = match hint {
+        Some(h) => TrackedAppAudioActivity {
+            mic_active: any_pid_matches(probe.capture_pids.as_ref(), h, now),
+            output_active: any_pid_matches(probe.render_pids.as_ref(), h, now),
+        },
+        None => TrackedAppAudioActivity::default(),
+    };
+    (activity, probe.endpoint_fingerprint)
 }
 
 /// Scans top-level Windows surfaces for an active call window using both process name and window title.
@@ -349,6 +550,37 @@ mod tests {
     }
 
     #[test]
+    fn ignores_ended_browser_meeting_pages_and_bare_landing_pages() {
+        assert!(detect_meeting_from_window(
+            "msedge.exe",
+            "Google Meet - You left the meeting - Microsoft Edge"
+        )
+        .is_none());
+        assert!(detect_meeting_from_window(
+            "chrome.exe",
+            "Meet - abc-defg-hij - The meeting ended - Google Chrome"
+        )
+        .is_none());
+        assert!(detect_meeting_from_window(
+            "chrome.exe",
+            "Google Meet - Online Video Calls - Google Chrome"
+        )
+        .is_none());
+        // Ended wording alongside active call controls remains eligible.
+        assert!(detect_meeting_from_window(
+            "chrome.exe",
+            "Meet - abc-defg-hij (You left the meeting banner dismissed, Mute) - Google Chrome"
+        )
+        .is_some());
+        // Ended Teams web call without controls is ignored.
+        assert!(detect_meeting_from_window(
+            "msedge.exe",
+            "Call ended | Microsoft Teams - Microsoft Edge"
+        )
+        .is_none());
+    }
+
+    #[test]
     fn pid_exe_cache_hits_expires_bounds_and_prunes_exited_pids() {
         let t0 = Instant::now();
         let mut cache = PidExeCache::new(2, Duration::from_secs(30));
@@ -426,5 +658,31 @@ mod tests {
         assert!(matches_tracked_process_exe("ms-teams.exe", "msedgewebview2.exe"));
         assert!(matches_tracked_process_exe("Google Meet", "msedge.exe"));
         assert!(!matches_tracked_process_exe("Zoom.exe", "Spotify.exe"));
+    }
+
+    #[test]
+    fn lobby_title_detection_matches_join_now_and_active_overrides() {
+        assert!(is_likely_lobby_title("Google Meet - Join now"));
+        assert!(is_likely_lobby_title("Weekly Sync | Lobby | Microsoft Teams"));
+        assert!(!is_likely_lobby_title("Present now - Google Meet - Join now"));
+        assert!(!is_likely_lobby_title("Raise hand | Microsoft Teams - Join now"));
+        assert!(!is_likely_lobby_title("Weekly Sync | Microsoft Teams"));
+    }
+
+    #[test]
+    fn pid_matching_handles_none_empty_blank_and_helper_processes() {
+        let mut pids = HashSet::new();
+        pids.insert(10);
+        pids.insert(20);
+        let lookup = |pid: u32| match pid {
+            10 => Some("Spotify.exe".to_string()),
+            20 => Some("CptHost.exe".to_string()),
+            _ => None,
+        };
+
+        assert_eq!(any_pid_matches_with(None, "Zoom.exe", lookup), None);
+        assert_eq!(any_pid_matches_with(Some(&pids), "   ", lookup), None);
+        assert_eq!(any_pid_matches_with(Some(&pids), "Zoom.exe", lookup), Some(true));
+        assert_eq!(any_pid_matches_with(Some(&pids), "Slack.exe", lookup), Some(false));
     }
 }

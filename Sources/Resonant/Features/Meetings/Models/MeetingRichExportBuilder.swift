@@ -16,6 +16,7 @@ enum MeetingRichExportBuilder {
         let postMeetingNotes: String?
         let actionItems: [MeetingActionItem]
         let bookmarks: [MeetingBookmark]
+        let screenScenes: [MeetingScreenScene]
         let transcript: String?
         let speakerAliases: MeetingSpeakerAliasMap
 
@@ -30,6 +31,7 @@ enum MeetingRichExportBuilder {
             postMeetingNotes: String? = nil,
             actionItems: [MeetingActionItem] = [],
             bookmarks: [MeetingBookmark] = [],
+            screenScenes: [MeetingScreenScene] = [],
             transcript: String? = nil,
             speakerAliases: MeetingSpeakerAliasMap = [:]
         ) {
@@ -43,6 +45,7 @@ enum MeetingRichExportBuilder {
             self.postMeetingNotes = postMeetingNotes
             self.actionItems = actionItems
             self.bookmarks = bookmarks
+            self.screenScenes = screenScenes
             self.transcript = transcript
             self.speakerAliases = speakerAliases
         }
@@ -97,6 +100,13 @@ enum MeetingRichExportBuilder {
         if !payload.bookmarks.isEmpty && !MeetingMarkdownExporter.containsBookmarkedMomentsHeading(payload.enhancedNotes) {
             let marks = payload.bookmarks.map { "- [\($0.formattedTimestamp)] \($0.label)" }.joined(separator: "\n")
             sections.append("## Key Moments\n\n\(marks)")
+        }
+
+        if !payload.screenScenes.isEmpty {
+            let body = MeetingScreenContextAnalyzer.formatSharedScreensMarkdown(payload.screenScenes)
+            if !body.isEmpty {
+                sections.append("## Shared Screens\n\n\(body)")
+            }
         }
 
         if includeTranscript,

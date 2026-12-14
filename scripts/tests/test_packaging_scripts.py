@@ -50,7 +50,7 @@ class PackagingScriptsTests(unittest.TestCase):
 
         # Stages in a sibling directory and swaps atomically instead of deleting APP_DIR upfront.
         self.assertNotIn('rm -rf "$APP_DIR"\nmkdir -p', text)
-        self.assertIn('STAGED_APP_DIR="$STAGE_DIR/Resonant.app"', text)
+        self.assertIn('STAGED_APP_DIR="$STAGE_DIR/$APP_BUNDLE_NAME"', text)
         self.assertIn('/bin/mv "$STAGED_APP_DIR" "$APP_DIR"', text)
 
         # Asserts packaged bundle contains WebUIBundle/index.html before signing/swapping.

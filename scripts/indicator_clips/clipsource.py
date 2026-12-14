@@ -41,11 +41,15 @@ THEMES = ("dark", "light")
 
 
 def source_hash(root: Path = REPO_ROOT, files: tuple[str, ...] = SOURCE_FILES) -> str:
-    """sha256 over each source's path and bytes, in a fixed order. A missing file hashes as empty."""
+    """sha256 over each source's path and bytes, in a fixed order. A missing file hashes as empty.
+
+    CRLF is folded to LF first, so a Windows checkout with `core.autocrlf=true`
+    hashes the same as the LF bytes git stores (and macOS checks out).
+    """
     digest = hashlib.sha256()
     for rel in sorted(files):
         path = root / rel
         digest.update(rel.encode("utf-8") + b"\0")
-        digest.update(path.read_bytes() if path.is_file() else b"")
+        digest.update(path.read_bytes().replace(b"\r\n", b"\n") if path.is_file() else b"")
         digest.update(b"\0")
     return digest.hexdigest()

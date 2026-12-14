@@ -81,7 +81,7 @@ export function MeetingController({
   /** One click each: record/continue a meeting (the current event when there is one) or a memo. */
   const recordPair = (eventId?: string, recordedMeetingId?: string | null) => (
     <>
-      {recordedMeetingId && !isWindowsPlatform() ? (
+      {recordedMeetingId ? (
         <button className="mc-btn rec" onClick={() => continueMeeting(recordedMeetingId)} disabled={busy || memoBusy} aria-label={`Continue ${focus?.title ?? "meeting"}`}>
           <span className="dot" />Continue
         </button>
@@ -140,7 +140,7 @@ export function MeetingController({
       </>
     );
   } else if (live?.phase === "detecting") {
-    const continuing = Boolean(live.continuingMeetingId && !isWindowsPlatform());
+    const continuing = Boolean(live.continuingMeetingId);
     body = (
       <>
         <BrandMark source={{ appName: live.appName }} size={14} fallback={<Icons.meeting />} />
@@ -169,7 +169,7 @@ export function MeetingController({
     body = <><span className="mc-meta">Next</span><span className="mc-time">{clock(focus.start)}</span><span className="mc-title">{focus.title}</span></>;
     action = recordPair();
   } else {
-    body = <span className="mc-meta">{data.calendarAccess ? "No more meetings today" : "Meetings"}</span>;
+    body = <><span className="mc-idle-ic" aria-hidden="true"><Icons.calendar /></span><span className="mc-meta">{data.calendarAccess ? "No more meetings today" : "Meetings"}</span></>;
     action = recordPair();
   }
 
@@ -221,11 +221,11 @@ export function MeetingController({
               {live?.phase === "detecting" && (
                 <section className="mc-live" aria-label="Detected meeting">
                   <div className="mc-live-h">
-                    <span className="mc-live-t">{live.continuingMeetingId && !isWindowsPlatform() ? (live.continuingMeetingTitle ?? live.title ?? "Meeting") : (live.title ?? "Meeting detected")}</span>
-                    <span className="mc-meta">{live.continuingMeetingId && !isWindowsPlatform() ? "rejoined" : (live.appName ?? "")}</span>
+                    <span className="mc-live-t">{live.continuingMeetingId ? (live.continuingMeetingTitle ?? live.title ?? "Meeting") : (live.title ?? "Meeting detected")}</span>
+                    <span className="mc-meta">{live.continuingMeetingId ? "rejoined" : (live.appName ?? "")}</span>
                   </div>
                   <div className="mc-live-a">
-                    {live.continuingMeetingId && !isWindowsPlatform() ? (
+                    {live.continuingMeetingId ? (
                       <>
                         <button className="btn p sm" onClick={() => continueMeeting(live.continuingMeetingId!)} disabled={busy}><span className="mp-dot" />Continue</button>
                         <button className="btn s sm" onClick={() => record(undefined, { forceNew: true })} disabled={busy}>Start new</button>
@@ -251,7 +251,7 @@ export function MeetingController({
                   </div>
                 </section>
               )}
-              {!recording && !processing && !winError && live?.phase !== "detecting" && data.recentContinuable && !isWindowsPlatform() && (
+              {!recording && !processing && !winError && live?.phase !== "detecting" && data.recentContinuable && (
                 <div className="mp-alert mp-continue-bar" role="region" aria-label="Continue recent meeting">
                   <span className="ttl">
                     {data.recentContinuable.interrupted ? "Interrupted: " : "Recent: "}
@@ -280,7 +280,7 @@ export function MeetingController({
               <div className="mc-list">
                 {events.map((ev) => {
                   const st = eventStatus(ev, now);
-                  const canContinueEvent = Boolean(ev.recordedMeetingId && !isWindowsPlatform());
+                  const canContinueEvent = Boolean(ev.recordedMeetingId);
                   return (
                     <div key={ev.id} className={"mc-ev " + st}>
                       <span className="mc-ev-t">{clock(ev.start)}<br /><span>{clock(ev.end)}</span></span>

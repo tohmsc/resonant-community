@@ -1,3 +1,5 @@
+use crate::db::Person;
+use crate::meetings::continuation::MeetingContinuationSeed;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
@@ -35,7 +37,7 @@ impl CompanionMode {
     pub fn size_dip(self) -> (u32, u32) {
         match self {
             Self::Closed | Self::Dock | Self::DockOpen => (264, 44),
-            Self::Detect => (340, 96),
+            Self::Detect => (200, 244),
             Self::Panel => (280, 220),
         }
     }
@@ -141,6 +143,15 @@ pub struct SavedFolderSummary {
     pub count: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContinuableMeetingDTO {
+    pub id: String,
+    pub title: String,
+    pub ended_at: String,
+    pub interrupted: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveMeetingSnapshot {
@@ -166,6 +177,10 @@ pub struct LiveMeetingSnapshot {
     pub mic_uid: Option<String>,
     pub active_mic_uid: Option<String>,
     pub detect_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuing_meeting_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuing_meeting_title: Option<String>,
     pub auto_stop_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_stop_reason: Option<String>,
@@ -185,6 +200,18 @@ pub struct LiveMeetingSnapshot {
     pub ai_engine_id: Option<String>,
     #[serde(rename = "aiEngineLabel", skip_serializing_if = "Option::is_none")]
     pub ai_engine_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_context_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_share_active: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_capture_paused: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_share_presenter: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_scene_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_screen_scene: Option<crate::meetings::screen_context::LiveScreenScenePreview>,
 }
 
 /// Tracks active or paused meeting capture plus optional in-memory retry payload when
@@ -200,8 +227,16 @@ pub struct PendingMeetingRetry {
     pub bookmarks: Vec<MeetingBookmark>,
     pub event_id: Option<String>,
     pub detect_url: Option<String>,
+    pub scheduled_start: Option<String>,
+    pub scheduled_end: Option<String>,
+    pub organizer: Option<String>,
+    pub calendar_name: Option<String>,
+    pub location: Option<String>,
+    pub people: Vec<Person>,
+    pub continuation_seed: Option<MeetingContinuationSeed>,
     pub mixed_16k: Vec<f32>,
     pub wav_path: Option<std::path::PathBuf>,
+    pub screen_scenes: Vec<crate::meetings::screen_context::MeetingScreenScene>,
 }
 
 impl std::fmt::Debug for PendingMeetingRetry {
@@ -226,6 +261,15 @@ pub struct MeetingRecorderState {
     pub started_at_iso: Option<String>,
     pub event_id: Option<String>,
     pub detect_url: Option<String>,
+    pub scheduled_start: Option<String>,
+    pub scheduled_end: Option<String>,
+    pub organizer: Option<String>,
+    pub calendar_name: Option<String>,
+    pub location: Option<String>,
+    pub people: Vec<Person>,
+    pub continuation_seed: Option<MeetingContinuationSeed>,
+    pub continuing_meeting_id: Option<String>,
+    pub continuing_meeting_title: Option<String>,
     pub system_audio_enabled: bool,
     pub paused: bool,
     pub paused_media: bool,
@@ -252,6 +296,11 @@ pub struct MeetingRecorderState {
     pub saved_folders: Vec<SavedFolderSummary>,
     pub saved_filing_dismissed: bool,
     pub last_audio_health_alert: Option<String>,
+    pub screen_context_enabled: bool,
+    pub screen_share_active: bool,
+    pub screen_capture_paused: bool,
+    pub screen_share_presenter: Option<String>,
+    pub screen_scenes: Vec<crate::meetings::screen_context::MeetingScreenScene>,
 }
 
 impl Default for MeetingRecorderState {
@@ -266,6 +315,15 @@ impl Default for MeetingRecorderState {
             started_at_iso: None,
             event_id: None,
             detect_url: None,
+            scheduled_start: None,
+            scheduled_end: None,
+            organizer: None,
+            calendar_name: None,
+            location: None,
+            people: Vec::new(),
+            continuation_seed: None,
+            continuing_meeting_id: None,
+            continuing_meeting_title: None,
             system_audio_enabled: true,
             paused: false,
             paused_media: false,
@@ -292,6 +350,11 @@ impl Default for MeetingRecorderState {
             saved_folders: Vec::new(),
             saved_filing_dismissed: false,
             last_audio_health_alert: None,
+            screen_context_enabled: false,
+            screen_share_active: false,
+            screen_capture_paused: false,
+            screen_share_presenter: None,
+            screen_scenes: Vec::new(),
         }
     }
 }
@@ -313,6 +376,7 @@ impl MeetingRecorderState {
         self.error_message = None;
         self.phase = None;
         self.session_id = None;
+        self.continuation_seed = None;
         self.tracked_process_hint = None;
         self.observed_tracked_app_audio = false;
         self.cancel_requested = false;
@@ -321,6 +385,11 @@ impl MeetingRecorderState {
         self.auto_started = false;
         self.suppress_auto_stop = false;
         self.last_audio_health_alert = None;
+        self.screen_context_enabled = false;
+        self.screen_share_active = false;
+        self.screen_capture_paused = false;
+        self.screen_share_presenter = None;
+        self.screen_scenes.clear();
     }
 
     /// Resets session state back to idle while keeping `last_auto_stopped` so a quick resume can
@@ -351,6 +420,15 @@ impl MeetingRecorderState {
         self.started_at_iso = Some(chrono::Utc::now().to_rfc3339());
         self.event_id = event_id;
         self.detect_url = detect_url;
+        self.scheduled_start = None;
+        self.scheduled_end = None;
+        self.organizer = None;
+        self.calendar_name = None;
+        self.location = None;
+        self.people.clear();
+        self.continuation_seed = None;
+        self.continuing_meeting_id = None;
+        self.continuing_meeting_title = None;
         self.system_audio_enabled = !room_mode;
         self.paused = false;
         self.accumulated_active_secs = 0.0;
@@ -358,11 +436,72 @@ impl MeetingRecorderState {
         self.notes.clear();
         self.bookmarks.clear();
         self.utterances.clear();
+        self.screen_share_active = false;
+        self.screen_capture_paused = false;
+        self.screen_share_presenter = None;
+        self.screen_scenes.clear();
         self.error_message = None;
         self.pending_retry = None;
         self.cancel_requested = false;
         self.auto_stop_at = None;
         self.auto_stop_reason = None;
+        self.auto_started = false;
+        self.suppress_auto_stop = false;
+        self.processing_stages.clear();
+        self.saved_meeting_id = None;
+        self.saved_folder_id = None;
+        self.saved_folder_name = None;
+        self.saved_filed_reason = None;
+        self.saved_folders.clear();
+        self.saved_filing_dismissed = false;
+        self.last_audio_health_alert = None;
+        id
+    }
+
+    pub fn start_continued_session(
+        &mut self,
+        seed: MeetingContinuationSeed,
+        override_app_name: Option<String>,
+        override_detect_url: Option<String>,
+        room_mode: bool,
+    ) -> String {
+        let id = seed.meeting_id.clone();
+        self.phase = Some(MeetingPhase::Recording);
+        self.session_id = Some(id.clone());
+        self.title = Some(seed.prior_title.clone());
+        self.app_name = override_app_name.or_else(|| seed.prior_app_name.clone());
+        self.started_at_iso = Some(seed.original_started_at.clone());
+        self.event_id = seed.prior_calendar_event_id.clone();
+        self.detect_url = override_detect_url.or_else(|| seed.prior_conferencing_url.clone());
+        self.scheduled_start = seed.prior_scheduled_start.clone();
+        self.scheduled_end = seed.prior_scheduled_end.clone();
+        self.organizer = seed.prior_organizer.clone();
+        self.calendar_name = seed.prior_calendar_name.clone();
+        self.location = seed.prior_location.clone();
+        self.people = seed.prior_people.clone();
+        self.system_audio_enabled = !room_mode;
+        self.paused = false;
+        self.accumulated_active_secs = seed.prior_recorded_seconds.max(0.0);
+        self.resumed_at = Some(Instant::now());
+        self.notes = seed.prior_user_notes.clone();
+        self.bookmarks = seed.prior_bookmarks.clone();
+        self.utterances = seed
+            .prior_transcript_lines
+            .iter()
+            .map(|l| MeetingUtterance {
+                speaker: l.speaker_label.clone(),
+                text: l.text.clone(),
+                offset_seconds: l.offset_seconds,
+                source: "prior".to_string(),
+            })
+            .collect();
+        self.continuation_seed = Some(seed);
+        self.continuing_meeting_id = None;
+        self.continuing_meeting_title = None;
+        self.error_message = None;
+        self.pending_retry = None;
+        self.cancel_requested = false;
+        self.auto_stop_at = None;
         self.auto_started = false;
         self.suppress_auto_stop = false;
         self.processing_stages.clear();
@@ -479,6 +618,8 @@ impl MeetingRecorderState {
             mic_uid: self.mic_uid.clone(),
             active_mic_uid: self.mic_uid.clone(),
             detect_url: self.detect_url.clone(),
+            continuing_meeting_id: self.continuing_meeting_id.clone(),
+            continuing_meeting_title: self.continuing_meeting_title.clone(),
             auto_stop_at: self.auto_stop_at.map(|t| t.to_rfc3339()),
             auto_stop_reason: self.auto_stop_reason.clone(),
             saved_meeting_id: self.saved_meeting_id.clone(),
@@ -497,6 +638,12 @@ impl MeetingRecorderState {
             },
             ai_engine_id: None,
             ai_engine_label: None,
+            screen_context_enabled: Some(self.screen_context_enabled),
+            screen_share_active: Some(self.screen_share_active),
+            screen_capture_paused: Some(self.screen_capture_paused),
+            screen_share_presenter: self.screen_share_presenter.clone(),
+            screen_scene_count: Some(self.screen_scenes.len()),
+            latest_screen_scene: self.screen_scenes.last().map(|s| s.to_live_preview()),
         })
     }
 }
@@ -509,7 +656,7 @@ mod tests {
     fn companion_sizes_match_mac_geometry() {
         assert_eq!(CompanionMode::Dock.size_dip(), (264, 44));
         assert_eq!(CompanionMode::from_wire("dock-open"), Some(CompanionMode::Dock));
-        assert_eq!(CompanionMode::Detect.size_dip(), (340, 96));
+        assert_eq!(CompanionMode::Detect.size_dip(), (200, 244));
         assert_eq!(CompanionMode::Panel.size_dip(), (280, 220));
     }
 

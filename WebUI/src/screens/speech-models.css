@@ -6,6 +6,14 @@
 .mdl-logo { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line); color: var(--ink); align-self: start; margin-top: 1px; }
 .mdl-logo .brand-ico, .mdl-logo .brand-img, .mdl-logo .brand-mono { display: block; }
 .mdl-cov { color: var(--ink-2); font-weight: 500; }
+/* "25 languages ›" in a model row's line: unfolds the language chips under the row. */
+.mdl-cov-btn { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; gap: 2px; margin: 0 -4px; padding: 0 4px; border-radius: 5px; font: 500 12px/16px var(--sans); color: var(--ink-2); cursor: default; transition: background .12s, color .12s; }
+.mdl-cov-btn:hover { background: var(--line); color: var(--ink); }
+.mdl-cov-btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+.mdl-cov-btn .sm-chev .ico { width: 10px; height: 10px; }
+.mdl-langs { grid-column: 1 / -1; margin-top: var(--s-2); }
+.mdl.has-logo .mdl-langs { grid-column: 2 / -1; }
+@media (prefers-reduced-motion: reduce) { .mdl-cov-btn { transition: none; } }
 .mdl.rec { box-shadow: none; }
 .mdl.rec + .mdl, .mdl + .mdl.rec { box-shadow: inset 0 1px 0 var(--line); }
 .mdl.has-logo .mdl-prog, .mdl.has-logo .mdl-err { grid-column: 2 / -1; }
@@ -39,6 +47,11 @@
 .sm-slot-w b { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); font-weight: 500; font-size: 13px; line-height: 20px; color: var(--ink); }
 .sm-slot-w small { font-size: 12px; line-height: 16px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .sm-slot-w .mdl-bar { margin-top: var(--s-1); }
+/* The meta line, then a quiet "Languages ›" that unfolds the chips under the model name. */
+.sm-slot-meta { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; column-gap: var(--s-2); }
+.sm-slot-meta .cat-langs-btn { height: 20px; margin: -2px 0 -2px calc(var(--s-1) * -1); padding: 0 var(--s-1); border-radius: 5px; color: var(--ink-3); }
+.sm-slot-meta .cat-langs-btn:hover { color: var(--ink); }
+.sm-slot-langs { margin-top: var(--s-2); }
 .sm-slot-err { color: var(--live-text) !important; }
 
 /* "Switch": a button face over a transparent native select. */
@@ -82,9 +95,8 @@
 .cat-langs-btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
 .cat-langs-btn .sm-chev .ico { width: 10px; height: 10px; }
 .cat-langs-btn[aria-expanded="true"] .sm-chev { rotate: 90deg; }
-.cat-langs { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: var(--s-1); margin: var(--s-2) 0 0; }
-.cat-langs span { display: inline-flex; align-items: center; height: 22px; padding: 0 var(--s-2); border-radius: 6px; font-size: 11.5px; color: var(--ink-2); background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line); }
-.cat-langs span.on { color: var(--on-fill); background: var(--fill); box-shadow: none; }
+/* The chip strip (.lang-chips) spans every column after the logo. */
+.cat-langs { grid-column: 2 / -1; margin-top: var(--s-2); }
 /* Model + Languages columns: room for the stage text, well short of the row's right edge. */
 .cat-row .mdl-prog { grid-column: 2 / span 2; }
 .cat-row .mdl-err { grid-column: 2 / -1; }

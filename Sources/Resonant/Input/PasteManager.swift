@@ -401,13 +401,6 @@ final class PasteManager {
 
     // Transient pasteboard type — clipboard history managers ignore entries with this type
     static let transientType = NSPasteboard.PasteboardType("de.petermaurer.TransientPasteboardType")
-    private static let editorBundleIDs: Set<String> = [
-        "com.apple.dt.Xcode",
-        "com.microsoft.VSCode",
-        "com.todesktop.230313mzl4w4u92",
-        "dev.zed.Zed",
-        "com.barebones.bbedit",
-    ]
     private static let modifierFlagsBlockingSyntheticInput: CGEventFlags = [
         .maskCommand,
         .maskShift,
@@ -429,6 +422,7 @@ final class PasteManager {
     /// the previous clipboard comes back.
     private let recoveryClipboardPasteGrace: Duration = .milliseconds(500)
     private var activeDeliveryTarget: DeliveryTarget?
+    private(set) var lastDeliveryTargetProfile: TextInputTargetProfile?
     private(set) var lastDeliveryFailure: DeliveryFailure?
 
     /// Set once the system Accessibility sheet has been raised in this launch.
@@ -506,11 +500,70 @@ final class PasteManager {
     }
     var syntheticInputHooks: SyntheticInputHooks?
 
+    static let syntheticDirectTypingEventUserData: Int64 = 0x5245_534F_4E41_4E54
+
+    static func isOwnSyntheticDirectTypingEvent(
+        eventType: NSEvent.EventType,
+        cgEventUserData: Int64?
+    ) -> Bool {
+        eventType == .keyDown && cgEventUserData == syntheticDirectTypingEventUserData
+    }
+
+    static func resolvedTargetContext(
+        windowTitle: String?,
+        browserURL: String?,
+        deliveryTarget: DeliveryTarget?
+    ) -> (windowTitle: String?, browserURL: String?) {
+        (
+            nonEmptyTrimmed(windowTitle) ?? nonEmptyTrimmed(deliveryTarget?.windowTitle),
+            nonEmptyTrimmed(browserURL) ?? nonEmptyTrimmed(deliveryTarget?.browserURL)
+        )
+    }
+
+    static func resolvedTargetProfile(
+        bundleID: String?,
+        windowTitle: String?,
+        browserURL: String?,
+        bundleURL: URL? = nil,
+        deliveryTarget: DeliveryTarget?
+    ) -> TextInputTargetProfile {
+        let context = resolvedTargetContext(
+            windowTitle: windowTitle,
+            browserURL: browserURL,
+            deliveryTarget: deliveryTarget
+        )
+        return TextInputTargetProfile(
+            bundleID: bundleID,
+            windowTitle: context.windowTitle,
+            browserURL: context.browserURL,
+            bundleURL: bundleURL
+        )
+    }
+
+    private static func nonEmptyTrimmed(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
     /// Stand-ins for chunked direct typing (pacing and posting), so tests
     /// can observe which chunks are posted. Nil in the app.
     struct DirectTypingHooks {
         var sleep: (Duration) async -> Void
         var postChunk: (String) -> Void
+        var sawUserActivity: (@MainActor () -> Bool)?
+
+        init(
+            sleep: @escaping (Duration) async -> Void,
+            postChunk: @escaping (String) -> Void,
+            sawUserActivity: (@MainActor () -> Bool)? = nil
+        ) {
+            self.sleep = sleep
+            self.postChunk = postChunk
+            self.sawUserActivity = sawUserActivity
+        }
     }
     var directTypingHooks: DirectTypingHooks?
     /// Set when the signed-in account changes mid-delivery: nothing more is
@@ -831,7 +884,8 @@ final class PasteManager {
         let targetProfile = TextInputTargetProfile(
             bundleID: resolvedBundleID,
             windowTitle: windowTitle,
-            browserURL: browserURL
+            browserURL: browserURL,
+            bundleURL: targetApplication.bundleURL
         )
         if deliveryMode != .accessibility {
             guard !targetProfile.bypassesAXValueInsertion else {
@@ -1082,7 +1136,8 @@ final class PasteManager {
             let targetProfile = TextInputTargetProfile(
                 bundleID: resolvedBundleID,
                 windowTitle: windowTitle,
-                browserURL: browserURL
+                browserURL: browserURL,
+                bundleURL: targetApplication?.bundleURL
             )
             await syntheticInputSleep(sendDelay(for: targetProfile))
             if isStillOwned() {
@@ -1281,6 +1336,7 @@ final class PasteManager {
         windowTitle: String? = nil,
         browserURL: String? = nil,
         selectedRange: SelectionRange? = nil,
+        expectedSelectedText: String? = nil,
         deliveryMode: PasteDeliveryMode = .automatic,
         deliveryTarget: DeliveryTarget? = nil,
         isSelectionTransform: Bool = false,
@@ -1332,6 +1388,19 @@ final class PasteManager {
             deliveryPreviousClipboard = nil
             deliveryClipboardSnapshotAttempted = false
             activeDeliveryTarget = deliveryTarget ?? captureDeliveryTarget()
+            let resolvedContext = Self.resolvedTargetContext(
+                windowTitle: windowTitle,
+                browserURL: browserURL,
+                deliveryTarget: activeDeliveryTarget
+            )
+            let initialTargetApp = activeDeliveryTarget?.application ?? resolveTargetApplication(preferred: targetApplication)
+            lastDeliveryTargetProfile = Self.resolvedTargetProfile(
+                bundleID: initialTargetApp?.bundleIdentifier,
+                windowTitle: resolvedContext.windowTitle,
+                browserURL: resolvedContext.browserURL,
+                bundleURL: initialTargetApp?.bundleURL,
+                deliveryTarget: activeDeliveryTarget
+            )
             dispatchObserver = onDispatch
             defer {
                 deliveryInProgress = false
@@ -1355,9 +1424,10 @@ final class PasteManager {
                     autoSend: autoSend,
                     captureReceipt: captureReceipt && !autoSend,
                     targetApplication: targetApplication,
-                    windowTitle: windowTitle,
-                    browserURL: browserURL,
+                    windowTitle: resolvedContext.windowTitle,
+                    browserURL: resolvedContext.browserURL,
                     selectedRange: selectedRange,
+                    expectedSelectedText: expectedSelectedText,
                     deliveryMode: deliveryMode,
                     isSelectionTransform: isSelectionTransform
                 )
@@ -1418,6 +1488,86 @@ final class PasteManager {
         )
     }
 
+    @MainActor
+    func selectionPostEditAction(
+        originalText: String,
+        replacedText: String,
+        targetApplication: NSRunningApplication?,
+        windowTitle: String?,
+        browserURL: String?,
+        deliveryMode: PasteDeliveryMode,
+        deliveryTarget: DeliveryTarget?
+    ) -> SelectionReplacementSafety.PostEditAction {
+        guard let resolvedTarget = deliveryTarget?.application ?? targetApplication ?? frontmostApplication() else {
+            return .copyOriginal
+        }
+        let targetContext = Self.resolvedTargetContext(
+            windowTitle: windowTitle,
+            browserURL: browserURL,
+            deliveryTarget: deliveryTarget
+        )
+        let targetProfile = TextInputTargetProfile(
+            bundleID: resolvedTarget.bundleIdentifier,
+            windowTitle: targetContext.windowTitle,
+            browserURL: targetContext.browserURL,
+            bundleURL: resolvedTarget.bundleURL
+        )
+        let isSelfTargeting = resolvedTarget.processIdentifier == ProcessInfo.processInfo.processIdentifier
+        let bypassesAX = deliveryMode == .accessibility
+            ? false
+            : targetProfile.bypassesAXValueInsertion || isSelfTargeting
+        if SelectionReplacementSafety.allowsUnverifiedKeyboardUndo(
+            targetKind: targetProfile.kind,
+            bypassesAXValueInsertion: bypassesAX
+        ) {
+            return .undo
+        }
+        let currentField = currentMatchingFocusedField(
+            for: resolvedTarget,
+            capturedField: deliveryTarget?.field
+        )
+        let liveSelection = currentField.flatMap {
+            liveSelectedText(from: $0, allowRangeFallback: false)
+        }
+        return SelectionReplacementSafety.postEditAction(
+            targetKind: targetProfile.kind,
+            bypassesAXValueInsertion: bypassesAX,
+            liveFocusedFieldMatchesTarget: currentField != nil,
+            liveSelectedText: liveSelection,
+            originalText: originalText,
+            replacedText: replacedText
+        )
+    }
+
+    private func currentMatchingFocusedField(
+        for application: NSRunningApplication?,
+        capturedField: AXUIElement?
+    ) -> AXUIElement? {
+        guard let app = application,
+              isFrontmost(app),
+              let capturedField else {
+            return nil
+        }
+        let axApp = makeApplicationAXElement(
+            for: app.processIdentifier,
+            timeout: Self.deliveryTargetMessagingTimeout
+        )
+        let currentField = copyElementAttribute(
+            axApp,
+            kAXFocusedUIElementAttribute as CFString,
+            timeout: Self.deliveryTargetMessagingTimeout
+        )
+        let fieldsEqual = currentField.map { CFEqual(capturedField, $0) } ?? false
+        guard SelectionReplacementSafety.focusedFieldStillMatchesCapturedTarget(
+            hasCurrentField: currentField != nil,
+            hasCapturedField: true,
+            fieldsEqual: fieldsEqual
+        ) else {
+            return nil
+        }
+        return currentField
+    }
+
     /// Restores the original selected text after a selection transform when
     /// the user clicks Undo on the non-activating cursor confirmation pill.
     @MainActor
@@ -1445,8 +1595,27 @@ final class PasteManager {
         let candidates = focusedCandidates?.candidates ?? []
         let hasReadableAXValue = candidates.contains { $0.hasReadableValue }
         let replacedLength = (replacedText as NSString).length
+        let targetContext = Self.resolvedTargetContext(
+            windowTitle: windowTitle,
+            browserURL: browserURL,
+            deliveryTarget: deliveryTarget
+        )
+        let targetProfile = TextInputTargetProfile(
+            bundleID: resolvedTarget.bundleIdentifier,
+            windowTitle: targetContext.windowTitle,
+            browserURL: targetContext.browserURL,
+            bundleURL: resolvedTarget.bundleURL
+        )
+        let isSelfTargeting = resolvedTarget.processIdentifier == ProcessInfo.processInfo.processIdentifier
+        let bypassesAX = deliveryMode == .accessibility
+            ? false
+            : targetProfile.bypassesAXValueInsertion || isSelfTargeting
+        let allowsAXRangeMutation = SelectionReplacementSafety.allowsAXRangeMutationForSelectionAction(
+            targetKind: targetProfile.kind,
+            bypassesAXValueInsertion: bypassesAX
+        )
 
-        if hasReadableAXValue {
+        if hasReadableAXValue && allowsAXRangeMutation {
             guard let originalRange,
                   originalRange.location >= 0,
                   replacedLength > 0,
@@ -1463,15 +1632,6 @@ final class PasteManager {
 
             let replacedCFRange = CFRange(location: originalRange.location, length: replacedLength)
             let focusedElement = focusedCandidates?.focusedElement ?? candidate.element
-            let targetProfile = TextInputTargetProfile(
-                bundleID: resolvedTarget.bundleIdentifier,
-                windowTitle: windowTitle,
-                browserURL: browserURL
-            )
-            let isSelfTargeting = resolvedTarget.processIdentifier == ProcessInfo.processInfo.processIdentifier
-            let bypassesAX = deliveryMode == .accessibility
-                ? false
-                : targetProfile.bypassesAXValueInsertion || isSelfTargeting
             let allowsAX = Self.shouldAttemptAccessibilityDelivery(
                 deliveryMode: deliveryMode,
                 bypassesAXValueInsertion: bypassesAX,
@@ -1513,8 +1673,8 @@ final class PasteManager {
                 autoSend: false,
                 captureReceipt: false,
                 targetApplication: resolvedTarget,
-                windowTitle: windowTitle,
-                browserURL: browserURL,
+                windowTitle: targetContext.windowTitle,
+                browserURL: targetContext.browserURL,
                 selectedRange: targetRange,
                 deliveryMode: fallbackMode,
                 deliveryTarget: deliveryTarget,
@@ -1535,10 +1695,26 @@ final class PasteManager {
 
         // Strategy B: universal Cmd+Z fallback ONLY when no AX field value is readable
         // (e.g. Electron/Chrome) and the live selection on the target field matches or is empty.
-        let liveElement = deliveryTarget?.field ?? focusedCandidates?.focusedElement
-        if let liveElement,
-           let currentSelection = liveSelectedText(from: liveElement),
-           currentSelection != replacedText {
+        let allowRangeFallback = SelectionReplacementSafety.allowsRangeSliceFallbackForLiveSelection(
+            targetKind: targetProfile.kind,
+            bypassesAXValueInsertion: bypassesAX
+        )
+        let allowsUnverifiedUndo = SelectionReplacementSafety.allowsUnverifiedKeyboardUndo(
+            targetKind: targetProfile.kind,
+            bypassesAXValueInsertion: bypassesAX
+        )
+        if !allowsUnverifiedUndo {
+            guard originalText != replacedText,
+                  let liveElement = currentMatchingFocusedField(
+                      for: resolvedTarget,
+                      capturedField: deliveryTarget?.field
+                  ),
+                  liveSelectedText(from: liveElement, allowRangeFallback: false) == replacedText else {
+                return false
+            }
+        } else if let liveElement = deliveryTarget?.field ?? focusedCandidates?.focusedElement,
+                  let currentSelection = liveSelectedText(from: liveElement, allowRangeFallback: allowRangeFallback),
+                  currentSelection != replacedText {
             return false
         }
         guard ensureAccessibilityForInput(),
@@ -1635,14 +1811,12 @@ final class PasteManager {
         return liveSelectedText(from: focused)
     }
 
-    private func liveSelectedText(from element: AXUIElement) -> String? {
+    private func liveSelectedText(from element: AXUIElement, allowRangeFallback: Bool = true) -> String? {
         if let direct = copyStringAttribute(element, kAXSelectedTextAttribute as CFString),
            !direct.isEmpty {
             return direct
         }
-        var markerRangeRef: AnyObject?
-        if AXUIElementCopyAttributeValue(element, "AXSelectedTextMarkerRange" as CFString, &markerRangeRef) == .success,
-           let markerRange = markerRangeRef {
+        if let markerRange = copySelectedTextMarkerRange(from: element) {
             var markerTextRef: AnyObject?
             if AXUIElementCopyParameterizedAttributeValue(
                 element,
@@ -1655,7 +1829,8 @@ final class PasteManager {
                 return markerText
             }
         }
-        if let selRange = copySelectedRangeAttribute(element),
+        if allowRangeFallback,
+           let selRange = copySelectedRangeAttribute(element),
            selRange.location >= 0,
            selRange.length > 0,
            let value = copyStringAttribute(element, kAXValueAttribute as CFString),
@@ -1705,8 +1880,27 @@ final class PasteManager {
         let focusedCandidates = focusedInputCandidates(for: resolvedTarget)
         let candidates = focusedCandidates?.candidates ?? []
         let hasReadableAXValue = candidates.contains { $0.hasReadableValue }
+        let targetContext = Self.resolvedTargetContext(
+            windowTitle: windowTitle,
+            browserURL: browserURL,
+            deliveryTarget: deliveryTarget
+        )
+        let targetProfile = TextInputTargetProfile(
+            bundleID: resolvedTarget.bundleIdentifier,
+            windowTitle: targetContext.windowTitle,
+            browserURL: targetContext.browserURL,
+            bundleURL: resolvedTarget.bundleURL
+        )
+        let isSelfTargeting = resolvedTarget.processIdentifier == ProcessInfo.processInfo.processIdentifier
+        let bypassesAX = deliveryMode == .accessibility
+            ? false
+            : targetProfile.bypassesAXValueInsertion || isSelfTargeting
+        let allowsAXRangeMutation = SelectionReplacementSafety.allowsAXRangeMutationForSelectionAction(
+            targetKind: targetProfile.kind,
+            bypassesAXValueInsertion: bypassesAX
+        )
 
-        if hasReadableAXValue {
+        if hasReadableAXValue && allowsAXRangeMutation {
             guard let selectedRange,
                   selectedRange.location >= 0,
                   selectedRange.length > 0,
@@ -1721,15 +1915,6 @@ final class PasteManager {
 
             let targetCFRange = CFRange(location: selectedRange.location, length: selectedRange.length)
             let focusedElement = focusedCandidates?.focusedElement ?? candidate.element
-            let targetProfile = TextInputTargetProfile(
-                bundleID: resolvedTarget.bundleIdentifier,
-                windowTitle: windowTitle,
-                browserURL: browserURL
-            )
-            let isSelfTargeting = resolvedTarget.processIdentifier == ProcessInfo.processInfo.processIdentifier
-            let bypassesAX = deliveryMode == .accessibility
-                ? false
-                : targetProfile.bypassesAXValueInsertion || isSelfTargeting
             let allowsAX = Self.shouldAttemptAccessibilityDelivery(
                 deliveryMode: deliveryMode,
                 bypassesAXValueInsertion: bypassesAX,
@@ -1775,8 +1960,8 @@ final class PasteManager {
                 autoSend: false,
                 captureReceipt: false,
                 targetApplication: resolvedTarget,
-                windowTitle: windowTitle,
-                browserURL: browserURL,
+                windowTitle: targetContext.windowTitle,
+                browserURL: targetContext.browserURL,
                 selectedRange: selectedRange,
                 deliveryMode: fallbackMode,
                 deliveryTarget: deliveryTarget,
@@ -1795,11 +1980,20 @@ final class PasteManager {
         } else {
             liveElement = focusedCandidates?.focusedElement
         }
+        let allowRangeFallback = SelectionReplacementSafety.allowsRangeSliceFallbackForLiveSelection(
+            targetKind: targetProfile.kind,
+            bypassesAXValueInsertion: bypassesAX
+        )
         guard let liveElement,
-              liveSelectedText(from: liveElement) == expectedSelectedText else {
+              liveSelectedText(from: liveElement, allowRangeFallback: allowRangeFallback) == expectedSelectedText else {
             return clipboardFallbackOutcome(for: text)
         }
-        if let selectedRange,
+        if !allowsAXRangeMutation,
+           !selectionMarkerRangeMatches(expected: deliveryTarget?.selectionMarkerRange, liveElement: liveElement) {
+            return clipboardFallbackOutcome(for: text)
+        }
+        if allowsAXRangeMutation,
+           let selectedRange,
            selectedRange.location >= 0,
            selectedRange.length > 0,
            let liveRange = copySelectedRangeAttribute(liveElement),
@@ -1814,9 +2008,10 @@ final class PasteManager {
             autoSend: false,
             captureReceipt: false,
             targetApplication: resolvedTarget,
-            windowTitle: windowTitle,
-            browserURL: browserURL,
+            windowTitle: targetContext.windowTitle,
+            browserURL: targetContext.browserURL,
             selectedRange: nil,
+            expectedSelectedText: expectedSelectedText,
             deliveryMode: deliveryMode,
             deliveryTarget: deliveryTarget,
             isSelectionTransform: isSelectionTransform || !expectedSelectedText.isEmpty,
@@ -1854,6 +2049,11 @@ final class PasteManager {
     @MainActor
     func copy(text: String) -> Bool {
         write(text: text, to: self.pasteboard, transient: false)
+    }
+
+    @MainActor
+    func copyPlainText(_ text: String) -> Bool {
+        write(text: text, to: self.pasteboard, transient: false, renderMarkdownLinks: false)
     }
 
     @MainActor
@@ -1901,7 +2101,8 @@ final class PasteManager {
         let targetProfile = TextInputTargetProfile(
             bundleID: resolvedTargetApplication.bundleIdentifier,
             windowTitle: windowTitle,
-            browserURL: browserURL
+            browserURL: browserURL,
+            bundleURL: resolvedTargetApplication.bundleURL
         )
         try? await Task.sleep(for: selectionCopyDelay(for: targetProfile))
 
@@ -1985,6 +2186,7 @@ final class PasteManager {
         windowTitle: String?,
         browserURL: String?,
         selectedRange: SelectionRange? = nil,
+        expectedSelectedText: String? = nil,
         deliveryMode: PasteDeliveryMode,
         isSelectionTransform: Bool = false
     ) async -> DeliveryOutcome {
@@ -2013,6 +2215,13 @@ final class PasteManager {
         keyboardReadbackDuringDelivery = nil
 
         let resolvedTargetApplication = activeDeliveryTarget?.application ?? resolveTargetApplication(preferred: targetApplication)
+        let targetContext = Self.resolvedTargetContext(
+            windowTitle: windowTitle,
+            browserURL: browserURL,
+            deliveryTarget: activeDeliveryTarget
+        )
+        let effectiveWindowTitle = targetContext.windowTitle
+        let effectiveBrowserURL = targetContext.browserURL
         let containsMarkdownLinks = Self.containsMarkdownLinks(text)
 
         if let failure = deliveryTargetFailure() {
@@ -2062,9 +2271,11 @@ final class PasteManager {
         let bundleID = resolvedTargetApplication?.bundleIdentifier
         let targetProfile = TextInputTargetProfile(
             bundleID: bundleID,
-            windowTitle: windowTitle,
-            browserURL: browserURL
+            windowTitle: effectiveWindowTitle,
+            browserURL: effectiveBrowserURL,
+            bundleURL: resolvedTargetApplication?.bundleURL
         )
+        lastDeliveryTargetProfile = targetProfile
         let isCodexTarget = targetProfile.kind == .codexApp
         let requiresVerifiedKeyboardDelivery = targetProfile.requiresVerifiedKeyboardDelivery
 
@@ -2110,8 +2321,8 @@ final class PasteManager {
                 to: text,
                 for: resolvedTargetApplication,
                 bundleID: bundleID,
-                windowTitle: windowTitle,
-                browserURL: browserURL
+                windowTitle: effectiveWindowTitle,
+                browserURL: effectiveBrowserURL
             )
             : text
         let plainText = Self.effectiveInsertedPlainText(afterSmartSpacing: smartSpacedText)
@@ -2134,13 +2345,13 @@ final class PasteManager {
             requiresVerifiedKeyboardDelivery: requiresVerifiedKeyboardDelivery,
             isSelfTargeting: isSelfTargeting
         )
-        let strategyKey = DeliveryStrategyMemory.Key(bundleID: bundleID, browserURL: browserURL)
+        let strategyKey = DeliveryStrategyMemory.Key(bundleID: bundleID, browserURL: effectiveBrowserURL)
         let verificationSnapshot: TextInputSnapshot? = readbackExpected
             ? focusedTextSnapshot(
                 candidates: focusedCandidates(),
                 bundleID: bundleID,
-                windowTitle: windowTitle,
-                browserURL: browserURL
+                windowTitle: effectiveWindowTitle,
+                browserURL: effectiveBrowserURL
             )
             : nil
         // Some web editors deliberately bypass AX writes but still expose a
@@ -2154,8 +2365,8 @@ final class PasteManager {
                 ? focusedTextSnapshot(
                     candidates: focusedCandidates(),
                     bundleID: bundleID,
-                    windowTitle: windowTitle,
-                    browserURL: browserURL
+                    windowTitle: effectiveWindowTitle,
+                    browserURL: effectiveBrowserURL
                 )
                 : nil
         )) : nil
@@ -2230,8 +2441,8 @@ final class PasteManager {
             text: plainText,
             pasteText: smartSpacedText,
             bundleID: bundleID,
-            windowTitle: windowTitle,
-            browserURL: browserURL,
+            windowTitle: effectiveWindowTitle,
+            browserURL: effectiveBrowserURL,
             targetApplication: resolvedTargetApplication,
             baselineSnapshot: axInsertionAttempt.baselineSnapshot ?? verificationSnapshot,
             advisoryBaselineSnapshot: correctionReceiptSnapshot,
@@ -2246,6 +2457,8 @@ final class PasteManager {
             learnsAXStrategy: learnsAXStrategy,
             isSelectionTransform: effectiveSelectionTransform,
             bypassesAXValueInsertion: bypassesAXValueInsertion,
+            targetKind: targetProfile.kind,
+            expectedSelectedText: expectedSelectedText,
             restoreSelectedRange: restoreCFRange
         )
         if let observation = Self.keyboardPathObservation(
@@ -2264,8 +2477,8 @@ final class PasteManager {
                 ?? verificationSnapshot,
             targetApplication: resolvedTargetApplication,
             bundleID: bundleID,
-            windowTitle: windowTitle,
-            browserURL: browserURL,
+            windowTitle: effectiveWindowTitle,
+            browserURL: effectiveBrowserURL,
             retainReceipt: captureReceipt
         ) : nil
 
@@ -2276,8 +2489,8 @@ final class PasteManager {
                 deliveredText: plainText,
                 target: SmartInsertionSpacing.Target(
                     bundleID: bundleID,
-                    windowTitle: windowTitle,
-                    browserURL: browserURL
+                    windowTitle: effectiveWindowTitle,
+                    browserURL: effectiveBrowserURL
                 )
             )
         }
@@ -2323,7 +2536,9 @@ final class PasteManager {
     func typeText(
         _ text: String,
         bundleID: String? = nil,
-        targetApplication: NSRunningApplication? = nil
+        targetApplication: NSRunningApplication? = nil,
+        preDispatchCheck: (() -> Bool)? = nil,
+        interChunkFocusCheck: (@MainActor () -> Bool)? = nil
     ) async -> Bool {
         if !deliveryInProgress { activeDeliveryAbortedForSessionChange = false }
         guard !isSecureInputActive() else {
@@ -2344,7 +2559,7 @@ final class PasteManager {
         if let directTypingHooks {
             postChunk = { index in directTypingHooks.postChunk(chunks[index]) }
         } else {
-            let src = Self.syntheticKeyboardEventSource()
+            let src = Self.syntheticDirectTypingEventSource()
             let events: [(CGEvent, CGEvent)] = chunks.compactMap { chunk in
                 let chars = Array(chunk.utf16)
                 guard let keyDown = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
@@ -2354,6 +2569,8 @@ final class PasteManager {
                 }
 
                 keyDown.keyboardSetUnicodeString(stringLength: chars.count, unicodeString: chars)
+                keyDown.setIntegerValueField(.eventSourceUserData, value: Self.syntheticDirectTypingEventUserData)
+                keyUp.setIntegerValueField(.eventSourceUserData, value: Self.syntheticDirectTypingEventUserData)
                 return (keyDown, keyUp)
             }
             guard events.count == chunks.count else {
@@ -2376,6 +2593,14 @@ final class PasteManager {
             lastDeliveryFailure = .secureInputActive
             return false
         }
+        if let preDispatchCheck, !preDispatchCheck() {
+            lastDeliveryFailure = .destinationChanged
+            return false
+        }
+
+        let activityTracker = makeDirectTypingActivityTracker(chunkCount: chunks.count)
+        defer { activityTracker.stop() }
+        let hasPhysicalActivity = activityTracker.hasPhysicalActivity
 
         // The first chunk is the commit point and is posted synchronously. Only
         // after that irreversible event do we shield the remainder from caller
@@ -2396,6 +2621,8 @@ final class PasteManager {
                 guard !Task.isCancelled,
                       !self.activeDeliveryAbortedForSessionChange,
                       self.syntheticInputTargetIsCurrent(targetApplication),
+                      interChunkFocusCheck?() ?? true,
+                      !hasPhysicalActivity(),
                       !self.isSecureInputActive() else {
                     self.lastDeliveryFailure = .partialDelivery
                     return false
@@ -2407,6 +2634,54 @@ final class PasteManager {
         activeDirectTypingTask = deliveryTask
         defer { activeDirectTypingTask = nil }
         return await deliveryTask.value
+    }
+
+    private struct DirectTypingActivityTracker {
+        let hasPhysicalActivity: @MainActor () -> Bool
+        let stop: @MainActor () -> Void
+    }
+
+    @MainActor
+    private func makeDirectTypingActivityTracker(chunkCount: Int) -> DirectTypingActivityTracker {
+        if let directTypingHooks {
+            return DirectTypingActivityTracker(
+                hasPhysicalActivity: { directTypingHooks.sawUserActivity?() ?? false },
+                stop: {}
+            )
+        }
+        guard chunkCount > 1 else {
+            return DirectTypingActivityTracker(hasPhysicalActivity: { false }, stop: {})
+        }
+        let activityLock = OSAllocatedUnfairLock(initialState: false)
+        let recordPhysicalActivity: (NSEvent) -> Void = { event in
+            let userData = event.cgEvent?.getIntegerValueField(.eventSourceUserData)
+            guard !Self.isOwnSyntheticDirectTypingEvent(
+                eventType: event.type,
+                cgEventUserData: userData
+            ) else {
+                return
+            }
+            activityLock.withLock { $0 = true }
+        }
+        let events: NSEvent.EventTypeMask = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        var monitors: [Any] = []
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: events, handler: recordPhysicalActivity) {
+            monitors.append(global)
+        }
+        if let local = NSEvent.addLocalMonitorForEvents(matching: events, handler: { event in
+            recordPhysicalActivity(event)
+            return event
+        }) {
+            monitors.append(local)
+        }
+        return DirectTypingActivityTracker(
+            hasPhysicalActivity: { activityLock.withLock { $0 } },
+            stop: {
+                for monitor in monitors {
+                    NSEvent.removeMonitor(monitor)
+                }
+            }
+        )
     }
 
     private func insertIntoFocusedTextInput(
@@ -2794,12 +3069,14 @@ final class PasteManager {
     /// the target or changed its selection over AX.
     @MainActor
     func postPasteShortcutForCurrentDelivery(
-        expectedTargetApplication: NSRunningApplication?
+        expectedTargetApplication: NSRunningApplication?,
+        preDispatchCheck: (() -> Bool)? = nil
     ) async -> Bool {
         await simulateCmdV(
             expectedTargetApplication: expectedTargetApplication,
             targetActivatedDuringDelivery: activatedTargetDuringDelivery,
-            selectionRestoredDuringDelivery: restoredSelectionDuringDelivery
+            selectionRestoredDuringDelivery: restoredSelectionDuringDelivery,
+            preDispatchCheck: preDispatchCheck
         )
     }
 
@@ -2861,6 +3138,8 @@ final class PasteManager {
         learnsAXStrategy: Bool,
         isSelectionTransform: Bool = false,
         bypassesAXValueInsertion: Bool = false,
+        targetKind: TextInputTargetProfile.Kind = .unknown,
+        expectedSelectedText: String? = nil,
         restoreSelectedRange: CFRange? = nil
     ) async -> Bool {
         guard !Task.isCancelled else { return false }
@@ -2933,6 +3212,49 @@ final class PasteManager {
             restoredSelectionDuringDelivery = true
         }
 
+        var preDispatchSelectionCheck: (() -> Bool)? = nil
+        var interChunkSelectionFocusCheck: (@MainActor () -> Bool)? = nil
+        if SelectionReplacementSafety.requiresLiveSelectionCheckBeforeKeyboardDispatch(
+            targetKind: targetKind,
+            bypassesAXValueInsertion: bypassesAXValueInsertion,
+            isSelectionTransform: isSelectionTransform,
+            expectedSelectedText: expectedSelectedText
+        ), let expectedSelectedText {
+            let verifyOfficeSelection: () -> Bool = {
+                guard let currentField = self.currentMatchingFocusedField(
+                    for: targetApplication ?? self.activeDeliveryTarget?.application,
+                    capturedField: self.activeDeliveryTarget?.field
+                ) else {
+                    return false
+                }
+                let currentSelection = self.liveSelectedText(
+                    from: currentField,
+                    allowRangeFallback: false
+                )
+                let identityMatches = self.selectionMarkerRangeMatches(
+                    expected: self.activeDeliveryTarget?.selectionMarkerRange,
+                    liveElement: currentField
+                )
+                return SelectionReplacementSafety.liveSelectionMatches(
+                    liveSelectedText: currentSelection,
+                    expectedSelectedText: expectedSelectedText,
+                    selectionIdentityMatches: identityMatches
+                )
+            }
+            guard verifyOfficeSelection() else {
+                debugLog("Selection changed or unreadable before Office rewrite dispatch — keeping rewrite on clipboard")
+                lastDeliveryFailure = .destinationChanged
+                return false
+            }
+            preDispatchSelectionCheck = verifyOfficeSelection
+            interChunkSelectionFocusCheck = {
+                self.currentMatchingFocusedField(
+                    for: targetApplication ?? self.activeDeliveryTarget?.application,
+                    capturedField: self.activeDeliveryTarget?.field
+                ) != nil
+            }
+        }
+
         // Apps that prefer character-by-character typing (e.g. apps that
         // intercept Cmd+V for other purposes).
         if prefersDirectTyping {
@@ -2940,7 +3262,9 @@ final class PasteManager {
             let typed = await typeText(
                 text,
                 bundleID: bundleID,
-                targetApplication: targetApplication
+                targetApplication: targetApplication,
+                preDispatchCheck: preDispatchSelectionCheck,
+                interChunkFocusCheck: interChunkSelectionFocusCheck
             )
             guard typed else { return false }
             dispatchObserver?()
@@ -2995,6 +3319,8 @@ final class PasteManager {
                 targetApplication: targetApplication,
                 baselineSnapshot: baselineSnapshot,
                 requiresVerifiedDelivery: requiresVerifiedDelivery,
+                preDispatchCheck: preDispatchSelectionCheck,
+                interChunkFocusCheck: interChunkSelectionFocusCheck,
                 noteDispatchWithoutReadback: { noteDispatchWithoutReadback() },
                 pasteboardWriteToRestore: nil
             )
@@ -3007,7 +3333,10 @@ final class PasteManager {
             restoreClipboardIfNeeded(after: pasteboardWrite)
             return false
         }
-        if await postPasteShortcutForCurrentDelivery(expectedTargetApplication: targetApplication) {
+        if await postPasteShortcutForCurrentDelivery(
+            expectedTargetApplication: targetApplication,
+            preDispatchCheck: preDispatchSelectionCheck
+        ) {
             dispatchObserver?()
             guard let baselineSnapshot else {
                 if requiresVerifiedDelivery {
@@ -3083,7 +3412,8 @@ final class PasteManager {
         // caller can copy to clipboard as a fallback.
         if lastDeliveryFailure == .noFrontmostTarget
             || lastDeliveryFailure == .secureInputActive
-            || lastDeliveryFailure == .targetActivationFailed {
+            || lastDeliveryFailure == .targetActivationFailed
+            || lastDeliveryFailure == .destinationChanged {
             debugLog("Cmd+V unavailable (\(String(describing: lastDeliveryFailure))) — skipping typing fallback")
             restoreClipboardIfNeeded(after: pasteboardWrite)
             return false
@@ -3098,6 +3428,8 @@ final class PasteManager {
             targetApplication: targetApplication,
             baselineSnapshot: baselineSnapshot,
             requiresVerifiedDelivery: requiresVerifiedDelivery,
+            preDispatchCheck: preDispatchSelectionCheck,
+            interChunkFocusCheck: interChunkSelectionFocusCheck,
             noteDispatchWithoutReadback: { noteDispatchWithoutReadback() },
             pasteboardWriteToRestore: pasteboardWrite
         )
@@ -3112,13 +3444,17 @@ final class PasteManager {
         targetApplication: NSRunningApplication?,
         baselineSnapshot: TextInputSnapshot?,
         requiresVerifiedDelivery: Bool,
+        preDispatchCheck: (() -> Bool)? = nil,
+        interChunkFocusCheck: (@MainActor () -> Bool)? = nil,
         noteDispatchWithoutReadback: () -> Void,
         pasteboardWriteToRestore: PasteboardWrite?
     ) async -> Bool {
         let typed = await typeText(
             text,
             bundleID: bundleID,
-            targetApplication: targetApplication
+            targetApplication: targetApplication,
+            preDispatchCheck: preDispatchCheck,
+            interChunkFocusCheck: interChunkFocusCheck
         )
         if let pasteboardWriteToRestore {
             restoreClipboardIfNeeded(after: pasteboardWriteToRestore)
@@ -4171,11 +4507,11 @@ final class PasteManager {
 
     private func selectionCopyDelay(for targetProfile: TextInputTargetProfile) -> Duration {
         switch targetProfile.kind {
-        case .codexApp, .cmuxApp:
+        case .codexApp, .cmuxApp, .grokBotApp:
             return .milliseconds(180)
-        case .claudeWeb, .discordDesktop, .discordWeb, .linkedInWeb:
+        case .claudeWeb, .discordDesktop, .discordWeb, .linkedInWeb, .grokWeb, .t3Web:
             return .milliseconds(140)
-        case .terminalApp, .electronEditorApp, .firefoxEngineBrowser, .googleDocsWeb, .gmailWeb, .protonMailWeb, .webMailClient, .unknown:
+        case .terminalApp, .electronEditorApp, .firefoxEngineBrowser, .microsoftOfficeApp, .googleDocsWeb, .gmailWeb, .protonMailWeb, .webMailClient, .unknown:
             return .milliseconds(90)
         }
     }
@@ -4195,9 +4531,9 @@ final class PasteManager {
                 return "ancestor:\(depth)"
             }
         }()
-        let title = copyStringAttribute(candidate.element, kAXTitleAttribute as CFString) ?? ""
-        let placeholder = candidate.placeholderValue ?? ""
-        return "score=\(candidate.score),relation=\(relation),role=\(candidate.role ?? "?"),subrole=\(candidate.subrole ?? "-"),title=\(title),placeholder=\(placeholder)"
+        let hasTitle = !(copyStringAttribute(candidate.element, kAXTitleAttribute as CFString) ?? "").isEmpty
+        let hasPlaceholder = !(candidate.placeholderValue ?? "").isEmpty
+        return "score=\(candidate.score),relation=\(relation),role=\(candidate.role ?? "?"),subrole=\(candidate.subrole ?? "-"),hasTitle=\(hasTitle),hasPlaceholder=\(hasPlaceholder)"
     }
 
     private func describe(_ selectedRange: SelectionRange?) -> String {
@@ -4236,6 +4572,25 @@ final class PasteManager {
         let focus: DeliveryRecoveryPolicy.Focus
         let windowTitle: String?
         let browserURL: String?
+        let selectionMarkerRange: AnyObject?
+
+        init(
+            application: NSRunningApplication?,
+            window: AXUIElement?,
+            field: AXUIElement?,
+            focus: DeliveryRecoveryPolicy.Focus,
+            windowTitle: String?,
+            browserURL: String?,
+            selectionMarkerRange: AnyObject? = nil
+        ) {
+            self.application = application
+            self.window = window
+            self.field = field
+            self.focus = focus
+            self.windowTitle = windowTitle
+            self.browserURL = browserURL
+            self.selectionMarkerRange = selectionMarkerRange
+        }
 
         /// Context extracted when recording began is reusable only while the
         /// destination still identifies the same surface.
@@ -4275,13 +4630,46 @@ final class PasteManager {
         )
         let title = window.flatMap { copyStringAttribute($0, kAXTitleAttribute as CFString) }
         let document = window.flatMap { copyStringAttribute($0, kAXDocumentAttribute as CFString) }
-        let profile = TextInputTargetProfile(bundleID: app.bundleIdentifier, windowTitle: title, browserURL: document)
+        let profile = TextInputTargetProfile(bundleID: app.bundleIdentifier, windowTitle: title, browserURL: document, bundleURL: app.bundleURL)
         let focus = DeliveryRecoveryPolicy.focus(
             role: field.flatMap { copyStringAttribute($0, kAXRoleAttribute as CFString) },
             subrole: field.flatMap { copyStringAttribute($0, kAXSubroleAttribute as CFString) },
             isTerminal: profile.kind == .terminalApp
         )
-        return DeliveryTarget(application: app, window: window, field: field, focus: focus, windowTitle: title, browserURL: document)
+        let selectionMarkerRange = field.flatMap { copySelectedTextMarkerRange(from: $0) }
+        return DeliveryTarget(
+            application: app,
+            window: window,
+            field: field,
+            focus: focus,
+            windowTitle: title,
+            browserURL: document,
+            selectionMarkerRange: selectionMarkerRange
+        )
+    }
+
+    private func copySelectedTextMarkerRange(from element: AXUIElement) -> AnyObject? {
+        var markerRangeRef: AnyObject?
+        guard AXUIElementCopyAttributeValue(
+            element,
+            "AXSelectedTextMarkerRange" as CFString,
+            &markerRangeRef
+        ) == .success else {
+            return nil
+        }
+        return markerRangeRef
+    }
+
+    private func selectionMarkerRangeMatches(
+        expected: AnyObject?,
+        liveElement: AXUIElement?
+    ) -> Bool {
+        guard let expected,
+              let liveElement,
+              let live = copySelectedTextMarkerRange(from: liveElement) else {
+            return false
+        }
+        return CFEqual(expected, live)
     }
 
     private func deliveryTargetFailure() -> DeliveryFailure? {
@@ -4364,6 +4752,16 @@ final class PasteManager {
         return source
     }
 
+    static func syntheticDirectTypingEventSource() -> CGEventSource? {
+        let source = CGEventSource(stateID: .privateState)
+        source?.localEventsSuppressionInterval = 0
+        source?.setLocalEventsFilterDuringSuppressionState(
+            [.permitLocalMouseEvents, .permitLocalKeyboardEvents, .permitSystemDefinedEvents],
+            state: .eventSuppressionStateSuppressionInterval
+        )
+        return source
+    }
+
     private func isSecureInputActive() -> Bool {
         syntheticInputHooks?.isSecureInputActive() ?? IsSecureEventInputEnabled()
     }
@@ -4409,7 +4807,8 @@ final class PasteManager {
     func simulateCmdV(
         expectedTargetApplication: NSRunningApplication?,
         targetActivatedDuringDelivery: Bool,
-        selectionRestoredDuringDelivery: Bool
+        selectionRestoredDuringDelivery: Bool,
+        preDispatchCheck: (() -> Bool)? = nil
     ) async -> Bool {
         guard syntheticInputTargetIsCurrent(expectedTargetApplication) else {
             debugLog("No frontmost target application for Cmd+V")
@@ -4457,6 +4856,10 @@ final class PasteManager {
                 lastDeliveryFailure = .secureInputActive
                 return false
             }
+        }
+        if let preDispatchCheck, !preDispatchCheck() {
+            lastDeliveryFailure = .destinationChanged
+            return false
         }
 
         return syntheticInputHooks?.postPasteShortcut() ?? postPasteShortcutEvents()
@@ -5133,7 +5536,8 @@ final class PasteManager {
         text: String,
         to pasteboard: NSPasteboard,
         transient: Bool,
-        rollbackSnapshot: PasteboardSnapshot? = nil
+        rollbackSnapshot: PasteboardSnapshot? = nil,
+        renderMarkdownLinks: Bool = true
     ) -> Bool {
         let clearedChangeCount = pasteboard.clearContents()
 
@@ -5141,7 +5545,7 @@ final class PasteManager {
         let hasLinks = Self.containsMarkdownLinks(text)
 
         let wroteString: Bool
-        if hasLinks {
+        if renderMarkdownLinks && hasLinks {
             let html = Self.htmlFromMarkdownLinks(text)
             Self.setHTMLRepresentation(forHTML: html, on: pasteboard)
 

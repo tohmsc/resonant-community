@@ -73,6 +73,8 @@ pub struct CaptureOutput {
     pub device_id: String,
     /// Friendly name of the capture device.
     pub device_name: String,
+    /// The device stopped working before capture was asked to stop, so the audio is cut short.
+    pub device_lost: bool,
     /// Sample rate of `samples_16k` (always `TARGET_SAMPLE_RATE` = 16000).
     pub sample_rate: u32,
 }
@@ -408,6 +410,34 @@ struct CaptureSharedState {
     last_error: Mutex<Option<String>>,
 }
 
+/// Shareable non-blocking reader for tail snapshots of an active `AudioCaptureSession`.
+#[derive(Clone)]
+pub struct CaptureSampleBuffer(Arc<CaptureSharedState>);
+
+impl CaptureSampleBuffer {
+    pub fn try_tail_snapshot(&self, last_len: &mut usize) -> Option<(Vec<f32>, f64)> {
+        let buf = self.0.samples_16k.try_lock().ok()?;
+        let total = buf.len();
+        if total < 9_600 || total.saturating_sub(*last_len) < 3_200 {
+            return None;
+        }
+        *last_len = total;
+        let start = total.saturating_sub(15 * 16_000);
+        let slice = buf[start..].to_vec();
+        let tail_rms_slice = &buf[total.saturating_sub(16_000)..];
+        let sq_sum: f64 = tail_rms_slice
+            .iter()
+            .map(|&s| (s as f64) * (s as f64))
+            .sum();
+        let rms = (sq_sum / tail_rms_slice.len().max(1) as f64).sqrt();
+        if rms < 0.008 {
+            return None;
+        }
+        let level = (rms * 4.5).clamp(0.0, 1.0);
+        Some((slice, level))
+    }
+}
+
 /// Active WASAPI microphone capture handle.
 ///
 /// Captures on a dedicated OS thread initialized in COM MTA mode, converts audio
@@ -516,6 +546,19 @@ impl AudioCaptureSession {
             .unwrap_or_default()
     }
 
+    pub fn current_peak_db(&self) -> f32 {
+        self.shared
+            .peak_db
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(-120.0)
+    }
+
+    /// Signals the background WASAPI capture loop to exit without blocking on thread join.
+    pub fn signal_stop(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+    }
+
     pub fn device_name(&self) -> String {
         self.shared
             .device_info
@@ -545,6 +588,11 @@ impl AudioCaptureSession {
             .unwrap_or_default()
     }
 
+    /// Returns a shareable handle to the live 16kHz sample buffer for non-blocking preview snapshots.
+    pub fn sample_buffer_handle(&self) -> CaptureSampleBuffer {
+        CaptureSampleBuffer(Arc::clone(&self.shared))
+    }
+
     /// Stops capture cleanly, writes WAV if configured, and returns `CaptureOutput`.
     pub fn stop(mut self) -> Result<CaptureOutput> {
         self.stop_flag.store(true, Ordering::SeqCst);
@@ -552,6 +600,7 @@ impl AudioCaptureSession {
             let _ = worker.join();
         }
         self.running.store(false, Ordering::SeqCst);
+        let device_lost = self.last_error().is_some();
 
         let samples_16k = self
             .shared
@@ -596,6 +645,7 @@ impl AudioCaptureSession {
             wav_path,
             device_id,
             device_name,
+            device_lost,
             sample_rate: TARGET_SAMPLE_RATE,
         })
     }

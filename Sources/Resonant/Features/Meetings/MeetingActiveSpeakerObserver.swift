@@ -8,6 +8,14 @@ import os
 /// Slack Huddles).
 enum MeetingActiveSpeakerParser {
 
+    enum CallSurfaceState: String, Sendable, Equatable {
+        case lobby
+        case inCall
+        case aloneInCall
+        case postCall
+        case unknown
+    }
+
     enum Platform: String, Sendable, Equatable {
         case zoom
         case teams
@@ -62,6 +70,128 @@ enum MeetingActiveSpeakerParser {
 
     static func isEditableControlRole(_ role: String) -> Bool {
         editableControlRoles.contains(role)
+    }
+
+    static func extractParticipantCount(from candidates: [AXTextCandidate]) -> Int? {
+        for candidate in candidates where !ignoredTextRoles.contains(candidate.role) {
+            let texts = [candidate.title, candidate.description, candidate.value, candidate.help]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && $0.count <= 48 }
+
+            for text in texts {
+                if let count = parseParticipantCount(from: text) {
+                    return count
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func parseParticipantCount(from text: String) -> Int? {
+        let lower = text.lowercased()
+        let cleaned = lower.map { char -> Character in
+            switch char {
+            case "(", ")", ":", ",", "-":
+                return " "
+            default:
+                return char
+            }
+        }
+        let tokens = String(cleaned).split(whereSeparator: \.isWhitespace).map(String.init)
+        guard tokens.count == 2 || tokens.count == 3 else { return nil }
+
+        let countKeywords: Set<String> = ["participant", "participants", "person", "people"]
+        if (tokens[0] == "participants" || tokens[0] == "people"),
+           let value = Int(tokens[1]),
+           value >= 0, value <= 9999 {
+            return value
+        }
+        if tokens.count == 2,
+           countKeywords.contains(tokens[1]),
+           let value = Int(tokens[0]),
+           value >= 0, value <= 9999 {
+            return value
+        }
+        return nil
+    }
+
+    static func classifyCallSurface(
+        from candidates: [AXTextCandidate],
+        participantCount: Int?
+    ) -> CallSurfaceState {
+        let activeControlPhrases: [String] = [
+            "leave call",
+            "end call",
+            "leave huddle",
+            "turn off microphone",
+            "turn on microphone",
+            "share screen",
+            "screen share",
+            "present now",
+            "raise hand",
+        ]
+        let activeControlWords: Set<String> = ["mute", "unmute"]
+        let postCallPhrases: [String] = [
+            "you left the meeting",
+            "you left the call",
+            "call ended",
+            "meeting ended",
+            "huddle ended",
+            "return to home screen",
+        ]
+        let lobbyPhrases: [String] = [
+            "ready to join",
+            "ask to join",
+            "join now",
+            "waiting for the host",
+            "waiting for host",
+            "choose your audio and video",
+        ]
+        let alonePhrases: [String] = [
+            "no one else is here",
+            "waiting for others to join",
+        ]
+
+        var hasActiveCallControls = false
+        var sawPostCallCue = false
+        var sawLobbyCue = false
+        var sawAloneCue = false
+
+        for candidate in candidates where !ignoredTextRoles.contains(candidate.role) {
+            let texts = [candidate.title, candidate.description, candidate.value, candidate.help]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && $0.count <= 96 }
+
+            for text in texts {
+                let lower = text.lowercased()
+                if activeControlWords.contains(lower) || activeControlPhrases.contains(where: lower.contains) {
+                    hasActiveCallControls = true
+                }
+                if postCallPhrases.contains(where: lower.contains) || lower == "rejoin" {
+                    sawPostCallCue = true
+                }
+                if lobbyPhrases.contains(where: lower.contains) {
+                    sawLobbyCue = true
+                }
+                if alonePhrases.contains(where: lower.contains) {
+                    sawAloneCue = true
+                }
+            }
+        }
+
+        if !hasActiveCallControls && sawPostCallCue {
+            return .postCall
+        }
+        if !hasActiveCallControls && sawLobbyCue {
+            return .lobby
+        }
+        if participantCount == 1 || sawAloneCue {
+            return .aloneInCall
+        }
+        if hasActiveCallControls || (participantCount ?? 0) >= 2 {
+            return .inCall
+        }
+        return .unknown
     }
 
     static func extractSpeakingNames(
@@ -241,6 +371,14 @@ final class MeetingActiveSpeakerObserver: @unchecked Sendable {
         let platform: MeetingActiveSpeakerParser.Platform
     }
 
+    struct LifecycleHint: Sendable, Equatable {
+        let windowVerified: Bool
+        let participantCount: Int?
+        let surfaceState: MeetingActiveSpeakerParser.CallSurfaceState
+    }
+
+    var onLifecycleHint: (@Sendable (LifecycleHint) -> Void)?
+
     private static let pollInterval: Duration = .milliseconds(750)
     private static let maxNodesPerPoll = 120
     private static let maxDepthPerPoll = 8
@@ -295,9 +433,11 @@ final class MeetingActiveSpeakerObserver: @unchecked Sendable {
         let initialApp = detectedApp
         let excluded = excludedLocalNames
         let startUptime = startedUptime
+        let lifecycleHintCallback = onLifecycleHint
 
         pollingTask = Task.detached(priority: .utility) { [weak self] in
             var cachedTarget: TargetApp?
+            var lastEmittedHint: LifecycleHint?
             while !Task.isCancelled {
                 try? await Task.sleep(for: Self.pollInterval)
                 guard let self, !Task.isCancelled else { break }
@@ -313,6 +453,15 @@ final class MeetingActiveSpeakerObserver: @unchecked Sendable {
                     )
                 }
                 guard let resolved = cachedTarget else {
+                    if lastEmittedHint?.windowVerified == true {
+                        let lostHint = LifecycleHint(
+                            windowVerified: false,
+                            participantCount: nil,
+                            surfaceState: .unknown
+                        )
+                        lastEmittedHint = lostHint
+                        lifecycleHintCallback?(lostHint)
+                    }
                     continue
                 }
 
@@ -321,6 +470,16 @@ final class MeetingActiveSpeakerObserver: @unchecked Sendable {
                     browserURL: browserURL,
                     excludedLocalNames: excluded
                 )
+                let hint = LifecycleHint(
+                    windowVerified: pollOutcome.windowVerified,
+                    participantCount: pollOutcome.participantCount,
+                    surfaceState: pollOutcome.surfaceState
+                )
+                if (hint.windowVerified || lastEmittedHint?.windowVerified == true),
+                   hint != lastEmittedHint {
+                    lastEmittedHint = hint
+                    lifecycleHintCallback?(hint)
+                }
                 guard pollOutcome.windowVerified else {
                     // Window closed or user switched away from the call window/tab;
                     // drop cached target so next tick re-discovers a verified call window.
@@ -506,7 +665,12 @@ final class MeetingActiveSpeakerObserver: @unchecked Sendable {
         target: TargetApp,
         browserURL: String?,
         excludedLocalNames: Set<String>
-    ) -> (names: [String], windowVerified: Bool) {
+    ) -> (
+        names: [String],
+        windowVerified: Bool,
+        participantCount: Int?,
+        surfaceState: MeetingActiveSpeakerParser.CallSurfaceState
+    ) {
         let deadline = DispatchTime.now().uptimeNanoseconds + pollDeadlineNs
         let axApp = AXUIElementCreateApplication(target.pid)
         AXUIElementSetMessagingTimeout(axApp, axMessagingTimeoutSeconds)
@@ -514,14 +678,14 @@ final class MeetingActiveSpeakerObserver: @unchecked Sendable {
         var windowsRef: AnyObject?
         guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowsRef) == .success,
               let windows = windowsRef as? [AXUIElement] else {
-            return ([], false)
+            return ([], false, nil, .unknown)
         }
 
         // Pin strictly to the verified call window instead of blindly polling windows.first.
         var matchedWindow: AXUIElement?
         for window in windows.prefix(8) {
             guard !Task.isCancelled, DispatchTime.now().uptimeNanoseconds <= deadline else {
-                return ([], true)
+                return ([], true, nil, .unknown)
             }
             AXUIElementSetMessagingTimeout(window, axMessagingTimeoutSeconds)
             let title = copyStringAttribute(window, kAXTitleAttribute as CFString)
@@ -536,7 +700,7 @@ final class MeetingActiveSpeakerObserver: @unchecked Sendable {
             }
         }
         guard let callWindow = matchedWindow else {
-            return ([], false)
+            return ([], false, nil, .unknown)
         }
 
         var queue: [(element: AXUIElement, depth: Int)] = [(callWindow, 0)]
@@ -597,7 +761,12 @@ final class MeetingActiveSpeakerObserver: @unchecked Sendable {
             platform: target.platform,
             excludedLocalNames: excludedLocalNames
         )
-        return (names, true)
+        let participantCount = MeetingActiveSpeakerParser.extractParticipantCount(from: candidates)
+        let surfaceState = MeetingActiveSpeakerParser.classifyCallSurface(
+            from: candidates,
+            participantCount: participantCount
+        )
+        return (names, true, participantCount, surfaceState)
     }
 
     private static func copyStringAttribute(_ element: AXUIElement, _ attribute: CFString) -> String? {

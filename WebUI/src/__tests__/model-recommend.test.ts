@@ -74,6 +74,7 @@ describe("language helpers", () => {
 
   it("describes coverage", () => {
     expect(languageCoverage(DICTATION[2]!)).toBe("English only");
+    expect(languageCoverage({ id: "nl-only", displayName: "NL", isDownloaded: false, supportedLanguages: ["nl"] })).toBe("Dutch only");
     expect(languageCoverage(DICTATION[1]!)).toBe("25 languages");
     expect(languageCoverage({ id: "x", displayName: "X", isDownloaded: false })).toBe("");
   });

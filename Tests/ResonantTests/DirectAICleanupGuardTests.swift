@@ -1227,6 +1227,25 @@ final class DirectAICleanupGuardTests: XCTestCase {
         XCTAssertTrue(prompt.contains("perspective"))
         XCTAssertTrue(prompt.contains("preamble"))
         XCTAssertTrue(prompt.contains("never insert links"))
+        XCTAssertTrue(prompt.contains("currencies"))
+    }
+
+    func testDirectAIRejectsCurrencySwapAndInventedDollarSign() async {
+        let mixedRaw = "Oldendorf, 190,000 euro. 15,000 of which is paid. Navan, 6,000 US dollar."
+        let mixedSwapped = "Oldendorf, $190,000. $15,000 of which is paid. Navan, $6,000."
+        let mixedOutcome = await runDirectAI(raw: mixedRaw, aiOutput: mixedSwapped)
+        XCTAssertEqual(mixedOutcome.text, mixedRaw)
+        XCTAssertEqual(mixedOutcome.cleanup.status, .fallbackLocal)
+        XCTAssertEqual(mixedOutcome.cleanup.accepted, false)
+        XCTAssertEqual(mixedOutcome.cleanup.sanitizerRejectReason, "currency-changed")
+
+        let bareRaw = "And two thousand for her assistance in part one. Everything should be converted back to Euro."
+        let bareStamped = "And $2,000 for her assistance in part 1. Everything should be converted back to Euro."
+        let bareOutcome = await runDirectAI(raw: bareRaw, aiOutput: bareStamped)
+        XCTAssertEqual(bareOutcome.text, bareRaw)
+        XCTAssertEqual(bareOutcome.cleanup.status, .fallbackLocal)
+        XCTAssertEqual(bareOutcome.cleanup.accepted, false)
+        XCTAssertEqual(bareOutcome.cleanup.sanitizerRejectReason, "currency-changed")
     }
 
     func testDirectAICleanupFiltersPromptInputsRejectsLeaksAndPreservesNik() async {

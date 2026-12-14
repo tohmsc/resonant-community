@@ -9,9 +9,11 @@
   prompt, paste hint, and meeting strip inside a transparent topmost WebView2 window.
 -->
 <style>
+  @font-face { font-family: "Geist Variable"; src: url("geist-latin.woff2") format("woff2"); font-weight: 100 900; font-display: block; }
   :root {
-    --glass: rgba(20, 23, 28, .88);
-    --glass-hi: rgba(26, 30, 37, .95);
+    /* The Glass Pill's warm ink, so every card is cut from the same glass. */
+    --glass: linear-gradient(to bottom, rgb(255 255 255 / .09), rgb(255 255 255 / 0) 48%), rgb(24 22 20 / .9);
+    --glass-hi: linear-gradient(to bottom, rgb(255 255 255 / .09), rgb(255 255 255 / 0) 48%), rgb(24 22 20 / .95);
     --edge: rgba(255, 255, 255, .11);
     --edge-strong: rgba(255, 255, 255, .18);
     --ink: #f5f6f8;
@@ -23,13 +25,12 @@
     --ok: #34d399;
     --warn: #fbbf24;
     --err: #f87171;
-    /* Fluent flyout elevation, a touch deeper so it reads over dark apps too. */
-    --shadow: 0 8px 16px rgba(0, 0, 0, .36), 0 0 2px rgba(0, 0, 0, .24);
-    /* Fluent radii: 4px controls, 8px overlays and cards. */
-    --r-ctl: 4px;
-    --r-ovl: 8px;
+    --shadow: 0 5px 13px -3px rgba(0, 0, 0, .42), 0 0 2px rgba(0, 0, 0, .24);
+    /* The pill's own radii: 8 for controls, 13 for overlays and cards. */
+    --r-ctl: 8px;
+    --r-ovl: 13px;
     --ease: cubic-bezier(.2, 0, 0, 1);
-    --font: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+    --font: "Geist Variable", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
     color-scheme: dark;
   }
   html, body { margin: 0; height: 100%; background: transparent !important; overflow: hidden; }
@@ -121,6 +122,10 @@
     display: flex; flex-direction: column; align-items: center;
     max-width: calc(100vw - 16px);
   }
+  #pill[data-menu-below="true"] {
+    top: 18px; bottom: auto;
+    flex-direction: column-reverse;
+  }
   #pill.on { transform: translate(-50%, 0) scale(1); }
   #pill .body {
     border-radius: var(--r-ovl);
@@ -128,13 +133,49 @@
     min-width: 260px;
     max-width: min(680px, calc(100vw - 16px));
     display: flex; flex-direction: column; gap: 6px;
-    transition: border-color .15s var(--ease);
+    cursor: grab;
+    transition: border-color .15s var(--ease), background .15s var(--ease);
   }
+  #pill .body.dragging { cursor: grabbing; }
   #pill.state-idle .body { border-radius: 999px; padding: 6px 12px; min-width: 0; cursor: pointer; }
   #pill.state-error .body { border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
   /* A quick confirmation: hugs its one word instead of stretching to the live pill's width. */
   #pill.state-done .body { min-width: 0; border-radius: var(--r-ovl); padding: 8px 16px 8px 12px; border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
   #pill.state-locked .body { border-color: color-mix(in srgb, var(--lock) 45%, transparent); }
+
+  /* 7-dot monochrome model button & Glass bottom pill layout (#202 / #220) */
+  .model-chip {
+    all: unset; width: 22px; height: 22px; border-radius: 999px;
+    display: inline-grid; place-items: center; flex: none;
+    color: var(--ink-2); background: rgba(255,255,255,.07);
+    border: 1px solid rgba(255,255,255,.10); cursor: pointer;
+    transition: background .12s var(--ease), color .12s var(--ease), transform .15s var(--ease);
+  }
+  .model-chip:hover { background: rgba(255,255,255,.15); color: #ffffff; }
+  .d7-mark { display: block; transition: transform .35s var(--ease), opacity .2s var(--ease); }
+  .state-processing .model-chip .d7-mark,
+  .state-transcribing .model-chip .d7-mark {
+    color: #ffffff;
+    animation: d7-pulse 1.1s ease-in-out infinite;
+  }
+  @keyframes d7-pulse {
+    0%, 100% { transform: scale(.92) rotate(0deg); opacity: .78; }
+    50% { transform: scale(1.12) rotate(30deg); opacity: 1; }
+  }
+
+  #pill[data-layout="glass"] .body {
+    border-radius: 999px;
+    padding: 6px 12px;
+    min-width: 0;
+    background: rgba(24, 22, 20, .82);
+    border: 1px solid rgba(255, 255, 255, .17);
+    box-shadow: 0 12px 30px rgba(0, 0, 0, .44), inset 0 1px 0 rgba(255, 255, 255, .14);
+    gap: 5px;
+  }
+  #pill[data-layout="glass"].state-processing #pill-spin,
+  #pill[data-layout="glass"].state-transcribing #pill-spin { display: none; }
+  #pill[data-layout="glass"] .pill-meta { padding-top: 1px; border-top: 1px solid rgba(255,255,255,.06); }
+  #pill[data-layout="glass"].state-idle .pill-meta { border-top: 0; padding-top: 0; }
 
   .pill-top { display: flex; align-items: center; gap: 9px; min-width: 0; }
   .pill-meta { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11.5px; color: var(--ink-3); min-width: 0; }
@@ -219,6 +260,22 @@
     flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
 
+  /* Runaway-dictation countdown. Classic has a hint line to carry it; compact and
+     minimal hide that line, so they get a chip above the pill instead. */
+  /* max-content: left: 50% caps the pill at half the window, too narrow for this hint beside
+     Lock and the mic chip. If space still runs out, only the mic name truncates. */
+  #pill.has-runaway { width: max-content; }
+  #pill.has-runaway .pill-left-meta { flex: none; }
+  #pill.has-runaway .mic-chip { min-width: 0; box-sizing: border-box; }
+  #pill.has-runaway .body { border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+  #pill.has-runaway .hint { display: inline-flex; align-items: center; gap: 5px; color: var(--warn); font-weight: 600; }
+  #pill.has-runaway .hint svg { flex: none; }
+  #runaway-chip { padding: 5px 12px 5px 9px; gap: 6px; color: var(--warn); font-weight: 600; border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+  #runaway-chip svg { flex: none; }
+  #runaway-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #notch .preview.warn { color: var(--warn); font-weight: 600; border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
   #cmd-reply { bottom: 14px; left: 50%; transform: translate(-50%, 8px); }
   #cmd-reply.on { transform: translate(-50%, 0); }
   #cmd-reply .card {
@@ -240,8 +297,8 @@
   }
   #cmd-reply .acts { display: flex; justify-content: flex-end; align-items: center; gap: 6px; flex-wrap: wrap; }
 
-  /* Inline Microphone Switcher Popover (opens upward inside transparent pill window) */
-  #mic-popover {
+  /* Inline Switcher Popovers (flip cleanly above/below based on pillMenuBelow) */
+  #mic-popover, #model-popover, .circle-pop {
     margin-bottom: 8px;
     width: min(304px, calc(100vw - 24px));
     max-height: 170px;
@@ -254,15 +311,94 @@
     border: 1px solid var(--edge-strong);
     box-shadow: var(--shadow);
   }
-  #mic-popover::-webkit-scrollbar { display: none; }
+  #pill[data-menu-below="true"] #mic-popover,
+  #pill[data-menu-below="true"] #model-popover,
+  #pill[data-menu-below="true"] .cmd-chip,
+  #circle[data-menu-below="true"] .circle-pop {
+    margin-bottom: 0;
+    margin-top: 8px;
+  }
+  #mic-popover::-webkit-scrollbar, #model-popover::-webkit-scrollbar, .circle-pop::-webkit-scrollbar { display: none; }
   .mic-pop-h { font-size: 11px; font-weight: 600; color: var(--ink-3); padding: 4px 8px 5px; }
-  .mic-opt {
+  .mic-opt, .model-opt {
     all: unset; box-sizing: border-box; width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;
     padding: 6px 8px; border-radius: var(--r-ctl); font-size: 12px; color: var(--ink-2); cursor: pointer;
   }
-  .mic-opt:hover { background: rgba(255,255,255,.09); color: var(--ink); }
-  .mic-opt.active { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--ink); font-weight: 600; }
+  .mic-opt:hover, .model-opt:hover { background: rgba(255,255,255,.09); color: var(--ink); }
+  .mic-opt.active, .model-opt.active { background: rgba(255,255,255,.14); color: var(--ink); font-weight: 600; }
   .mic-opt-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .model-opt-tag { font-size: 10.5px; color: var(--ink-3); flex: none; }
+
+  /* ── Glass Circle Beta Indicator (#218) ────────────────────────────── */
+  #circle {
+    top: 10px; left: 50%;
+    transform: translate(-50%, 0) scale(.94);
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+    max-width: calc(100vw - 12px);
+  }
+  #circle[data-menu-below="false"] {
+    top: auto; bottom: 10px;
+    flex-direction: column-reverse;
+  }
+  #circle.on { transform: translate(-50%, 0) scale(1); }
+  .circle-orb {
+    position: relative;
+    width: 60px; height: 60px; border-radius: 50%;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+    background: rgba(24, 22, 20, .84);
+    border: 1px solid rgba(255, 255, 255, .20);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, .44), inset 0 1px 0 rgba(255, 255, 255, .16);
+    -webkit-backdrop-filter: blur(24px) saturate(1.2);
+    backdrop-filter: blur(24px) saturate(1.2);
+    cursor: grab;
+    transition: transform .15s var(--ease), border-color .15s var(--ease), width .16s var(--ease), height .16s var(--ease);
+  }
+  .circle-orb.dragging { cursor: grabbing; }
+  #circle.state-recording .circle-orb,
+  #circle.state-listening .circle-orb,
+  #circle.state-locked .circle-orb {
+    width: 66px; height: 66px;
+    border-color: rgba(255, 255, 255, .36);
+  }
+  #circle.state-processing .circle-orb,
+  #circle.state-transcribing .circle-orb {
+    border-color: rgba(255, 255, 255, .32);
+  }
+  #circle.state-error .circle-orb { border-color: color-mix(in srgb, var(--warn) 55%, transparent); }
+  #circle.state-done .circle-orb { border-color: color-mix(in srgb, var(--ok) 55%, transparent); }
+  .circle-timer { font-variant-numeric: tabular-nums; font-size: 10.5px; font-weight: 600; color: var(--ink-2); line-height: 1; }
+  .circle-status { font-size: 10px; font-weight: 600; color: var(--ink-2); max-width: 52px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .circle-bar {
+    display: flex; align-items: center; gap: 4px; padding: 4px 6px;
+    border-radius: 999px;
+    background: rgba(24, 22, 20, .90);
+    border: 1px solid rgba(255, 255, 255, .14);
+    box-shadow: var(--shadow);
+    opacity: 0; pointer-events: none; transform: translateY(-2px);
+    transition: opacity .12s var(--ease), transform .12s var(--ease);
+  }
+  #circle:hover .circle-bar,
+  #circle:focus-within .circle-bar,
+  #circle.menu-open .circle-bar,
+  #circle.state-error .circle-bar,
+  #circle.state-locked .circle-bar {
+    opacity: 1; pointer-events: auto; transform: translateY(0);
+  }
+  .circle-ctl {
+    all: unset; height: 22px; padding: 0 7px; border-radius: 999px;
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 11px; font-weight: 600; color: var(--ink-2); cursor: pointer;
+    background: rgba(255,255,255,.07);
+    max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .circle-ctl:hover { background: rgba(255,255,255,.15); color: #ffffff; }
+  .circle-ctl.primary { background: #fafafa; color: #111318; }
+  .circle-ctl.primary:hover { background: #ffffff; }
+  .circle-err {
+    max-width: 300px; padding: 5px 10px; border-radius: var(--r-ovl);
+    background: rgba(24, 22, 20, .92); border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+    font-size: 11.5px; color: var(--ink); text-align: center;
+  }
 
   /* ── Glass Orb ─────────────────────────────────────────────────────── */
   #orb {
@@ -329,6 +465,14 @@
     background: var(--glass-hi); border: 1px solid var(--edge-strong); box-shadow: var(--shadow);
     font-size: 11.5px; color: var(--ink);
   }
+  #callout-live { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  #callout-warn-ico { display: grid; place-items: center; flex: none; color: var(--warn); }
+  /* max-content: left: 50% would otherwise halve the width available to the text. */
+  #callout.mode-warning {
+    width: max-content; max-width: calc(100vw - 24px); padding: 5px 5px 5px 10px;
+    border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+  }
+  #callout.mode-warning #callout-text { min-width: 0; color: var(--warn); font-weight: 600; text-wrap: balance; }
 
   /* Model download / load transfer row */
   .transfer-wrap { display: flex; flex-direction: column; gap: 6px; min-width: 0; width: 100%; }
@@ -343,11 +487,69 @@
   .transfer-head .spinner { width: 14px; height: 14px; border-width: 2px; }
   .transfer-detail { font-size: 11px; font-weight: 500; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
+  /* Live transcript bubble centered above/below pill (#211/#213) */
+  #pill-live-bubble {
+    margin-bottom: 8px;
+    max-width: min(520px, calc(100vw - 24px));
+    padding: 5px 14px;
+    border-radius: 999px;
+    background: rgba(20, 22, 26, .86);
+    border: 1px solid rgba(255, 255, 255, .14);
+    box-shadow: var(--shadow);
+    pointer-events: none;
+  }
+  #pill[data-menu-below="true"] #pill-live-bubble,
+  #pill[data-menu-below="true"] #pill-model-status {
+    margin-bottom: 0;
+    margin-top: 8px;
+  }
+  .live-track {
+    font-size: 12.5px; font-weight: 500; line-height: 1.3; color: var(--ink);
+    white-space: nowrap; overflow-x: auto; scrollbar-width: none;
+    -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 18px, #000 calc(100% - 18px), transparent 100%);
+    mask-image: linear-gradient(90deg, transparent 0, #000 18px, #000 calc(100% - 18px), transparent 100%);
+    padding: 0 8px;
+  }
+  .live-track::-webkit-scrollbar { display: none; }
+
+  /* Model warmup / fallback chip (#221) */
+  .model-status-chip {
+    margin-bottom: 8px;
+    max-width: min(420px, calc(100vw - 24px));
+    padding: 4px 8px 4px 10px;
+    border-radius: 999px;
+    display: flex; align-items: center; gap: 7px;
+    background: var(--glass-hi); border: 1px solid var(--edge-strong); box-shadow: var(--shadow);
+    font-size: 11.5px; color: var(--ink-2);
+  }
+
+  /* Persistent in-pill paste recovery (#221) */
+  #pill.state-pasteRecovery .body {
+    border-radius: var(--r-ovl);
+    border-color: color-mix(in srgb, var(--warn) 48%, transparent);
+    min-width: min(360px, calc(100vw - 24px));
+    max-width: min(540px, calc(100vw - 20px));
+    cursor: default;
+  }
+  .recovery-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .recovery-copy { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 150px; }
+  .recovery-title { font-size: 12px; font-weight: 600; color: var(--warn); }
+  .recovery-snippet {
+    font-size: 12px; color: var(--ink-2);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 280px;
+  }
+  .recovery-acts { display: flex; align-items: center; gap: 6px; flex: none; }
+
   #pill.state-transfer .body,
   #pill[data-layout="compact"].state-transfer .body,
-  #pill[data-layout="minimal"].state-transfer .body {
-    border-radius: var(--r-ovl); padding: 9px 13px; min-width: 248px; max-width: min(340px, calc(100vw - 20px)); cursor: default;
+  #pill[data-layout="minimal"].state-transfer .body,
+  #pill[data-layout="glass"].state-transfer .body {
+    border-radius: 999px; padding: 6px 12px; min-width: 220px; max-width: min(360px, calc(100vw - 20px)); cursor: default;
   }
+  #pill-transfer .transfer-wrap { flex-direction: row; align-items: center; gap: 10px; }
+  #pill-transfer .transfer-head { flex: 1; min-width: 0; }
+  #pill-transfer .transfer-track { width: 76px; flex: none; }
+  #pill-transfer .transfer-detail { display: none; }
   #notch-transfer {
     background: #0d0f13; border-radius: 0 0 var(--r-ovl) var(--r-ovl); border: 1px solid var(--edge); border-top: 0;
     box-shadow: var(--shadow); padding: 9px 14px; min-width: 248px; max-width: min(360px, 86vw);
@@ -356,13 +558,13 @@
     width: min(296px, calc(100vw - 16px)); padding: 9px 12px; border-radius: var(--r-ovl);
     pointer-events: none; flex-direction: column; align-items: stretch; gap: 6px;
   }
-  #callout.mode-transfer[data-anchor="orb"] { top: 10px; bottom: auto; left: 50%; right: auto; transform: translateX(-50%); }
-  #callout.mode-transfer[data-anchor="bezel"] { bottom: 22px; top: auto; left: 50%; right: auto; transform: translateX(-50%); }
-  #callout.mode-transfer[data-anchor="glyph"] { bottom: 52px; top: auto; right: 12px; left: auto; transform: none; }
-  #callout.mode-transfer[data-anchor="sliver"] { left: 16px; right: auto; top: 50%; bottom: auto; transform: translateY(-50%); }
-  #callout.mode-transfer[data-anchor="chamfer"] { bottom: 72px; top: auto; left: 10px; right: auto; transform: none; }
-  #callout.mode-transfer[data-anchor="caret"],
-  #callout.mode-transfer[data-anchor="pip"] { bottom: 24px; top: auto; left: 50%; right: auto; transform: translateX(-50%); }
+  #callout:is(.mode-transfer, .mode-warning)[data-anchor="orb"] { top: 10px; bottom: auto; left: 50%; right: auto; transform: translateX(-50%); }
+  #callout:is(.mode-transfer, .mode-warning)[data-anchor="bezel"] { bottom: 22px; top: auto; left: 50%; right: auto; transform: translateX(-50%); }
+  #callout:is(.mode-transfer, .mode-warning)[data-anchor="glyph"] { bottom: 52px; top: auto; right: 12px; left: auto; transform: none; }
+  #callout:is(.mode-transfer, .mode-warning)[data-anchor="sliver"] { left: 16px; right: auto; top: 50%; bottom: auto; transform: translateY(-50%); }
+  #callout:is(.mode-transfer, .mode-warning)[data-anchor="chamfer"] { bottom: 72px; top: auto; left: 10px; right: auto; transform: none; }
+  #callout:is(.mode-transfer, .mode-warning)[data-anchor="caret"],
+  #callout:is(.mode-transfer, .mode-warning)[data-anchor="pip"] { bottom: 24px; top: auto; left: 50%; right: auto; transform: translateX(-50%); }
 
   /* ── Meeting indicators (Bottom-center bar + Right screen-edge tab) ── */
   #mnotch { bottom: 10px; left: 50%; transform: translate(-50%, 8px); }
@@ -380,6 +582,14 @@
   .icon-btn.stop { color: var(--live); }
   .icon-btn.stop:hover { background: color-mix(in srgb, var(--live) 20%, transparent); color: #ff7a80; }
   .paused .dot { background: var(--ink-3); box-shadow: none; }
+  .m-pause-ico { display: none; color: var(--ink); place-items: center; flex: none; }
+  #mnotch.paused .bar { justify-content: center; padding: 0 12px; }
+  #mnotch.paused .dot,
+  #mnotch.paused .m-title,
+  #mnotch.paused .wave,
+  #mnotch.paused .m-mic { display: none; }
+  #mnotch.paused .m-pause-ico { display: grid; }
+  #mnotch.paused:not(:hover):not(:focus-within) .icon-btn { display: none; }
   .phase-starting .dot, .phase-processing .dot { animation: breathe 1s ease-in-out infinite; }
 
   #medge { right: 0; top: 50%; transform: translate(8px, -50%); }
@@ -397,6 +607,12 @@
   #learn .card {
     height: 34px; max-width: min(390px, calc(100vw - 20px)); border-radius: 999px; padding: 0 13px;
     display: flex; align-items: center; background: var(--glass-hi); position: relative; overflow: hidden;
+  }
+  #learn .card.absorbing { animation: absorbPulse .22s var(--ease) forwards; }
+  @keyframes absorbPulse {
+    0% { transform: scale(1); opacity: 1; }
+    50% { transform: scale(.96); opacity: .9; }
+    100% { transform: scale(.9); opacity: 0; }
   }
   #learn .q, #learn .meta { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   #learn .pair { display: flex; align-items: center; gap: 5px; font-size: 12.5px; font-weight: 600; min-width: 0; }
@@ -432,23 +648,107 @@
     font: 600 11px/1 var(--font); padding: 3px 6px; border-radius: var(--r-ctl);
     background: rgba(255,255,255,.11); border: 1px solid var(--edge-strong); border-bottom-width: 2px; color: var(--ink);
   }
+
+  /* ── Completion notice (recording saved or stopped for the user) ────── */
+  #notice { bottom: 14px; left: 50%; width: max-content; max-width: min(460px, calc(100vw - 20px)); transform: translate(-50%, 8px); --tone: var(--warn); }
+  #notice.on { transform: translate(-50%, 0); }
+  #notice.saved { --tone: var(--ok); }
+  #notice .toast {
+    display: flex; align-items: center; gap: 12px; border-radius: var(--r-ovl); padding: 10px 10px 11px 14px;
+    background: var(--glass-hi); position: relative; overflow: hidden;
+  }
+  .notice-ico { display: grid; place-items: center; flex: none; color: var(--tone); }
+  .notice-ico svg { width: 18px; height: 18px; }
+  .notice-copy { display: grid; gap: 1px; flex: 1; min-width: 0; }
+  #notice-title { font-size: 13px; font-weight: 600; color: var(--ink); text-wrap: balance; }
+  #notice-detail { font-size: 12px; color: var(--ink-2); text-wrap: pretty; }
+  #notice-bar { background: color-mix(in srgb, var(--tone) 70%, transparent); }
+
   .countdown-bar {
     position: absolute; left: 0; right: 0; bottom: 0; height: 2px;
     background: color-mix(in srgb, var(--accent) 70%, transparent);
     transform-origin: left center;
   }
 
-  .btn:focus-visible, .icon-btn:focus-visible, .pill-btn:focus-visible, .mic-chip:focus-visible, .mic-opt:focus-visible, #pill .x:focus-visible {
+  /* ── Glass Pill: the Mac's dictation pill ──────────────────────────────
+     One geometry, each size the one before it over the golden ratio:
+     34 · 21 · 13 · 8 · 5, the disc 6.5 from the edge. Matches
+     GlassDictationPill.swift; change both together. */
+  #gpill { inset: 0; --gp-ink: #fff; --gp-warn: #ffb23e; --gp-hazard: #ee6a3a; }
+  #gpill svg.gp-glass { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; filter: drop-shadow(0 3px 5px rgb(0 0 0 / .3)) drop-shadow(0 0 1px rgb(0 0 0 / .35)); }
+  #gpill .gp-fill { fill: rgb(24 22 20 / .88); }
+  #gpill .gp-rim { fill: none; stroke: url(#gp-rim-g); stroke-width: .75; }
+  #gp-row { position: absolute; height: 34px; overflow: hidden; border-radius: 17px; }
+  #gp-in { display: flex; width: max-content; align-items: center; gap: 8px; height: 34px; padding: 0 6.5px; white-space: nowrap; }
+  #gp-in > * { flex: none; }
+  .gp-well { position: relative; width: 21px; height: 21px; border-radius: 50%; display: grid; place-items: center; background: rgb(0 0 0 / .34); box-shadow: inset 0 1px 1.5px rgb(0 0 0 / .6), 0 .5px 0 rgb(255 255 255 / .2); }
+  .gp-well > * { grid-area: 1 / 1; }
+  .gp-well canvas { width: 21px; height: 21px; }
+  .gp-mark { display: grid; place-items: center; width: 21px; height: 21px; }
+  .gp-mark svg { display: block; overflow: visible; }
+  .gp-well.ring::after { content: ""; position: absolute; inset: .9px; border-radius: 50%; border: 1.5px solid transparent; border-top-color: var(--gp-accent, #fff); animation: spin .8s linear infinite; }
+  #gp-wave { display: block; width: 73px; height: 21px; }
+  #gpill.k-working #gp-wave { margin-right: -26px; -webkit-mask: linear-gradient(to right, #000 23px, transparent 41.5px); mask: linear-gradient(to right, #000 23px, transparent 41.5px); }
+  #gp-text { font: 500 12px/18px var(--font); color: rgb(255 255 255 / .92); max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
+  #gp-text.warn { color: var(--gp-warn); }
+  #gp-time { font: 500 11px/1 var(--font); font-variant-numeric: tabular-nums; color: rgb(255 255 255 / .6); }
+  #gp-slot { all: unset; width: 21px; height: 21px; display: grid; place-items: center; color: var(--gp-ink); }
+  #gp-slot.warn { color: var(--gp-warn); opacity: 1 !important; }
+  #gp-slot.hazard { color: var(--gp-hazard); opacity: 1 !important; }
+  #gpill .tap { cursor: pointer; }
+
+  #gp-menu { position: absolute; box-sizing: border-box; transform-origin: 50% 100%; font: 500 12px/1 var(--font); color: rgb(255 255 255 / .92); }
+  .gp-list { box-sizing: border-box; height: 100%; padding: 5px; overflow-y: auto; scrollbar-width: none; }
+  .gp-list::-webkit-scrollbar { display: none; }
+  .gp-opt { all: unset; box-sizing: border-box; width: 100%; height: 26px; padding: 0 14.5px; border-radius: 8px; display: flex; align-items: center; gap: 8px; color: rgb(255 255 255 / .8); cursor: pointer; }
+  .gp-opt:hover, .gp-opt:focus-visible { background: rgb(255 255 255 / .12); }
+  .gp-opt[aria-selected="true"] { color: rgb(255 255 255 / .96); }
+  .gp-opt:disabled { color: rgb(255 255 255 / .5); background: none; cursor: default; }
+  .gp-opt:disabled .i { opacity: .55; }
+  .gp-opt .n { flex: 1; min-width: 0; line-height: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .gp-opt .d { flex: none; font-size: 11px; color: rgb(255 255 255 / .5); }
+  .gp-opt .i, .gp-opt .c { flex: none; width: 21px; height: 21px; display: grid; place-items: center; }
+  .gp-opt .c { color: rgb(255 255 255 / .9); }
+  .gp-opt[aria-selected="false"] .c { display: none; }
+  .gp-opt[aria-selected="false"] .i.mic { opacity: .7; }
+  .gp-mics .gp-opt { flex-direction: row-reverse; }
+  .gp-mics .n { text-align: right; }
+  .gp-note { height: 21px; padding: 0 14.5px; line-height: 21px; font-size: 11px; color: rgb(255 255 255 / .5); text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .gp-words { position: relative; height: 34px; overflow: hidden; }
+  .gp-words span { position: absolute; inset: 0; line-height: 34px; white-space: pre; display: flex; justify-content: center; }
+  .gp-words b { font-weight: 500; }
+  .gp-words.hint { color: rgb(255 255 255 / .62); }
+  .gp-words .soft { display: none; }
+  .gp-words.over span { justify-content: flex-end; padding-right: 21px; }
+  .gp-words.over .crisp { -webkit-mask: linear-gradient(to right, transparent 8px, #000 34px, #000 calc(100% - 21px), transparent calc(100% - 5px)); mask: linear-gradient(to right, transparent 8px, #000 34px, #000 calc(100% - 21px), transparent calc(100% - 5px)); }
+  .gp-words.over .soft { display: flex; filter: blur(2.5px); -webkit-mask: linear-gradient(to right, transparent, rgb(0 0 0 / .8) 8px, rgb(0 0 0 / .4) 22px, transparent 34px); mask: linear-gradient(to right, transparent, rgb(0 0 0 / .8) 8px, rgb(0 0 0 / .4) 22px, transparent 34px); }
+  .gp-issue { box-sizing: border-box; height: 100%; padding: 5px; display: grid; justify-items: center; align-content: start; text-align: center; }
+  .gp-issue .m { display: grid; align-items: center; min-height: 26px; padding: 0 14.5px; line-height: 15px; overflow-wrap: anywhere; }
+  .gp-issue .m span { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  .gp-issue .d { height: 18px; line-height: 14px; font-size: 11px; color: rgb(255 255 255 / .5); white-space: nowrap; max-width: 205px; overflow: hidden; text-overflow: ellipsis; }
+  .gp-issue .a { display: flex; align-items: center; justify-content: center; gap: 8px; height: 26px; }
+  .gp-fix { all: unset; box-sizing: border-box; height: 21px; padding: 0 8px; border-radius: 11px; font: 600 11px/1 var(--font); color: #fff; background: rgb(255 255 255 / .13); box-shadow: inset 0 0 0 .5px rgb(255 255 255 / .18); display: grid; place-items: center; cursor: pointer; }
+  .gp-fix.x { width: 21px; padding: 0; }
+  .gp-fix:hover { background: rgb(255 255 255 / .2); }
+  #gpill :is(.gp-opt, .gp-fix, #gp-slot):focus-visible { outline: 1.5px solid rgb(255 255 255 / .9); outline-offset: -1px; }
+  .gp-prog { display: flex; align-items: center; gap: 8px; height: 13px; font-size: 11px; font-variant-numeric: tabular-nums; color: rgb(255 255 255 / .6); }
+  .gp-track { position: relative; width: 89px; height: 5px; border-radius: 3px; background: rgb(255 255 255 / .14); overflow: hidden; }
+  .gp-track i { position: absolute; inset: 0 auto 0 0; min-width: 5px; border-radius: 3px; background: rgb(255 255 255 / .9); transition: width .2s linear; }
+  .gp-track.busy i { width: 32px; animation: gp-busy 1.25s linear infinite; }
+  @keyframes gp-busy { from { transform: translateX(-32px); } to { transform: translateX(89px); } }
+
+  .btn:focus-visible, .icon-btn:focus-visible, .pill-btn:focus-visible, .mic-chip:focus-visible, .mic-opt:focus-visible, #pill .x:focus-visible,
+  .model-chip:focus-visible, .model-opt:focus-visible, .circle-ctl:focus-visible, .circle-orb:focus-visible {
     outline: 2px solid var(--ink);
     outline-offset: 1px;
   }
 
   /* Center Glass Orb inside its dedicated small square window */
   @media (max-height: 250px) {
-    #orb:not(.has-transfer) { top: 50%; bottom: auto; transform: translate(-50%, -50%) scale(.86); }
-    #orb:not(.has-transfer).on { transform: translate(-50%, -50%) scale(1); }
+    #orb:not(.has-transfer, .has-runaway) { top: 50%; bottom: auto; transform: translate(-50%, -50%) scale(.86); }
+    #orb:not(.has-transfer, .has-runaway).on { transform: translate(-50%, -50%) scale(1); }
   }
-  #orb.has-transfer, #orb.has-transfer.on {
+  #orb.has-transfer, #orb.has-transfer.on, #orb.has-runaway, #orb.has-runaway.on {
     top: auto; bottom: 14px; transform: translate(-50%, 0) scale(1);
   }
 
@@ -457,21 +757,47 @@
     .spinner, .dot { animation: none !important; }
     .transfer-fill { transition: none; }
     #learn .acts, #learn .acts .reveal { transition: opacity .1s linear; }
+    .state-processing .model-chip .d7-mark, .state-transcribing .model-chip .d7-mark { animation: none !important; }
+    #learn .card.absorbing { animation: none; opacity: 0; transition: opacity .1s linear; }
+    .circle-orb, .circle-bar, .model-chip { transition: opacity .1s linear; }
+    .circle-bar { transform: none; }
   }
 
-  /* Windows High Contrast: keep the transfer row legible with system colors. */
+  /* Windows High Contrast: keep the transfer row, warnings and notice legible with system colors. */
   @media (forced-colors: active) {
-    .glass, #callout, #notch-transfer { border-color: CanvasText; background: Canvas; }
+    .glass, #callout, #runaway-chip, #notch-transfer { border-color: CanvasText; background: Canvas; }
     .transfer-ico, .transfer-status, .transfer-pct, .transfer-detail { color: CanvasText; opacity: 1; }
     .transfer-track { forced-color-adjust: none; background: Canvas; outline: 1px solid CanvasText; }
-    .transfer-fill { forced-color-adjust: none; background: Highlight; }
+    .transfer-fill, #notice-bar { forced-color-adjust: none; background: Highlight; }
     .transfer-head .spinner { forced-color-adjust: none; border-color: GrayText; border-top-color: Highlight; }
+    /* Pill/circle surfaces: system colors, visible edges, selected item = Highlight. */
+    #pill-live-bubble, .model-status-chip, #mic-popover, #model-popover, .circle-pop, .circle-bar, .circle-err, .circle-orb {
+      background: Canvas; color: CanvasText; border-color: CanvasText;
+    }
+    .live-track { -webkit-mask-image: none; mask-image: none; }
+    .model-chip, .circle-ctl, .pill-btn { border: 1px solid ButtonText; background: ButtonFace; color: ButtonText; }
+    .circle-ctl.primary, .pill-btn.primary { forced-color-adjust: none; background: ButtonText; color: ButtonFace; }
+    .mic-opt.active, .model-opt.active { forced-color-adjust: none; background: Highlight; color: HighlightText; }
+    .recovery-title, .circle-timer, .circle-status, .model-opt-tag { color: CanvasText; }
+    /* These marks are background-only, which high contrast would erase: keep "recording" visible. */
+    .wave i, .dot, #caret, #pip, #bezel, #sliver { forced-color-adjust: none; background: Highlight; box-shadow: none; }
+    .state-idle .dot, .paused .dot { background: GrayText; }
+    .pill-btn, .btn, .gp-fix { box-sizing: border-box; border: 1px solid ButtonText; }
+    #gpill { --gp-ink: CanvasText; --gp-warn: CanvasText; --gp-hazard: CanvasText; }
+    #gpill .gp-fill { fill: Canvas; } #gpill .gp-sheen { display: none; } #gpill .gp-rim { stroke: CanvasText; stroke-width: 1; }
+    #gpill :is(#gp-text, #gp-time, .gp-words, .gp-issue .m, .gp-issue .d, .gp-prog) { color: CanvasText; }
+    #gpill .gp-well { forced-color-adjust: none; background: #181614; }
+    #gpill .gp-track i { forced-color-adjust: none; background: Highlight; }
+    .gp-opt:hover, .gp-opt[aria-selected="true"] { forced-color-adjust: none; background: Highlight; color: HighlightText; }
   }
 </style>
 </head>
 <body>
 
 <div id="tip" hidden></div>
+
+<!-- Announces a runaway countdown once when it starts; the ticking copies stay silent. -->
+<div id="runaway-live" class="sr-only" role="status"></div>
 
 <!-- dictation -->
 <div id="notch" class="surface" aria-live="polite">
@@ -480,8 +806,15 @@
   <div id="notch-transfer" hidden></div>
 </div>
 
-<div id="pill" class="surface interactive" data-layout="classic" aria-live="polite">
+<div id="pill" class="surface interactive" data-layout="classic" data-menu-below="false" aria-live="polite">
+  <div id="pill-live-bubble" hidden><div class="live-track" id="pill-live-track"></div></div>
+  <div id="pill-model-status" class="model-status-chip" hidden>
+    <span class="spinner" id="pill-ms-spin"></span>
+    <span id="pill-ms-text"></span>
+    <button class="pill-btn" id="pill-ms-fallback" type="button" data-action="modelStatus.useFallback" hidden></button>
+  </div>
   <div id="mic-popover" hidden role="listbox" aria-label="Choose microphone"></div>
+  <div id="model-popover" hidden role="listbox" aria-label="Choose speech model"></div>
   <div id="cmd-note-chip" class="cmd-chip" hidden>
     <span class="cmd-agent" id="cmd-chip-agent">Agent</span>
     <span class="cmd-note" id="cmd-chip-note">Working…</span>
@@ -489,9 +822,14 @@
       <svg width="9" height="9" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 1l8 8M9 1L1 9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
     </button>
   </div>
+  <div id="runaway-chip" class="cmd-chip" aria-live="off" hidden>
+    <svg width="13" height="13" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="4.8"/><path d="M6 3.4V6l1.8 1.1"/></svg>
+    <span id="runaway-text"></span>
+  </div>
   <div class="body glass">
     <div id="pill-transfer" hidden></div>
     <div class="pill-top" id="pill-top">
+      <button class="model-chip" id="pill-model-btn" type="button" data-mark="resonant-dots" aria-haspopup="listbox" aria-expanded="false" aria-label="Speech model" hidden data-win-tip="Switch speech model"></button>
       <span class="dot" id="pill-dot"></span>
       <span class="spinner" id="pill-spin" hidden></span>
       <span class="check-ico" id="pill-check" hidden>
@@ -499,7 +837,7 @@
       </span>
       <span class="mode-tag" id="pill-mode" hidden>Dictation</span>
       <span class="text"><span class="err-title" id="pill-err-title" hidden></span><bdi></bdi></span>
-      <span class="timer" id="pill-timer" hidden>0:00</span>
+      <span class="timer" id="pill-timer" aria-live="off" hidden>0:00</span>
       <span class="wave" id="pill-wave" data-bars="11"></span>
       <button class="pill-btn primary" id="pill-err-btn" type="button" hidden></button>
       <button class="pill-btn primary" id="pill-stop-btn" type="button" data-action="dictation.stop" hidden data-win-tip="Finish and insert dictation">Done</button>
@@ -519,7 +857,61 @@
         </button>
       </div>
     </div>
+    <div id="pill-paste-recovery" class="recovery-row" hidden>
+      <div class="recovery-copy">
+        <span class="recovery-title" id="pill-pr-title">Couldn’t auto-paste</span>
+        <span class="recovery-snippet" id="pill-pr-snippet"></span>
+      </div>
+      <div class="recovery-acts">
+        <button class="pill-btn" id="pill-pr-copy" type="button" data-action="pasteRecovery.copy">Copy</button>
+        <button class="pill-btn primary" id="pill-pr-paste" type="button" data-action="pasteRecovery.paste">Paste</button>
+        <button class="x" id="pill-pr-dismiss" type="button" data-action="pasteRecovery.dismiss" aria-label="Dismiss" data-win-tip="Dismiss (Esc)">
+          <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 1l8 8M9 1L1 9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </div>
   </div>
+</div>
+
+<div id="circle" class="surface interactive" data-menu-below="true" aria-live="polite">
+  <div class="circle-orb glass" id="circle-orb" role="button" aria-label="Start dictation">
+    <span class="d7-host" id="circle-mark" data-mark="resonant-dots"></span>
+    <span class="wave sm" id="circle-wave" data-bars="5" hidden></span>
+    <span class="circle-timer" id="circle-timer" hidden>0:00</span>
+    <span class="circle-status" id="circle-status" hidden>Done</span>
+  </div>
+  <div class="circle-err" id="circle-err" hidden></div>
+  <div id="circle-transfer" class="glass" style="border-radius:10px;padding:6px 10px;" hidden></div>
+  <div class="circle-bar" id="circle-bar">
+    <button class="circle-ctl" id="circle-model-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="Speech model" data-win-tip="Switch speech model">Model</button>
+    <button class="circle-ctl" id="circle-mic-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="Microphone" data-win-tip="Switch microphone">Mic</button>
+    <button class="circle-ctl primary" id="circle-stop-btn" type="button" data-action="dictation.stop" hidden data-win-tip="Finish and insert dictation">Done</button>
+    <button class="circle-ctl" id="circle-cancel-btn" type="button" data-action="dictation.cancel" hidden data-win-tip="Cancel dictation (Esc)">Cancel</button>
+  </div>
+  <div id="circle-mic-popover" class="circle-pop" hidden role="listbox" aria-label="Choose microphone"></div>
+  <div id="circle-model-popover" class="circle-pop" hidden role="listbox" aria-label="Choose speech model"></div>
+</div>
+
+<!-- The Glass Pill: same drawing, sizes and menus as the Mac. -->
+<div id="gpill" class="surface interactive">
+  <svg class="gp-glass" aria-hidden="true">
+    <defs>
+      <linearGradient id="gp-sheen-g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".13"/><stop offset=".48" stop-color="#fff" stop-opacity="0"/></linearGradient>
+      <linearGradient id="gp-rim-g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".62"/><stop offset=".28" stop-color="#fff" stop-opacity=".2"/><stop offset=".56" stop-color="#fff" stop-opacity=".09"/><stop offset="1" stop-color="#fff" stop-opacity=".34"/></linearGradient>
+    </defs>
+    <g id="gp-shape"><path class="gp-fill"/><path class="gp-sheen" fill="url(#gp-sheen-g)"/><path class="gp-rim"/></g>
+  </svg>
+  <div id="gp-menu" hidden></div>
+  <div id="gp-row">
+    <div id="gp-in">
+      <span class="gp-well" id="gp-disc" role="img" data-zone="model"><span class="gp-mark" id="gp-mark"></span><canvas id="gp-dots" aria-hidden="true"></canvas></span>
+      <span id="gp-text" data-zone="waveform" hidden></span>
+      <canvas id="gp-wave" data-zone="waveform" aria-hidden="true"></canvas>
+      <span id="gp-time" aria-live="off" hidden></span>
+      <button id="gp-slot" type="button" data-zone="mic"></button>
+    </div>
+  </div>
+  <span id="gp-status" class="sr-only" role="status"></span>
 </div>
 
 <div id="orb" class="surface interactive"><canvas id="orb-canvas" aria-hidden="true"></canvas></div>
@@ -535,8 +927,11 @@
 <div id="pip" class="surface"></div>
 
 <div id="callout" class="interactive" hidden>
-  <div id="callout-live" style="display:flex;align-items:center;gap:8px;">
-    <span class="dot"></span>
+  <div id="callout-live">
+    <span class="dot" id="callout-dot"></span>
+    <span id="callout-warn-ico" hidden>
+      <svg width="13" height="13" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="4.8"/><path d="M6 3.4V6l1.8 1.1"/></svg>
+    </span>
     <span id="callout-text">Listening</span>
     <button class="pill-btn stop" type="button" data-action="dictation.stop">Stop</button>
   </div>
@@ -546,6 +941,7 @@
 <!-- meeting -->
 <div id="mnotch" class="surface interactive">
   <div class="bar glass">
+    <span class="m-pause-ico" id="mnotch-pause-ico" aria-hidden="true"></span>
     <span class="dot"></span>
     <span class="m-time">0:00</span>
     <span class="m-title"></span>
@@ -613,6 +1009,25 @@
   </div>
 </div>
 
+<div id="notice" class="surface interactive" role="status" aria-live="polite" aria-atomic="true">
+  <div class="toast glass">
+    <span class="notice-ico" id="notice-saved-ico">
+      <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="9" r="7.2"/><path d="M5.9 9.3l2.1 2.1 4.2-4.6"/></svg>
+    </span>
+    <span class="notice-ico" id="notice-stopped-ico" hidden>
+      <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.6 7.4V4.6a2.6 2.6 0 0 0-5-1M6.4 6.4v2.2a2.6 2.6 0 0 0 4 2.2M3.8 8.6a5.2 5.2 0 0 0 8.5 4M14.2 8.6a5.2 5.2 0 0 1-.4 2M9 13.8v2.4M2.5 2.5l13 13"/></svg>
+    </span>
+    <div class="notice-copy">
+      <strong id="notice-title"></strong>
+      <span id="notice-detail"></span>
+    </div>
+    <button class="icon-btn" type="button" data-action="notice.dismiss" aria-label="Dismiss" data-win-tip="Dismiss">
+      <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 1l8 8M9 1L1 9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+    </button>
+    <div class="countdown-bar" id="notice-bar"></div>
+  </div>
+</div>
+
 <div id="cmd-reply" class="surface interactive" role="dialog" aria-label="Agent reply">
   <div class="card glass">
     <div class="cmd-head">
@@ -643,7 +1058,12 @@
   const MIC_OFF = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" aria-hidden="true"><path d="M8 5V3a2 2 0 0 0-3.8-.9M4 4.5V5.5a2 2 0 0 0 3.2 1.6M2.2 5.8a3.8 3.8 0 0 0 6.1 3M6 9.6V11M1.5 1.5l9 9"/></svg>';
   const PAUSE = '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><rect x="2.5" y="2" width="2.4" height="8" rx=".8" fill="currentColor"/><rect x="7.1" y="2" width="2.4" height="8" rx=".8" fill="currentColor"/></svg>';
   const PLAY = '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M3.5 2.2v7.6a.6.6 0 0 0 .9.5l6-3.8a.6.6 0 0 0 0-1L4.4 1.7a.6.6 0 0 0-.9.5z" fill="currentColor"/></svg>';
+  const CLOCK = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="4.8"/><path d="M6 3.4V6l1.8 1.1"/></svg>';
   const DOWNLOAD_ICO = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="currentColor" fill-opacity="0.18"/><path d="M8 4.4v5.8M5.6 8.1L8 10.6l2.4-2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const D7_MARK = '<svg class="d7-mark" width="14" height="14" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true"><circle cx="7" cy="7" r="1.45"/><circle cx="7" cy="2.6" r="1.15"/><circle cx="10.8" cy="4.8" r="1.15"/><circle cx="10.8" cy="9.2" r="1.15"/><circle cx="7" cy="11.4" r="1.15"/><circle cx="3.2" cy="9.2" r="1.15"/><circle cx="3.2" cy="4.8" r="1.15"/></svg>';
+  $("pill-model-btn").innerHTML = D7_MARK;
+  $("circle-mark").innerHTML = D7_MARK;
+  $("mnotch-pause-ico").innerHTML = PAUSE;
 
   for (const w of document.querySelectorAll(".wave")) {
     const n = Number(w.dataset.bars || 7);
@@ -651,10 +1071,11 @@
   }
 
   const DICTATION_SURFACES = {
-    notch: "notch", bottomPill: "pill", glassOrb: "orb", caretDot: "caret", bezelSlit: "bezel",
+    notch: "notch", bottomPill: "pill", glassOrb: "orb", glassCircle: "circle", caretDot: "caret", bezelSlit: "bezel",
     menuBarGlyph: "glyph", leftMarginSliver: "sliver", cornerChamfer: "chamfer", windowCornerPip: "pip",
+    cursorDot: "caret", leftSliver: "sliver", // aliases
   };
-  const ALL = ["notch", "pill", "orb", "caret", "bezel", "glyph", "sliver", "chamfer", "pip", "mnotch", "medge", "learn", "hint", "cmd-reply"];
+  const ALL = ["notch", "pill", "gpill", "circle", "orb", "caret", "bezel", "glyph", "sliver", "chamfer", "pip", "mnotch", "medge", "learn", "hint", "notice", "cmd-reply"];
   const ORB_SIZES = { small: 30, medium: 42, large: 58 };
   const ORB_OPTICS = {
     clear:    { clear: 1, absorb: [0.08, 0.05, 0.03], coreA: [0.46, 0.90, 1.00], coreB: [0.84, 0.72, 1.00], caustic: [0.82, 0.96, 1.00] },
@@ -908,9 +1329,24 @@
   let current = { kind: "hidden" };
   let targetLevel = 0, level = 0, phase = 0, live = false;
   let micPickerOpen = false;
+  let modelPickerOpen = false;
   let pillTimerStart = null;
   let countdownRaf = null;
   const shown = new Set();
+
+  function closePickers() {
+    micPickerOpen = false;
+    modelPickerOpen = false;
+    $("mic-popover").hidden = true;
+    $("model-popover").hidden = true;
+    $("circle-mic-popover").hidden = true;
+    $("circle-model-popover").hidden = true;
+    $("pill-mic-btn")?.setAttribute("aria-expanded", "false");
+    $("pill-model-btn")?.setAttribute("aria-expanded", "false");
+    $("circle-mic-btn")?.setAttribute("aria-expanded", "false");
+    $("circle-model-btn")?.setAttribute("aria-expanded", "false");
+    $("circle")?.classList.remove("menu-open");
+  }
 
   function show(ids) {
     for (const id of ALL) {
@@ -925,11 +1361,11 @@
         setTimeout(() => { if (!shown.has(id)) el.hidden = true; }, 190);
       } else if (!on) el.hidden = true;
     }
-    if (!shown.has("pill") && micPickerOpen) {
-      micPickerOpen = false;
-      $("mic-popover").hidden = true;
+    if (!shown.has("pill") && !shown.has("circle") && (micPickerOpen || modelPickerOpen)) {
+      closePickers();
     }
     queueRegions();
+    syncAnimationLoop();
   }
 
   const clamp01 = (v) => Math.max(0, Math.min(1, Number(v) || 0));
@@ -953,6 +1389,14 @@
     if (value) el.classList.add(prefix + value);
   }
 
+  function setText(el, text) { if (el.textContent !== text) el.textContent = text; }
+
+  // The runaway guard's countdown ("No voice detected — saving in 29s"), only while recording.
+  function runawayHint(s) {
+    const isLive = s.state === "recording" || s.state === "listening";
+    return s.kind === "dictation" && isLive && typeof s.runawayWarningHint === "string" ? s.runawayWarningHint.trim() : "";
+  }
+
   // Instant 0ms tooltip engine for [data-win-tip]
   const tipEl = $("tip");
   function showTipFor(el) {
@@ -963,7 +1407,10 @@
     const r = el.getBoundingClientRect();
     const tw = tipEl.offsetWidth, th = tipEl.offsetHeight;
     const left = Math.max(6, Math.min(innerWidth - tw - 6, r.left + r.width / 2 - tw / 2));
-    const top = r.top > th + 10 ? r.top - th - 6 : r.bottom + 6;
+    const preferBelow = el.closest?.('[data-menu-below="true"]');
+    const top = preferBelow
+      ? (r.bottom + 6 + th <= innerHeight - 6 ? r.bottom + 6 : Math.max(6, r.top - th - 6))
+      : (r.top > th + 10 ? r.top - th - 6 : r.bottom + 6);
     tipEl.style.left = Math.round(left) + "px";
     tipEl.style.top = Math.round(top) + "px";
   }
@@ -975,8 +1422,7 @@
     if (!e.relatedTarget || !e.relatedTarget.closest?.("[data-win-tip]")) tipEl.hidden = true;
   });
 
-  function renderMicPopover(s) {
-    const pop = $("mic-popover");
+  function renderMicPopoverInto(pop, btn, s, isOpen) {
     const mics = Array.isArray(s.availableMics) ? s.availableMics : [];
     const sel = s.micSelection || "automatic";
     pop.innerHTML = "";
@@ -987,25 +1433,62 @@
 
     const opts = [{ id: "automatic", name: "Automatic (System default)" }, ...mics];
     for (const m of opts) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "mic-opt" + (sel === m.id ? " active" : "");
-      btn.setAttribute("role", "option");
-      btn.setAttribute("aria-selected", sel === m.id ? "true" : "false");
-      btn.dataset.micId = m.id;
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "mic-opt" + (sel === m.id ? " active" : "");
+      b.setAttribute("role", "option");
+      b.setAttribute("aria-selected", sel === m.id ? "true" : "false");
+      b.dataset.micId = m.id;
       const span = document.createElement("span");
       span.className = "mic-opt-name";
       span.textContent = m.name + (m.isDefault ? " (Default)" : "");
-      btn.appendChild(span);
+      b.appendChild(span);
       if (sel === m.id) {
         const chk = document.createElement("span");
         chk.innerHTML = '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 6.5l2.5 2.5L10 3"/></svg>';
-        btn.appendChild(chk);
+        b.appendChild(chk);
       }
-      pop.appendChild(btn);
+      pop.appendChild(b);
     }
-    pop.hidden = !micPickerOpen;
-    $("pill-mic-btn").setAttribute("aria-expanded", micPickerOpen ? "true" : "false");
+    pop.hidden = !isOpen;
+    btn?.setAttribute("aria-expanded", isOpen ? "true" : "false");
+  }
+
+  function renderModelPopoverInto(pop, btn, s, isOpen) {
+    const models = Array.isArray(s.availableModels) ? s.availableModels : [];
+    const activeId = s.activeModelId || "";
+    pop.innerHTML = "";
+    const hdr = document.createElement("div");
+    hdr.className = "mic-pop-h";
+    hdr.textContent = "Speech model";
+    pop.appendChild(hdr);
+
+    for (const m of models) {
+      const b = document.createElement("button");
+      b.type = "button";
+      const isCur = m.isActive || m.id === activeId;
+      b.className = "model-opt" + (isCur ? " active" : "");
+      b.setAttribute("role", "option");
+      b.setAttribute("aria-selected", isCur ? "true" : "false");
+      b.dataset.modelId = m.id;
+      const span = document.createElement("span");
+      span.className = "mic-opt-name";
+      span.textContent = m.name || m.id;
+      b.appendChild(span);
+      if (!m.downloaded) {
+        const tag = document.createElement("span");
+        tag.className = "model-opt-tag";
+        tag.textContent = "Download";
+        b.appendChild(tag);
+      } else if (isCur) {
+        const chk = document.createElement("span");
+        chk.innerHTML = '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 6.5l2.5 2.5L10 3"/></svg>';
+        b.appendChild(chk);
+      }
+      pop.appendChild(b);
+    }
+    pop.hidden = !isOpen;
+    btn?.setAttribute("aria-expanded", isOpen ? "true" : "false");
   }
 
   // Updates the row in place (built once per container) so the bar's width transition runs
@@ -1074,7 +1557,7 @@
     if (r.detail.textContent !== detail) r.detail.textContent = detail;
   }
 
-  function renderPill(s, st, text) {
+  function renderPill(s, st, text, runaway) {
     const p = $("pill");
     const locked = !!s.locked;
     const isIdle = st === "idle";
@@ -1082,22 +1565,53 @@
     const isProc = st === "processing" || st === "transcribing";
     const isDone = st === "done";
     const isErr = st === "error";
+    const isPasteRecovery = st === "pasteRecovery" && !!s.pasteRecovery;
     const isLive = st === "recording" || st === "listening";
 
-    p.dataset.layout = ["compact", "classic", "minimal"].includes(s.bottomPillLayout) ? s.bottomPillLayout : "classic";
+    p.dataset.layout = ["compact", "classic", "minimal", "glass"].includes(s.bottomPillLayout) ? s.bottomPillLayout : "classic";
+    p.dataset.menuBelow = s.pillMenuBelow ? "true" : "false";
+    const isGlass = p.dataset.layout === "glass";
     p.classList.toggle("state-locked", locked && isLive);
     p.classList.toggle("state-transfer", isTransfer);
+    p.classList.toggle("has-runaway", !!runaway);
+    $("runaway-chip").hidden = !runaway || p.dataset.layout === "classic";
+    setText($("runaway-text"), runaway);
 
     const transferEl = $("pill-transfer");
+    const recoveryEl = $("pill-paste-recovery");
+    const liveBubbleEl = $("pill-live-bubble");
+    const modelStatusEl = $("pill-model-status");
     const pillTop = $("pill-top");
-    if (isTransfer) {
+    if (isPasteRecovery) {
       pillTimerStart = null;
-      micPickerOpen = false;
+      closePickers();
       p.querySelector(".body").dataset.action = "";
       pillTop.hidden = true;
       $("pill-meta").hidden = true;
       $("cmd-note-chip").hidden = true;
-      $("mic-popover").hidden = true;
+      transferEl.hidden = true;
+      liveBubbleEl.hidden = true;
+      modelStatusEl.hidden = true;
+      const pr = s.pasteRecovery;
+      $("pill-pr-title").textContent =
+        pr.reason === "pastedNotSent"
+          ? "Pasted, not sent"
+          : (pr.copied ? "Copied — Ctrl+V to paste" : "Can’t auto-paste");
+      $("pill-pr-snippet").textContent = pr.snippet || "";
+      $("pill-pr-copy").textContent = pr.copied ? "Copied" : "Copy";
+      recoveryEl.hidden = false;
+      return;
+    }
+    recoveryEl.hidden = true;
+    if (isTransfer) {
+      pillTimerStart = null;
+      closePickers();
+      p.querySelector(".body").dataset.action = "";
+      pillTop.hidden = true;
+      $("pill-meta").hidden = true;
+      $("cmd-note-chip").hidden = true;
+      liveBubbleEl.hidden = true;
+      modelStatusEl.hidden = true;
       transferEl.hidden = false;
       renderTransferInto(transferEl, s.modelTransfer);
       return;
@@ -1105,10 +1619,53 @@
     pillTop.hidden = false;
     transferEl.hidden = true;
 
-    p.querySelector(".body").dataset.action = isIdle ? "startDictation" : "";
+    const ms = s.modelStatus;
+    if (ms && (isLive || isProc)) {
+      const pct = typeof ms.progress === "number" && isFinite(ms.progress)
+        ? ` ${Math.round(clamp01(ms.progress) * 100)}%`
+        : "";
+      const label =
+        ms.kind === "bufferingAtStop"
+          ? `Finishing ${ms.modelName}…`
+          : ms.kind === "downloadingForNext"
+            ? `Downloading ${ms.modelName}${pct}`
+            : `Preparing ${ms.modelName}…`;
+      $("pill-ms-text").textContent = label;
+      const fbBtn = $("pill-ms-fallback");
+      if (ms.fallbackModelName) {
+        fbBtn.textContent = `Use ${ms.fallbackModelName}`;
+        fbBtn.hidden = false;
+      } else {
+        fbBtn.hidden = true;
+      }
+      modelStatusEl.hidden = false;
+    } else {
+      modelStatusEl.hidden = true;
+    }
 
-    $("pill-dot").hidden = isProc || isDone;
-    $("pill-spin").hidden = !isProc;
+    const showLiveBubble = isLive && !!text && p.dataset.layout !== "minimal";
+    if (showLiveBubble) {
+      const track = $("pill-live-track");
+      liveBubbleEl.hidden = false;
+      if (track.textContent !== text) track.textContent = text;
+      // Keep the newest words in view; the pill may still be hidden on the first
+      // render (scrollWidth 0), so pin again once it has laid out.
+      track.scrollLeft = track.scrollWidth;
+      requestAnimationFrame(() => { track.scrollLeft = track.scrollWidth; });
+    } else {
+      liveBubbleEl.hidden = true;
+    }
+
+    p.querySelector(".body").dataset.action = "";
+
+    const hasModels = Array.isArray(s.availableModels) && s.availableModels.length > 0;
+    const modelBtn = $("pill-model-btn");
+    modelBtn.hidden = !(isGlass && hasModels);
+    modelBtn.setAttribute("data-win-tip", s.activeModelName ? `Model: ${s.activeModelName} · Click to switch` : "Switch speech model");
+    modelBtn.setAttribute("aria-label", s.activeModelName ? `Speech model: ${s.activeModelName}` : "Speech model");
+
+    $("pill-dot").hidden = isProc || isDone || (isGlass && hasModels);
+    $("pill-spin").hidden = !isProc || isGlass;
     $("pill-check").hidden = !isDone;
     $("pill-wave").hidden = !isLive;
 
@@ -1160,7 +1717,7 @@
     } else if (isErr) {
       bdi.textContent = text;
     } else {
-      bdi.textContent = text || "Listening…";
+      bdi.textContent = (showLiveBubble || !text) ? "Listening…" : text;
     }
     p.querySelector(".text").classList.toggle("errline", isErr);
 
@@ -1200,10 +1757,17 @@
     }
 
     const hintEl = $("pill-hint");
-    hintEl.innerHTML = isLive
-      ? (locked ? '<kbd>Esc</kbd> to cancel · Done to insert' : '<kbd>Esc</kbd> to cancel')
-      : isErr ? '<kbd>Esc</kbd> to dismiss'
-      : isIdle ? `Press <kbd>${hk.replace(/</g, "&lt;")}</kbd> or click` : "";
+    if (runaway) {
+      if (!hintEl.querySelector(".runaway-copy")) hintEl.innerHTML = `${CLOCK}<span class="runaway-copy"></span>`;
+      setText(hintEl.querySelector(".runaway-copy"), runaway);
+      hintEl.setAttribute("aria-live", "off");
+    } else {
+      hintEl.removeAttribute("aria-live");
+      hintEl.innerHTML = isLive
+        ? (locked ? '<kbd>Esc</kbd> to cancel · Done to insert' : '<kbd>Esc</kbd> to cancel')
+        : isErr ? '<kbd>Esc</kbd> to dismiss'
+        : isIdle ? `Press <kbd>${hk.replace(/</g, "&lt;")}</kbd> or click` : "";
+    }
     hintEl.hidden = isProc || isDone;
 
     const lockBtn = $("pill-lock-btn");
@@ -1225,13 +1789,682 @@
     micBtn.hidden = isProc || isDone;
 
     $("pill-meta").hidden = isProc || isDone;
-    if (micPickerOpen) renderMicPopover(s); else $("mic-popover").hidden = true;
+    if (micPickerOpen) renderMicPopoverInto($("mic-popover"), $("pill-mic-btn"), s, true); else $("mic-popover").hidden = true;
+    if (modelPickerOpen) renderModelPopoverInto($("model-popover"), $("pill-model-btn"), s, true); else $("model-popover").hidden = true;
+  }
+
+  function renderCircle(s, st, text) {
+    const c = $("circle");
+    const isIdle = st === "idle";
+    const isTransfer = isIdle && !!s.modelTransfer;
+    const isProc = st === "processing" || st === "transcribing";
+    const isDone = st === "done";
+    const isErr = st === "error";
+    const isLive = st === "recording" || st === "listening";
+    c.dataset.menuBelow = s.pillMenuBelow === false ? "false" : "true";
+    c.classList.toggle("state-locked", !!s.locked && isLive);
+    c.classList.toggle("menu-open", micPickerOpen || modelPickerOpen);
+
+    const ct = $("circle-transfer");
+    if (isTransfer) {
+      pillTimerStart = null;
+      closePickers();
+      $("circle-orb").hidden = true;
+      $("circle-bar").hidden = true;
+      $("circle-err").hidden = true;
+      ct.hidden = false;
+      renderTransferInto(ct, s.modelTransfer);
+      return;
+    }
+    ct.hidden = true;
+    $("circle-orb").hidden = false;
+    $("circle-bar").hidden = false;
+
+    const markEl = $("circle-mark");
+    const waveEl = $("circle-wave");
+    const timerEl = $("circle-timer");
+    const statusEl = $("circle-status");
+    const errEl = $("circle-err");
+
+    markEl.hidden = isLive || isDone;
+    waveEl.hidden = !isLive;
+    if (isLive) {
+      if (pillTimerStart === null) pillTimerStart = performance.now() - (Number(s.elapsedSeconds) || 0) * 1000;
+      const secs = Math.max(Number(s.elapsedSeconds) || 0, Math.floor((performance.now() - pillTimerStart) / 1000));
+      timerEl.textContent = fmt(secs);
+      timerEl.hidden = false;
+    } else {
+      pillTimerStart = null;
+      timerEl.hidden = true;
+    }
+    if (isDone) {
+      statusEl.textContent = s.doneText || "Done";
+      statusEl.hidden = false;
+    } else if (isProc) {
+      statusEl.textContent = s.processingStage ? "…" : "Work";
+      statusEl.hidden = true;
+    } else {
+      statusEl.hidden = true;
+    }
+    if (isErr) {
+      errEl.textContent = s.errorTitle ? `${s.errorTitle}: ${text}` : text;
+      errEl.hidden = false;
+    } else {
+      errEl.hidden = true;
+    }
+
+    const orbEl = $("circle-orb");
+    orbEl.setAttribute(
+      "data-win-tip",
+      isLive ? "Click to finish · Drag to move" : `Click or press ${s.hotkeyLabel || "Right Alt"} to dictate · Drag to move`
+    );
+    orbEl.setAttribute("aria-label", isLive ? "Finish dictation" : "Start dictation");
+    $("circle-model-btn").textContent = s.activeModelName ? s.activeModelName.split(" ")[0] : "Model";
+    $("circle-model-btn").setAttribute("aria-label", s.activeModelName ? `Speech model: ${s.activeModelName}` : "Speech model");
+    $("circle-mic-btn").textContent = s.micName ? s.micName.split(" ")[0] : "Mic";
+    $("circle-mic-btn").setAttribute("aria-label", s.micName ? `Microphone: ${s.micName}` : "Microphone");
+    $("circle-stop-btn").hidden = !isLive;
+    $("circle-cancel-btn").hidden = isIdle || isDone;
+
+    if (micPickerOpen) renderMicPopoverInto($("circle-mic-popover"), $("circle-mic-btn"), s, true);
+    else $("circle-mic-popover").hidden = true;
+    if (modelPickerOpen) renderModelPopoverInto($("circle-model-popover"), $("circle-model-btn"), s, true);
+    else $("circle-model-popover").hidden = true;
+  }
+
+  // ── Glass Pill ────────────────────────────────────────────────────────
+  // A port of the Mac's GlassDictationPill.swift: the menu is a drop of the
+  // pill's own glass that rises out of it and stays joined by a neck.
+  const glassPill = (() => {
+    const H = 34, DISC = 21, GAP = 8, INSET = 6.5, R = 17, MENU_GAP = 13, MENU_R = 13, ROW = 26, PAD = 5, NOTE = 21;
+    const MENU_W = 233, WORDS_MAX = 267, OVERHANG = 13, WAVE_W = 73, BOTTOM = 18, BARS = 15;
+    const mid = (a, b, t) => a + (b - a) * t;
+    const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+    const ease = (t) => { t = clamp(t); return t * t * (3 - 2 * t); };
+    const ramp = (a, b, x) => ease((x - a) / (b - a));
+    const calm = () => !!orbReducedMotion?.matches;
+    const esc = (t) => String(t ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+
+    const svg = (size, body, extra = "") => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true" ${extra}>${body}</svg>`;
+    const line = (size, body, w = 2) => svg(size, body, `fill="none" stroke="currentColor" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round"`);
+    const I_MIC = '<rect x="8.5" y="2.5" width="7" height="12" rx="3.5"/><path d="M5 11.5a7 7 0 0 0 14 0M12 18.5v3"/>';
+    const I_CHECK = '<path d="M5 12.5l4.5 4.5L19 7"/>';
+    const I_X = '<path d="M6 6l12 12M18 6L6 18"/>';
+    const I_CMD = '<path d="M5 7l5 5-5 5M12.5 18H19"/>';
+    const SLOT = {
+      mic: line(14, I_MIC),
+      lock: line(13, '<rect x="5" y="10.5" width="14" height="10" rx="2.5"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/>'),
+      memo: line(13, '<path d="M5 3.5h14v11L13.5 20.5H5zM8.5 8.5h7M8.5 12.5h4"/>'),
+      command: line(12, I_CMD, 2.4),
+      check: line(13, I_CHECK, 2.4),
+      down: line(13, '<path d="M12 4v13M6.5 11.5L12 17l5.5-5.5M5 21h14"/>'),
+      cancel: line(11, I_X, 2.6),
+      hazard: svg(14, '<path fill="currentColor" fill-rule="evenodd" d="M10.2 3.6a2.1 2.1 0 0 1 3.6 0l8.6 15a2.1 2.1 0 0 1-1.8 3.1H3.4a2.1 2.1 0 0 1-1.8-3.1zM12 8.2a1.1 1.1 0 0 0-1.1 1.2l.3 5a.8.8 0 0 0 1.6 0l.3-5A1.1 1.1 0 0 0 12 8.2zm0 8.4a1.2 1.2 0 1 0 0 2.4 1.2 1.2 0 0 0 0-2.4z"/>', 'style="margin-top:-1.5px"'),
+    };
+    // size: how wide the mark's ink runs in the 21 disc. box: that ink, centred by eye.
+    const MAKERS = {
+      nvidia: { name: "NVIDIA", tint: "#8fd400", ink: "#76b900", size: 15, box: "0 0 24 24", body: '<path d="M8.948 8.798v-1.43a6.7 6.7 0 0 1 .424-.018c3.922-.124 6.493 3.374 6.493 3.374s-2.774 3.851-5.75 3.851c-.398 0-.787-.062-1.158-.185v-4.346c1.528.185 1.837.857 2.747 2.385l2.04-1.714s-1.492-1.952-4-1.952a6.016 6.016 0 0 0-.796.035m0-4.735v2.138l.424-.027c5.45-.185 9.01 4.47 9.01 4.47s-4.08 4.964-8.33 4.964c-.37 0-.733-.035-1.095-.097v1.325c.3.035.61.062.91.062 3.957 0 6.82-2.023 9.593-4.408.459.371 2.34 1.263 2.73 1.652-2.633 2.208-8.772 3.984-12.253 3.984-.335 0-.653-.018-.971-.053v1.864H24V4.063zm0 10.326v1.131c-3.657-.654-4.673-4.46-4.673-4.46s1.758-1.944 4.673-2.262v1.237H8.94c-1.528-.186-2.73 1.245-2.73 1.245s.68 2.412 2.739 3.11M2.456 10.9s2.164-3.197 6.5-3.533V6.201C4.153 6.59 0 10.653 0 10.653s2.35 6.802 8.948 7.42v-1.237c-4.84-.6-6.492-5.936-6.492-5.936z"/>' },
+      cohere: { name: "Cohere", tint: "#ff7759", size: 12, box: "1 .8 22.6 22.6", body: '<path d="M8.1 14.3c.7 0 2.1 0 4-.8 2.2-.9 6.6-2.6 9.8-4.3C24.1 8 25 5 22.8 2.5 21.6 1.1 19.8.8 17.5.8H8.4C4.6.8 1.6 3.9 1.6 7.6s2.9 6.7 6.5 6.7Z" fill="#39594D"/><path d="M9.6 18.9c0-1.8 1.1-3.4 2.8-4.1l3.4-1.4c3.5-1.4 7.3 1.1 7.3 4.9 0 2.9-2.4 5.3-5.3 5.3h-3.7c-2.5 0-4.5-2.1-4.5-4.7Z" fill="#D18EE2"/><circle cx="4.9" cy="19.2" r="3.9" fill="#FF7759"/>' },
+      qwen: { name: "Qwen", tint: "#9a96ff", ink: "#8f8bff", size: 13, box: "0 0 24 24", body: '<path d="M23.919 14.545 20.817 9.17l1.47-2.544a.56.56 0 0 0 0-.566l-1.633-2.83a.57.57 0 0 0-.49-.283h-6.207L12.487.402a.57.57 0 0 0-.49-.284H8.732a.56.56 0 0 0-.49.284L5.139 5.775h-2.94a.56.56 0 0 0-.49.284L.077 8.887a.56.56 0 0 0 0 .567L3.18 14.83l-1.47 2.545a.56.56 0 0 0 0 .566l1.634 2.83a.57.57 0 0 0 .49.283h6.205l1.47 2.545a.57.57 0 0 0 .49.284h3.266a.57.57 0 0 0 .49-.284l3.104-5.375h2.94a.57.57 0 0 0 .49-.283l1.634-2.828a.55.55 0 0 0-.004-.568M8.733.686l1.634 2.828-1.634 2.828H21.8L20.164 9.17H7.425L5.63 6.06Zm1.306 19.801-6.205-.002 1.634-2.83h3.265L2.201 6.344h3.267q3.182 5.517 6.367 11.032zm10.124-5.66L18.53 12l-6.532 11.315-1.634-2.83c2.129-3.673 4.25-7.351 6.373-11.028h3.592l3.102 5.374z"/>' },
+      fluid: { name: "FluidAudio", tint: "#38bdf8", size: 13, box: "0 0 24 24", body: '<path d="M12 2.5c3.4 4 5.6 7.1 5.6 10a5.6 5.6 0 0 1-11.2 0c0-2.9 2.2-6 5.6-10Z" fill="#0EA5E9"/><path d="M2.5 15.5c1.6 0 1.6-2 3.2-2s1.6 2 3.2 2 1.6-2 3.1-2 1.6 2 3.2 2 1.6-2 3.2-2 1.6 2 3.1 2" fill="none" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round"/>' },
+    };
+    // Same fallback as the Mac: no mark of its own gets a neutral glyph and Resonant's orange.
+    const NEUTRAL = { name: "", tint: "#ee6a3a", ink: "#fff", size: 11, box: "0 0 24 24", body: '<path d="M3 10v4M7.5 7v10M12 3.5v17M16.5 7v10M21 10v4" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>' };
+    const maker = (id) => MAKERS[id] || NEUTRAL;
+    const mark = (id, scale = 1) => {
+      const m = maker(id), px = (m.size * scale).toFixed(2);
+      return `<svg width="${px}" height="${px}" viewBox="${m.box}" fill="currentColor" style="color:${m.ink || "#fff"}" aria-hidden="true">${m.body}</svg>`;
+    };
+
+    const ruler = document.createElement("canvas").getContext("2d");
+    const textWidth = (t) => { ruler.font = `500 12px ${getComputedStyle(document.body).fontFamily}`; return Math.ceil(ruler.measureText(t).width); };
+
+    // Springs, described as Apple does: response in seconds, damping 1 = no overshoot.
+    const spring = (v) => ({ v, vel: 0 });
+    function step(s, target, response, damping, dt) {
+      const k = (2 * Math.PI / response) ** 2, c = 4 * Math.PI * damping / response;
+      for (let left = dt; left > 0;) {
+        const h = Math.min(left, 1 / 240);
+        s.vel += (k * (target - s.v) - c * s.vel) * h;
+        s.v += s.vel * h;
+        left -= h;
+      }
+    }
+    const settle = (s, t, tol = .0015) => {
+      if (Math.abs(s.v - t) >= tol || Math.abs(s.vel) >= tol * 14) return false;
+      s.v = t; s.vel = 0;
+      return true;
+    };
+
+    const root = $("gpill");
+    const el = { row: $("gp-row"), in: $("gp-in"), disc: $("gp-disc"), mark: $("gp-mark"), dots: $("gp-dots"), text: $("gp-text"), wave: $("gp-wave"), time: $("gp-time"), slot: $("gp-slot"), menu: $("gp-menu"), status: $("gp-status"), shape: $("gp-shape") };
+    const width = spring(0), rise = spring(0), spread = spring(0), slide = spring(1);
+    let targetW = 144, kind = "", makerId = null, ink = "#fff", models = [], startedAt = null;
+    let hover = null, closeTimer = null, dismissed = "";
+    let menu = null, menuKey = "", open = false, from = null, resizing = false;
+    let gather = 0, shapeKey = "";
+    const heights = new Array(BARS).fill(2), past = [];
+
+    // ── what the pill says ──
+    const isLive = () => kind === "listening";
+    /** An agent is at work on a command: the one thing to do about it is stop it. */
+    const agentRuns = () => kind === "working" && current.mode === "command" && current.state === "processing";
+    const locked = () => !!current.locked || current.hotkeyMode === "toggle";
+    const problem = () => (current.errorMessage || current.errorTitle || "Something went wrong").trim();
+    function hint() {
+      const key = current.hotkeyLabel || "Right Alt";
+      if (locked()) return `${key} or click to stop, Esc to cancel`;
+      return `Release ${key} to finish, or click to lock`;
+    }
+    const spoken = () => (isLive() ? String(current.previewText || "").replace(/\s+/g, " ").trim() : "");
+    /** Only the newest words fit, so only they are laid out. */
+    function tail(t) {
+      if (textWidth(t) <= 2 * WORDS_MAX) return t;
+      const words = t.split(" ");
+      let out = "";
+      while (words.length && textWidth(out) < 1.7 * WORDS_MAX) out = words.pop() + (out ? " " + out : "");
+      return out.slice(-160);
+    }
+    const listHeight = (n) => Math.min(5, n) * ROW + 2 * PAD;
+
+    /** What the drop over `zone` holds, or null. */
+    function contentFor(zone) {
+      if (!zone) return null;
+      if (kind === "issue") {
+        if (zone !== "mic") return null;
+        const message = problem(), lines = clamp(Math.ceil(textWidth(message) / 190), 1, 3);
+        return { key: "issue|" + message, type: "issue", zone, centred: true, live: true, w: MENU_W, h: 2 * PAD + Math.max(ROW, lines * 15 + 8) + ROW, message };
+      }
+      if (kind === "transfer") {
+        const t = current.modelTransfer || {};
+        return { key: `transfer|${t.statusText}|${!!t.detailText}`, type: "transfer", zone: "mic", centred: true, live: false, w: MENU_W, h: 2 * PAD + ROW + (t.detailText ? 18 : 0) + 18 };
+      }
+      if (zone === "model") {
+        const list = models;
+        if (!isLive() || !list.length) return null;
+        return { key: "models|" + list.map((m) => m.id + m.isActive + m.isDownloaded + m.statusText).join(), type: "models", zone, live: true, w: MENU_W, h: listHeight(list.length), list };
+      }
+      if (zone === "mic") {
+        if (!isLive()) return null;
+        const sel = current.micSelection || "automatic";
+        const list = [{ id: "automatic", name: "Automatic" }, ...(current.availableMics || [])].map((m) => ({ id: m.id, name: m.name, on: m.id === sel }));
+        if (!list.some((m) => m.on)) list[0].on = true;
+        const note = current.micPending ? "Switches when you next start talking" : "";
+        return { key: "mics|" + sel + note + list.map((m) => m.id).join(), type: "mics", zone, live: true, w: MENU_W, h: listHeight(list.length) + (note ? NOTE : 0), list, note };
+      }
+      let text = tail(spoken()), isHint = false;
+      if (!text) {
+        isHint = true;
+        if (kind === "working") {
+          const note = (current.commandStepNote || current.processingStage || "").trim();
+          text = current.mode === "command" && current.commandAgentName ? `${current.commandAgentName}: ${note || "Working…"}` : note || "Transcribing…";
+        } else if (isLive()) text = hint();
+        else return null;
+      }
+      const tw = textWidth(text);
+      return { key: "words", type: "words", zone: "waveform", centred: true, live: false, text, isHint, over: tw > WORDS_MAX - 26, w: Math.min(WORDS_MAX, Math.ceil((tw + 27) / 8) * 8), h: H };
+    }
+    function restingZone() {
+      if (kind === "issue") return dismissed === problem() ? null : "mic";
+      if (kind === "transfer") return "mic";
+      return spoken() ? "waveform" : null;
+    }
+
+    function placement(m) {
+      const w = width.v, y = (H - DISC) / 2;
+      let a, x;
+      if (m.centred) {
+        const aw = Math.max(DISC, Math.min(WAVE_W, w - 2 * (INSET + DISC + GAP)));
+        a = { x: (w - aw) / 2, y, w: aw, h: DISC };
+        x = (w - m.w) / 2;
+      } else if (m.zone === "model") {
+        a = { x: INSET, y, w: DISC, h: DISC };
+        x = -OVERHANG;
+      } else {
+        a = { x: w - INSET - DISC, y, w: DISC, h: DISC };
+        x = w + OVERHANG - m.w;
+      }
+      return { a, t: { x, y: -(MENU_GAP + m.h), w: m.w, h: m.h } };
+    }
+    const mixRect = (p, q, t) => ({ x: mid(p.x, q.x, t), y: mid(p.y, q.y, t), w: mid(p.w, q.w, t), h: mid(p.h, q.h, t) });
+    function currentPlacement() {
+      const to = placement(menu);
+      return from ? { a: mixRect(from.a, to.a, slide.v), t: mixRect(from.t, to.t, slide.v) } : to;
+    }
+
+    // ── what the menus hold ──
+    function fillWords(m) {
+      let w = el.menu.querySelector(".gp-words");
+      if (!w) {
+        el.menu.innerHTML = '<div class="gp-words"><span class="soft" aria-hidden="true"></span><span class="crisp"></span></div>';
+        w = el.menu.firstChild;
+      }
+      const crisp = w.querySelector(".crisp"), soft = w.querySelector(".soft"), old = crisp.textContent;
+      w.classList.toggle("hint", m.isHint);
+      w.classList.toggle("over", m.over);
+      if (old === m.text) return;
+      crisp.innerHTML = soft.innerHTML = `<b>${esc(m.text)}</b>`;
+      if (!m.over || !old || calm()) return;
+      // Older words glide left as new ones arrive at the right.
+      const end = old.split(" ").slice(-2).join(" "), at = m.text.lastIndexOf(end);
+      const added = at < 0 ? 0 : textWidth(m.text) - textWidth(m.text.slice(0, at + end.length));
+      if (added > 0) for (const s of [crisp, soft]) s.firstChild.animate([{ transform: `translateX(${added}px)` }, { transform: "none" }], { duration: 380, easing: "cubic-bezier(.2,.8,.3,1)" });
+    }
+    function fillList(m) {
+      const mics = m.type === "mics", keep = el.menu.querySelector(".gp-list")?.scrollTop || 0;
+      const rows = m.list.map((o) => {
+        const on = mics ? o.on : o.isActive;
+        const detail = mics ? "" : o.statusText || (o.isDownloaded ? "" : o.sizeLabel ? `↓ ${o.sizeLabel.replace("~", "")}` : "Download");
+        // Fetching a model means leaving the app being dictated into, so that stays in Settings.
+        const action = mics ? `data-gp-mic="${esc(o.id)}"` : o.isDownloaded ? `data-gp-model="${esc(o.id)}"` : "disabled";
+        return `<button type="button" class="gp-opt" role="option" aria-selected="${!!on}" ${action}>`
+          + `<span class="i ${mics ? "mic" : ""}">${mics ? line(13, I_MIC) : mark(o.maker, 13 / 15)}</span><span class="n">${esc(o.name)}</span>`
+          + (detail ? `<span class="d">${esc(detail)}</span>` : "") + `<span class="c">${line(12, I_CHECK, 2.6)}</span></button>`;
+      });
+      el.menu.innerHTML = `<div class="gp-list ${mics ? "gp-mics" : ""}" role="listbox" aria-label="${mics ? "Microphone" : "Speech model"}">${rows.join("")}</div>` + (m.note ? `<div class="gp-note" role="status">${m.note}</div>` : "");
+      if (m.note) el.menu.firstChild.style.height = m.h - NOTE - PAD + "px";
+      el.menu.firstChild.scrollTop = keep;
+    }
+    function fillIssue(m) {
+      const action = { openAudioSettings: "error.openAudioSettings", openModelsSettings: "error.openModelsSettings" }[current.errorActionKind] || "dictation.retry";
+      const fix = current.errorActionLabel && current.errorActionKind ? `<button type="button" class="gp-fix" data-action="${action}">${esc(current.errorActionLabel)}</button>` : "";
+      el.menu.innerHTML = `<div class="gp-issue" role="alert"><div class="m"><span>${esc(m.message)}</span></div><div class="a">${fix}<button type="button" class="gp-fix x" data-action="dictation.cancel" aria-label="Dismiss">${line(10, I_X, 2.8)}</button></div></div>`;
+    }
+    function fillTransfer(m) {
+      const t = current.modelTransfer || {}, known = !t.isLoading && Number.isFinite(t.progress), pct = Math.round(clamp(Number(t.progress) || 0) * 100);
+      if (menuKey !== m.key || !el.menu.querySelector(".gp-prog")) {
+        const label = esc(t.statusText || "Downloading…");
+        el.menu.innerHTML = `<div class="gp-issue"><div class="m"><span>${label}</span></div>${t.detailText ? '<div class="d"></div>' : ""}<div class="gp-prog" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="${label}"><span></span><div class="gp-track"><i></i></div></div></div>`;
+      }
+      const p = el.menu.querySelector(".gp-prog"), d = el.menu.querySelector(".d");
+      if (d) setText(d, t.detailText || "");
+      p.firstChild.hidden = !known;
+      setText(p.firstChild, pct + "%");
+      p.querySelector(".gp-track").classList.toggle("busy", !known);
+      p.querySelector("i").style.width = known ? pct + "%" : "";
+      if (known) { p.setAttribute("aria-valuenow", String(pct)); p.removeAttribute("aria-busy"); }
+      else { p.removeAttribute("aria-valuenow"); p.setAttribute("aria-busy", "true"); }
+    }
+    const fill = { words: fillWords, models: fillList, mics: fillList, issue: fillIssue, transfer: fillTransfer };
+
+    /** Picks which drop should be out, and starts it moving there. */
+    function aim() {
+      pick();
+      el.menu.inert = !open;
+      report();
+    }
+    function pick() {
+      const next = contentFor(hover) || contentFor(restingZone());
+      if (!next) { if (open) { open = false; queueRegions(); } return; }
+      if (menu && rise.v > .05 && (next.key !== menuKey || next.w !== menu.w || next.h !== menu.h)) {
+        from = currentPlacement();
+        resizing = next.type === menu.type && next.type === "words";
+        slide.v = 0; slide.vel = 0;
+      }
+      const changed = next.key !== menuKey || !open;
+      menu = next; open = true;
+      el.menu.hidden = false;
+      if (changed || next.type === "words" || next.type === "transfer") fill[next.type](next);
+      menuKey = next.key;
+      queueRegions();
+    }
+
+    let told = { menu: false, use: false }, inside = false, shut = null;
+    /** Esc belongs to an open menu first, and a problem stays up while it is being read. */
+    function report() {
+      const on = shown.has("gpill");
+      const menuOpen = on && open && (menu.type === "models" || menu.type === "mics");
+      const use = on && kind === "issue" && (inside || document.hasFocus() && !!root.querySelector(":focus-visible"));
+      if (menuOpen !== told.menu) post({ indicatorMenuOpen: menuOpen });
+      if (use !== told.use) post({ indicatorInUse: use });
+      told = { menu: menuOpen, use };
+    }
+    const enter = (on) => { if (inside !== on) { inside = on; report(); } };
+
+    function setHover(zone) {
+      clearTimeout(closeTimer);
+      // A menu closed with Esc stays closed until the pointer goes somewhere else.
+      if (zone && zone === shut) return;
+      shut = null;
+      if (!zone) { closeTimer = setTimeout(() => { if (hover) { hover = null; aim(); } }, 50); return; }
+      if (hover === zone) return;
+      hover = zone;
+      // The menu opens with the list it has, and the app sends a fresh one.
+      if (zone === "model" && isLive()) post({ indicatorAction: "models.menu" });
+      aim();
+    }
+
+    // ── the glass ──
+    /** Signed distance to a rounded rect, and the smooth minimum that joins two of them. */
+    const box = (x, y, cx, cy, hw, hh, r) => {
+      const qx = Math.abs(x - cx) - (hw - r), qy = Math.abs(y - cy) - (hh - r);
+      return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - r;
+    };
+    const join = (a, b, k) => { const h = Math.max(k - Math.abs(a - b), 0) / k; return Math.min(a, b) - h * h * h * k / 6; };
+
+    /** The drop's own shape now: it stretches with speed and settles into the menu. */
+    function drop(p) {
+      const sp = clamp(spread.v), stretch = clamp(rise.vel * .055, -1, 1), up = Math.max(stretch, 0), down = Math.max(-stretch, 0), over = clamp(rise.v - 1, 0, .25);
+      const w = Math.max(1, mid(p.a.w, p.t.w, sp) * (1 - .15 * up - .12 * down) * (1 + .22 * over));
+      const h = Math.max(1, mid(p.a.h, p.t.h, 1 - (1 - sp) ** 1.6) * (1 + .16 * up - .04 * down) * (1 - .14 * over));
+      const cx = mid(p.a.x + p.a.w / 2, p.t.x + p.t.w / 2, sp), bottom = mid(p.a.y + p.a.h, p.t.y + p.t.h, rise.v);
+      return { x: cx - w / 2, y: bottom - h, w, h, r: Math.min(w / 2, h / 2, mid(DISC, MENU_R, ramp(.15, .8, sp))) };
+    }
+
+    /** The pill and its drop as one surface: a distance field, walked once round. */
+    function outline(W, b) {
+      const r = Math.min(R, W / 2);
+      if (!b) return `M${r} 0H${W - r}A${r} ${r} 0 0 1 ${W - r} ${H}H${r}A${r} ${r} 0 0 1 ${r} 0Z`;
+      const bottomY = b.y + b.h, gap = -bottomY, apart = ease(gap / MENU_GAP);
+      const k = mid(INSET, MENU_GAP * (1 + .5 * (1 - apart)), ease(rise.v / .3));
+      const near = Math.max(MENU_GAP - Math.max(gap, 0), 0);
+      const lifted = (q) => { const n = Math.min(near, q); return Math.sqrt(q * q - (q - n) * (q - n)); };
+      const least = Math.min(INSET, b.w / 2);
+      // The neck's walls, set in from the flats the two shapes share.
+      let l = Math.max(b.x + b.r - lifted(b.r), b.x, r - lifted(r)) + GAP * apart;
+      let q = Math.min(b.x + b.w - b.r + lifted(b.r), b.x + b.w, W - r + lifted(r)) - GAP * apart;
+      if (q - l < 2 * least) { const m = clamp((l + q) / 2, b.x + least, b.x + b.w - least); l = m - least; q = m + least; }
+      const nTop = bottomY - Math.min(k, b.h / 2), nBot = H / 2, hasNeck = nBot - nTop > .01;
+      const pullL = Math.min(k, Math.max(l - b.x, 0)), pullR = Math.min(k, Math.max(b.x + b.w - q, 0));
+      const dist = (x, y) => {
+        const pill = box(x, y, W / 2, H / 2, W / 2, H / 2, r), d = box(x, y, b.x + b.w / 2, b.y + b.h / 2, b.w / 2, b.h / 2, b.r);
+        if (y >= H / 2) return Math.min(pill, d);
+        const kk = y <= 0 ? k : k * (1 - ease(y / (H / 2)));
+        if (kk <= .05) return Math.min(pill, d);
+        if (!hasNeck) return join(pill, d, kk);
+        const wall = box(x, y, (l + q) / 2, (nTop + nBot) / 2, (q - l) / 2, (nBot - nTop) / 2, 0), pull = x < (l + q) / 2 ? pullL : pullR;
+        return join(pill, pull > .05 ? join(d, wall, pull) : Math.min(d, wall), kk);
+      };
+      const e = .2, stride = 1.25, sx = W / 2, sy = H;
+      let x = sx, y = sy, path = `M${sx.toFixed(2)} ${sy}`;
+      for (let i = 0; i < 1400; i++) {
+        let gx = dist(x + e, y) - dist(x - e, y), gy = dist(x, y + e) - dist(x, y - e);
+        const g = Math.hypot(gx, gy) || 1;
+        x -= gy / g * stride; y += gx / g * stride;
+        for (let n = 0; n < 2; n++) {
+          gx = (dist(x + e, y) - dist(x - e, y)) / (2 * e); gy = (dist(x, y + e) - dist(x, y - e)) / (2 * e);
+          const d = dist(x, y) / Math.max(gx * gx + gy * gy, .25);
+          x -= d * gx; y -= d * gy;
+        }
+        if (i > 20 && Math.hypot(x - sx, y - sy) < stride * .9) break;
+        path += `L${x.toFixed(2)} ${y.toFixed(2)}`;
+      }
+      return path + "Z";
+    }
+
+    // ── the moving parts ──
+    const hash = (i, salt = 0) => {
+      let h = (Math.imul(i + 1, 2654435761) ^ Math.imul(salt, 40503)) >>> 0;
+      h = (h ^ (h >>> 15)) >>> 0; h = Math.imul(h, 2246822519) >>> 0; h = (h ^ (h >>> 13)) >>> 0;
+      return (h % 10000) / 10000;
+    };
+    const character = Array.from({ length: BARS }, (_, i) => [hash(i), 6 + 7 * hash(i, 1), 2 * Math.PI * hash(i, 2), Math.exp(-(((i - 7) / 4.4) ** 2))]);
+
+    function prepare(canvas, w, h) {
+      const dpr = Math.max(1, window.devicePixelRatio || 1), c = canvas.getContext("2d");
+      if (canvas.width !== Math.round(w * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
+      c.setTransform(dpr, 0, 0, dpr, 0, 0);
+      c.clearRect(0, 0, w, h);
+      return c;
+    }
+
+    function drawWave(now, dt) {
+      if (el.wave.hidden) return;
+      const t = now / 1000, steady = calm(), c = prepare(el.wave, WAVE_W, DISC), tint = maker(makerId).tint;
+      const voice = isLive() ? clamp(targetLevel) : 0;
+      past.push([t, voice]);
+      while (past.length > 2 && past[1][0] < t - .25) past.shift();
+      const attack = 1 - .5 ** (dt * 60), release = 1 - .84 ** (dt * 60);
+      for (let i = 0; i < BARS; i++) {
+        const [weight, pace, phase, bell] = character[i];
+        let target = 2, alpha = .94;
+        if (isLive()) {
+          // A sound starts in the middle and travels out, a frame a bar.
+          const when = t - Math.abs(i - 7) / 60;
+          let heard = past[0][1];
+          if (steady) heard = voice; else for (const [at, v] of past) if (at <= when) heard = v;
+          const syllable = .5 + .5 * Math.sin(t * pace + phase) * Math.sin(t * (1.7 + 1.3 * weight) + i * .9);
+          const reach = steady ? heard * (.25 + .75 * bell) * .875 : heard * (.3 + .7 * bell) * (.12 + .88 * (.45 * weight + .55 * syllable)) * 1.35;
+          target = 2 + 18 * clamp(reach);
+        } else if (kind === "working") alpha *= steady ? .5 : .22 + .78 * (1 - ((t * 1.5 + i * .13) % 1)) ** 3;
+        else alpha = .34;
+        heights[i] += (target - heights[i]) * (target > heights[i] ? attack : release);
+        const h = heights[i], x = .5 + i * 5, y = (DISC - h) / 2;
+        c.globalAlpha = alpha; c.fillStyle = ink;
+        c.beginPath(); c.roundRect(x, y, 2, h, 1); c.fill();
+        // Only a tall bar picks up the model maker's colour, in its last few points.
+        const tip = .75 * ease(((h - 2) / 18 - .55) / .45);
+        if (tip > .005) {
+          const g = c.createLinearGradient(0, y, 0, y + h), q = Math.min(5, h / 2) / h;
+          g.addColorStop(0, tint); g.addColorStop(q, tint + "00"); g.addColorStop(1 - q, tint + "00"); g.addColorStop(1, tint);
+          c.globalAlpha = tip; c.fillStyle = g; c.fill();
+        }
+      }
+      c.globalAlpha = 1;
+    }
+
+    /** The maker's logo gives way to the Resonant mark while the model works. */
+    function drawDisc(now, dt) {
+      const working = kind === "working" && current.mode !== "command", still = calm();
+      gather = clamp(gather + (working ? dt / .26 : -dt / .2));
+      const g = ease(gather), away = still ? g : ramp(0, .5, g);
+      el.mark.style.opacity = String(1 - away);
+      el.mark.style.transform = still ? "" : `scale(${(1 - .15 * away).toFixed(3)})`;
+      if (g < .001) {
+        if (el.dots.dataset.on) { prepare(el.dots, DISC, DISC); el.dots.dataset.on = ""; }
+        return;
+      }
+      el.dots.dataset.on = "1";
+      const c = prepare(el.dots, DISC, DISC), s = 13 / (2 * 12.95), m = DISC / 2, phase = still ? 0 : (now / 1200) % 1;
+      const dot = (x, y, r, o) => { c.globalAlpha = o; c.beginPath(); c.arc(x, y, r, 0, 7); c.fill(); };
+      c.fillStyle = "#fff";
+      const core = still ? g : ramp(.15, .55, g);
+      dot(m, m, 4.5 * s * (still ? 1 : .6 + .4 * core), core);
+      const out = still ? 1 : 1 - (1 - clamp((g - .25) / .75)) ** 3, seen = still ? g : ramp(.25, .7, g);
+      for (let i = 0; i < 6; i++) {
+        const a = i / 6 * 2 * Math.PI - Math.PI / 2 - (1 - out) * Math.PI * .75;
+        const lag = phase - i / 6, behind = lag - Math.floor(lag);
+        dot(m + Math.cos(a) * 10 * s * out, m + Math.sin(a) * 10 * s * out, 2.95 * s, (still ? .85 : .24 + .76 * (1 - behind) ** 2.4) * seen);
+      }
+      c.globalAlpha = 1;
+    }
+
+    function layout(dt) {
+      const still = calm(), to = open ? 1 : 0;
+      if (!width.v || still) { width.v = targetW; width.vel = 0; }
+      else { step(width, targetW, .26, .86, dt); settle(width, targetW, .05); }
+      if (still) { rise.v = spread.v = to; rise.vel = spread.vel = 0; slide.v = 1; slide.vel = 0; }
+      else {
+        step(rise, to, open ? .18 : .17, open ? .62 : .96, dt); settle(rise, to);
+        step(spread, to, open ? .21 : .14, open ? .74 : .96, dt); settle(spread, to);
+        step(slide, 1, .19, .76, dt);
+      }
+      if (settle(slide, 1)) { from = null; resizing = false; }
+      if (!open && menu && rise.v < .01 && spread.v < .01) {
+        rise.v = spread.v = 0; rise.vel = spread.vel = 0;
+        menu = null; menuKey = ""; from = null;
+        el.menu.hidden = true; el.menu.innerHTML = "";
+      }
+
+      const dpr = Math.max(1, window.devicePixelRatio || 1), snap = (v) => Math.round(v * dpr) / dpr;
+      const W = width.v, left = snap((innerWidth - W) / 2), top = innerHeight - BOTTOM - H;
+      const b = menu && (rise.v > .001 || spread.v > .001) ? drop(currentPlacement()) : null;
+      const key = [W, left, top, ...(b ? [b.x, b.y, b.w, b.h, rise.v] : [])].map((v) => v.toFixed(2)).join() + (menu ? menu.w + "x" + menu.h : "");
+      if (key !== shapeKey) {
+        shapeKey = key;
+        const d = outline(W, b);
+        for (const p of el.shape.children) p.setAttribute("d", d);
+        el.shape.setAttribute("transform", `translate(${left} ${top})`);
+        Object.assign(el.row.style, { left: left + "px", top: top + "px", width: W + "px" });
+        if (menu) {
+          const t = placement(menu).t, n = (v) => Math.max(0, v).toFixed(2) + "px";
+          Object.assign(el.menu.style, { left: snap(left + t.x) + "px", top: top + t.y + "px", width: menu.w + "px", height: menu.h + "px" });
+          if (b) el.menu.style.clipPath = `inset(${n(b.y - t.y)} ${n(t.x + menu.w - b.x - b.w)} ${n(t.y + menu.h - b.y - b.h)} ${n(b.x - t.x)} round ${b.r.toFixed(1)}px)`;
+        }
+      }
+      if (!menu) return;
+      // Nothing shows until the drop is nearly big enough to hold it whole.
+      const fit = !b ? 0 : resizing ? 1 : ramp(.8, .97, b.w / menu.w) * ramp(.7, .95, b.h / menu.h);
+      el.menu.style.opacity = fit.toFixed(3);
+      el.menu.style.filter = fit < .99 && !still ? `blur(${(2.5 * (1 - fit)).toFixed(2)}px)` : "";
+      el.menu.style.pointerEvents = open && menu.live ? "" : "none";
+    }
+
+    function measure() { targetW = Math.max(H, el.in.offsetWidth); }
+    function tick(now) {
+      if (el.time.hidden || startedAt === null) return;
+      const t = fmt((now - startedAt) / 1000), longer = t.length !== el.time.textContent.length;
+      setText(el.time, t);
+      if (longer) measure();
+    }
+    function frame(now, dt) {
+      tick(now);
+      drawWave(now, dt); drawDisc(now, dt); layout(dt);
+      if (isLive()) el.slot.style.opacity = (.6 + .4 * clamp(targetLevel)).toFixed(2);
+    }
+
+    /** The pill never rests on screen: idle means a model is on its way. */
+    function kindOf(st) {
+      return { idle: "transfer", done: "done", error: "issue", recording: "listening", listening: "listening" }[st] || "working";
+    }
+    function slotIcon(s) {
+      if (agentRuns()) return "cancel";
+      const fixed = { done: "check", issue: "hazard", transfer: "down" }[kind];
+      return fixed || (s.locked ? "lock" : s.mode === "memo" || s.mode === "command" ? s.mode : "mic");
+    }
+    function slotLabel(s) {
+      if (kind === "issue") return "Show the problem";
+      if (agentRuns()) return "Cancel command";
+      if (!isLive()) return "Status";
+      return `Microphone: ${s.micName || "Automatic"}` + (s.micFallback && s.micUnavailableName ? `. ${s.micUnavailableName} isn’t available` : "");
+    }
+
+    function render(s, st, runaway) {
+      const was = kind, fresh = !shown.has("gpill");
+      kind = kindOf(st);
+      if (fresh) { hover = shut = null; inside = false; open = false; menu = null; menuKey = ""; from = null; startedAt = null; rise.v = rise.vel = spread.v = spread.vel = 0; el.menu.hidden = true; }
+      root.hidden = false; // it has no size to measure until then
+      if (kind !== was) {
+        stateClass(root, "k-", kind);
+        hover = shut = null;
+        if (!isLive()) startedAt = null;
+        if (kind !== "issue") dismissed = "";
+      }
+      ink = getComputedStyle(root).getPropertyValue("--gp-ink").trim() || "#fff";
+      const command = kind === "working" && s.mode === "command", id = command ? "command" : s.modelMaker || "";
+      if (id !== makerId) { makerId = id; el.mark.innerHTML = command ? SLOT.command : mark(id); }
+      el.disc.classList.toggle("ring", command || (kind === "transfer" && !!s.modelTransfer?.isLoading));
+      el.disc.style.setProperty("--gp-accent", command ? "#fff" : maker(id).tint);
+      el.disc.setAttribute("aria-label", ["Speech model", maker(id).name].filter(Boolean).join(": "));
+
+      const say = kind === "done" ? s.doneText || "Pasted" : (isLive() && runaway) || "";
+      el.text.hidden = !say; setText(el.text, say);
+      el.text.classList.toggle("warn", kind !== "done");
+      el.wave.hidden = !!say;
+      el.wave.classList.toggle("tap", isLive());
+      if (isLive() && Number.isFinite(s.elapsedSeconds)) {
+        // The app keeps the time; between its updates the pill counts on by itself.
+        const began = performance.now() - s.elapsedSeconds * 1000;
+        if (startedAt === null || Math.abs(began - startedAt) > 1500) startedAt = began;
+      }
+      el.time.hidden = !(isLive() && locked() && startedAt !== null);
+      tick(performance.now());
+
+      el.slot.hidden = kind === "working" && !agentRuns();
+      const icon = slotIcon(s);
+      if (el.slot.dataset.icon !== icon) { el.slot.dataset.icon = icon; el.slot.innerHTML = SLOT[icon]; }
+      el.slot.className = kind === "issue" ? "hazard" : isLive() && (s.micFallback || runaway) ? "warn" : "";
+      if (!isLive()) el.slot.style.opacity = ".8";
+      el.slot.setAttribute("aria-label", slotLabel(s));
+      setText(el.status, { done: say, working: s.processingStage || "Transcribing", listening: s.locked ? "Recording, locked" : "Recording" }[kind] || "");
+      measure();
+      if (fresh) { width.v = targetW; width.vel = 0; }
+      aim();
+    }
+
+    // ── pointer ──
+    root.addEventListener("pointermove", (e) => {
+      const z = e.target.closest("[data-zone]"), overMenu = e.target.closest("#gp-menu");
+      enter(!!(z || overMenu || e.target.closest("#gp-row")));
+      if (overMenu) { clearTimeout(closeTimer); if (open) hover = menu.zone; return; }
+      // Crossing the gaps between zones keeps what is open.
+      if (z) setHover(z.dataset.zone); else if (e.target.closest("#gp-row")) clearTimeout(closeTimer); else setHover(null);
+    });
+    const leave = () => { enter(false); setHover(null); };
+    root.addEventListener("pointerleave", leave);
+    document.documentElement.addEventListener("mouseleave", leave);
+    for (const type of ["focusin", "focusout"]) root.addEventListener(type, () => setTimeout(report));
+    el.slot.addEventListener("focus", () => { if (el.slot.matches(":focus-visible")) setHover("mic"); });
+    root.addEventListener("click", (e) => {
+      if (e.target.closest("#gp-menu") && !open) return;
+      const on = (q) => e.target.closest(q), mic = on("[data-gp-mic]"), model = on("[data-gp-model]");
+      if (mic) post({ indicatorAction: "mic.select", micId: mic.dataset.gpMic });
+      else if (model) post({ indicatorAction: "model.select", modelId: model.dataset.gpModel });
+      else {
+        if (on("#gp-slot")) {
+          if (agentRuns()) post({ indicatorAction: "command.cancel" });
+          else if (kind === "issue") { dismissed = dismissed ? "" : problem(); hover = null; aim(); }
+        } else if (isLive() && on("#gp-row") && !on("#gp-disc")) post({ indicatorAction: locked() ? "dictation.stop" : "dictation.lock" });
+        return;
+      }
+      hover = null; aim();
+    });
+
+    /** Where the window takes clicks; everywhere else they fall through. */
+    function regions() {
+      const left = (innerWidth - targetW) / 2, top = innerHeight - BOTTOM - H;
+      const out = [{ x: Math.floor(left), y: top, width: Math.ceil(targetW), height: H }];
+      if (menu && open && menu.live) {
+        const x = menu.centred ? (innerWidth - menu.w) / 2 : menu.zone === "model" ? left - OVERHANG : left + targetW + OVERHANG - menu.w;
+        out.push({ x: Math.floor(x), y: Math.floor(top - MENU_GAP - menu.h), width: Math.ceil(menu.w), height: Math.ceil(menu.h) + MENU_GAP });
+      }
+      return out;
+    }
+    const closeMenu = () => { if (!hover) return false; shut = hover; hover = null; aim(); return true; };
+    window.__resonantIndicatorCloseMenu = closeMenu;
+    window.__resonantIndicatorModels = (list) => { models = Array.isArray(list) ? list : []; if (hover === "model") aim(); };
+    return { render, frame, regions, closeMenu, report };
+  })();
+
+  // Micro styles open this on hover: current mode, microphone and a Stop button.
+  const HOVER_SURFACES = ["bezel", "glyph", "sliver", "chamfer"];
+  function openHoverCallout() {
+    const mode = current.locked ? "Locked" : current.mode === "memo" ? "Memo" : "Listening";
+    const mic = current.micName ? ` · ${current.micName}` : "";
+    $("callout-text").textContent = `${mode}${mic}`;
+    $("callout").classList.remove("mode-transfer");
+    $("callout-transfer").hidden = true;
+    $("callout-live").hidden = false;
+    $("callout").hidden = false;
+  }
+
+  function setCalloutWarning(on) {
+    $("callout").classList.toggle("mode-warning", on);
+    $("callout-dot").hidden = on;
+    $("callout-warn-ico").hidden = !on;
+    if (on) $("callout").setAttribute("aria-live", "off"); else $("callout").removeAttribute("aria-live");
+  }
+
+  // Another surface is taking over: nothing from dictation may linger beside it.
+  function clearDictationExtras() {
+    $("callout").hidden = true;
+    $("callout").classList.remove("mode-transfer");
+    delete $("callout").dataset.anchor;
+    setCalloutWarning(false);
+    $("orb").classList.remove("has-transfer", "has-runaway");
+    $("pill").classList.remove("has-runaway");
+    $("runaway-chip").hidden = true;
+    setText($("runaway-live"), "");
   }
 
   function renderDictation(s) {
-    const style = DICTATION_SURFACES[s.style] ? s.style : "bottomPill";
-    const id = DICTATION_SURFACES[style];
     const st = String(s.state || "recording");
+    const useCircle = !!s.glassCircleEnabled && st !== "pasteRecovery";
+    const style = useCircle ? "glassCircle" : (DICTATION_SURFACES[s.style] ? s.style : "bottomPill");
+    // The default bottom pill is the Glass Pill. Paste recovery keeps the pill's card, which
+    // has room for the snippet and its Copy / Paste / Dismiss buttons.
+    const glass = !useCircle && st !== "pasteRecovery" && style === "bottomPill" && (s.bottomPillLayout || "glass") === "glass";
+    const id = st === "pasteRecovery" ? "pill" : glass ? "gpill" : DICTATION_SURFACES[style];
     setAccent(s.hue, st);
     targetLevel = clamp01(s.level);
     live = st === "recording" || st === "listening";
@@ -1240,6 +2473,10 @@
 
     const isIdleTransfer = st === "idle" && !!s.modelTransfer;
     $("orb").classList.toggle("has-transfer", id === "orb" && isIdleTransfer);
+    const runaway = runawayHint(s);
+    $("orb").classList.toggle("has-runaway", id === "orb" && !!runaway);
+    if (!runaway) setText($("runaway-live"), "");
+    else if (!$("runaway-live").textContent) $("runaway-live").textContent = runaway;
 
     if (id === "notch") {
       const notchBar = $("notch").querySelector(".bar");
@@ -1260,10 +2497,17 @@
           : (s.processingStage || "Transcribing");
         label.textContent = st === "error" ? "Couldn’t dictate" : st === "done" ? (s.doneText || "Inserted") : live ? (s.locked ? "Locked" : "Listening") : stageLabel;
         label.classList.toggle("errline", st === "error");
-        pv.textContent = text; pv.hidden = !text;
+        pv.classList.toggle("warn", !!runaway);
+        if (runaway) pv.setAttribute("aria-live", "off"); else pv.removeAttribute("aria-live");
+        setText(pv, runaway || text);
+        pv.hidden = !(runaway || text);
       }
+    } else if (glass) {
+      glassPill.render(s, st, runaway);
     } else if (id === "pill") {
-      renderPill(s, st, text);
+      renderPill(s, st, text, runaway);
+    } else if (id === "circle") {
+      renderCircle(s, st, text);
     } else if (id === "orb") {
       const o = $("orb");
       orbState.size = s.glassOrbSize || "medium";
@@ -1288,7 +2532,17 @@
     const calloutLive = $("callout-live");
     const calloutTransfer = $("callout-transfer");
     const wasTransferCallout = callout.classList.contains("mode-transfer");
-    if (isIdleTransfer && id !== "pill" && id !== "notch") {
+    const wasWarningCallout = callout.classList.contains("mode-warning");
+    const usesCallout = id !== "pill" && id !== "gpill" && id !== "circle" && id !== "notch";
+    setCalloutWarning(usesCallout && !!runaway);
+    if (usesCallout && runaway) {
+      callout.classList.remove("mode-transfer");
+      callout.dataset.anchor = id;
+      calloutTransfer.hidden = true;
+      calloutLive.hidden = false;
+      setText($("callout-text"), runaway);
+      callout.hidden = false;
+    } else if (isIdleTransfer && usesCallout) {
       callout.classList.add("mode-transfer");
       callout.dataset.anchor = id;
       calloutLive.hidden = true;
@@ -1300,7 +2554,9 @@
       delete callout.dataset.anchor;
       calloutTransfer.hidden = true;
       calloutLive.hidden = false;
-      if (wasTransferCallout || id === "pill" || id === "notch" || id === "orb" || st === "idle") {
+      if (wasWarningCallout && live && HOVER_SURFACES.includes(id) && $(id).matches(":hover")) {
+        openHoverCallout(); // the pointer is still there, so fall back to the hover callout
+      } else if (wasWarningCallout || wasTransferCallout || !usesCallout || id === "orb" || st === "idle") {
         callout.hidden = true;
       }
     }
@@ -1330,12 +2586,12 @@
     show([id]);
   }
 
-  function startCountdown(barEl, durationMs, containerEl) {
+  function startCountdown(barEl, durationMs, containerEl, pausesOnHover = true) {
     if (countdownRaf) cancelAnimationFrame(countdownRaf);
     if (!barEl || !durationMs || durationMs <= 0) { if (barEl) barEl.style.transform = "scaleX(0)"; return; }
     let remaining = durationMs, lastTs = performance.now();
     const tick = (now) => {
-      const paused = containerEl?.matches?.(":hover");
+      const paused = pausesOnHover && containerEl?.matches?.(":hover");
       if (!paused) remaining = Math.max(0, remaining - (now - lastTs));
       lastTs = now;
       barEl.style.transform = `scaleX(${(remaining / durationMs).toFixed(4)})`;
@@ -1356,7 +2612,9 @@
       : n > 1 ? `You’ve corrected this ${n} times.` : "Resonant will use your spelling from now on.";
     // Confirm: "spoken → written?" with Keep and Skip standing, Never under
     // the pointer. Auto-learned: the pair alone, Undo under the pointer.
-    el.querySelector(".card").classList.toggle("passive", autoLearned);
+    const cardEl = el.querySelector(".card");
+    cardEl.classList.remove("absorbing");
+    cardEl.classList.toggle("passive", autoLearned);
     $("learn-ask").hidden = autoLearned;
     $("learn-save").hidden = autoLearned;
     $("learn-dismiss").hidden = autoLearned;
@@ -1375,6 +2633,20 @@
     live = false; targetLevel = 0;
     show(["hint"]);
     startCountdown($("hint-bar"), 4500, el);
+  }
+
+  function renderNotice(s) {
+    const el = $("notice");
+    const saved = s.noticeSaved === true;
+    el.classList.toggle("saved", saved);
+    $("notice-saved-ico").hidden = !saved;
+    $("notice-stopped-ico").hidden = saved;
+    setText($("notice-title"), s.noticeTitle || (saved ? "Recording saved to History" : "Recording stopped"));
+    setText($("notice-detail"), s.noticeDetail || "");
+    $("notice-detail").hidden = !s.noticeDetail;
+    live = false; targetLevel = 0;
+    show(["notice"]);
+    startCountdown($("notice-bar"), 4000, el, false); // the host closes it after 4 s, hovered or not
   }
 
   let replyDismissTimer = null;
@@ -1415,18 +2687,20 @@
     if (typeof s === "string") { try { s = JSON.parse(s); } catch { return; } }
     if (!s || typeof s !== "object") return;
     current = s;
+    if (s.kind !== "dictation") clearDictationExtras();
     switch (s.kind) {
       case "dictation": renderDictation(s); break;
       case "meeting": renderMeeting(s); break;
       case "wordLearn": renderWordLearn(s); break;
       case "pasteHint": renderPasteHint(s); break;
+      case "notice": renderNotice(s); break;
       case "commandReply": renderCommandReply(s); break;
       default:
-        live = false; targetLevel = 0; micPickerOpen = false;
-        $("callout").hidden = true; $("callout").classList.remove("mode-transfer");
-        $("orb").classList.remove("has-transfer");
+        live = false; targetLevel = 0; closePickers();
         show([]);
     }
+    glassPill.report();
+    syncAnimationLoop();
   }
   window.__resonantIndicatorUpdate = update;
 
@@ -1434,26 +2708,56 @@
     try { window.chrome?.webview?.postMessage(JSON.stringify(obj)); } catch { /* not hosted */ }
   }
 
-  // Click actions + Mic Switcher
+  // Click actions + Mic / Model Switchers
   document.addEventListener("click", (e) => {
     const micOpt = e.target.closest?.(".mic-opt");
     if (micOpt) {
       const micId = micOpt.dataset.micId;
-      micPickerOpen = false;
-      $("mic-popover").hidden = true;
+      closePickers();
       if (micId) post({ indicatorAction: "mic.select", micId });
       queueRegions(true);
       return;
     }
-    if (e.target.closest?.("#pill-mic-btn")) {
-      micPickerOpen = !micPickerOpen;
-      renderMicPopover(current);
+    const modelOpt = e.target.closest?.(".model-opt");
+    if (modelOpt) {
+      const modelId = modelOpt.dataset.modelId;
+      closePickers();
+      if (modelId) post({ indicatorAction: "model.select", modelId });
+      queueRegions(true);
+      return;
+    }
+    if (e.target.closest?.("#pill-mic-btn, #circle-mic-btn")) {
+      const next = !micPickerOpen;
+      closePickers();
+      micPickerOpen = next;
+      if (shown.has("circle")) {
+        $("circle").classList.toggle("menu-open", micPickerOpen);
+        renderMicPopoverInto($("circle-mic-popover"), $("circle-mic-btn"), current, micPickerOpen);
+      } else {
+        renderMicPopoverInto($("mic-popover"), $("pill-mic-btn"), current, micPickerOpen);
+      }
+      queueRegions(true);
+      return;
+    }
+    if (e.target.closest?.("#pill-model-btn, #circle-model-btn")) {
+      const next = !modelPickerOpen;
+      closePickers();
+      modelPickerOpen = next;
+      if (shown.has("circle")) {
+        $("circle").classList.toggle("menu-open", modelPickerOpen);
+        renderModelPopoverInto($("circle-model-popover"), $("circle-model-btn"), current, modelPickerOpen);
+      } else {
+        renderModelPopoverInto($("model-popover"), $("pill-model-btn"), current, modelPickerOpen);
+      }
       queueRegions(true);
       return;
     }
     const b = e.target.closest?.("[data-action]");
     if (!b || !b.dataset.action) return;
     const action = b.dataset.action;
+    if (action === "wordLearn.save" || action === "wordLearn.undo") {
+      $("learn")?.querySelector(".card")?.classList.add("absorbing");
+    }
     const extra = action.startsWith("wordLearn.")
       ? { spoken: current.spoken, written: current.written }
       : action === "command.openReply"
@@ -1462,20 +2766,22 @@
     post({ indicatorAction: action, ...extra });
   });
 
-  // Escape closes Mic Picker first without canceling live dictation
+  // Escape closes Popovers first without canceling live dictation
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (micPickerOpen) {
+    if (shown.has("gpill") && glassPill.closeMenu()) { e.preventDefault(); return; }
+    if (micPickerOpen || modelPickerOpen) {
       e.preventDefault();
-      micPickerOpen = false;
-      $("mic-popover").hidden = true;
+      closePickers();
       queueRegions(true);
       return;
     }
     if (shown.has("learn")) post({ indicatorAction: "wordLearn.dismiss" });
     else if (shown.has("hint")) post({ indicatorAction: "pasteHint.dismiss" });
+    else if (shown.has("notice")) post({ indicatorAction: "notice.dismiss" });
     else if (shown.has("cmd-reply")) post({ indicatorAction: "command.dismissReply" });
-    else if (shown.has("pill")) {
+    else if (shown.has("pill") && current.state === "pasteRecovery") post({ indicatorAction: "pasteRecovery.dismiss" });
+    else if (shown.has("pill") || shown.has("gpill") || shown.has("circle")) {
       const isCmdProc = current.mode === "command" && (current.state === "processing" || current.state === "transcribing");
       post({ indicatorAction: isCmdProc ? "command.cancel" : "dictation.cancel" });
     }
@@ -1483,20 +2789,16 @@
 
   // Micro indicator hover callout + Glass Orb click/drag
   const isTransferCallout = () => current.kind === "dictation" && current.state === "idle" && !!current.modelTransfer;
-  for (const id of ["bezel", "glyph", "sliver", "chamfer"]) {
+  // A download or a runaway countdown owns the callout; hovering must not open, rewrite or close it.
+  const isPinnedCallout = () => isTransferCallout() || !!runawayHint(current);
+  for (const id of HOVER_SURFACES) {
     $(id).addEventListener("mouseenter", () => {
-      if (current.kind !== "dictation" || isTransferCallout()) return;
-      const mode = current.locked ? "Locked" : current.mode === "memo" ? "Memo" : "Listening";
-      const mic = current.micName ? ` · ${current.micName}` : "";
-      $("callout-text").textContent = `${mode}${mic}`;
-      $("callout").classList.remove("mode-transfer");
-      $("callout-transfer").hidden = true;
-      $("callout-live").hidden = false;
-      $("callout").hidden = false;
+      if (current.kind !== "dictation" || isPinnedCallout()) return;
+      openHoverCallout();
       queueRegions(true);
     });
     $(id).addEventListener("mouseleave", (e) => {
-      if (isTransferCallout()) return;
+      if (isPinnedCallout()) return;
       if (!e.relatedTarget?.closest?.("#callout")) {
         $("callout").hidden = true;
         queueRegions(true);
@@ -1504,7 +2806,7 @@
     });
   }
   $("callout").addEventListener("mouseleave", () => {
-    if (isTransferCallout()) return;
+    if (isPinnedCallout()) return;
     $("callout").hidden = true;
     queueRegions(true);
   });
@@ -1514,6 +2816,7 @@
     if (e.button !== 0) return;
     orbDrag = { sx: e.screenX, sy: e.screenY, moved: false };
     $("orb").setPointerCapture?.(e.pointerId);
+    queueRegions(true);
   });
   $("orb").addEventListener("pointermove", (e) => {
     if (!orbDrag) return;
@@ -1523,6 +2826,7 @@
     if (!orbDrag) return;
     const moved = orbDrag.moved;
     orbDrag = null;
+    queueRegions(true);
     if (moved) {
       const aw = Math.max(800, screen.availWidth || 1920), ah = Math.max(600, screen.availHeight || 1080);
       const nx = Math.max(0.02, Math.min(0.98, e.screenX / aw));
@@ -1533,6 +2837,76 @@
     }
   });
 
+  let dragActive = false;
+  function bindDragOrClick(el, ignoreSelector, actionName, clickAction, onMoved) {
+    let drag = null;
+    el.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || (ignoreSelector && e.target.closest?.(ignoreSelector))) return;
+      drag = { sx: e.screenX, sy: e.screenY, wx: window.screenX, wy: window.screenY, moved: false };
+      el.setPointerCapture?.(e.pointerId);
+      dragActive = true;
+      queueRegions(true);
+    });
+    el.addEventListener("pointermove", (e) => {
+      if (!drag) return;
+      if (Math.hypot(e.screenX - drag.sx, e.screenY - drag.sy) > 5) {
+        drag.moved = true;
+        el.classList.add("dragging");
+      }
+    });
+    el.addEventListener("pointerup", (e) => {
+      if (!drag) return;
+      const d = drag;
+      const moved = d.moved;
+      drag = null;
+      dragActive = false;
+      el.classList.remove("dragging");
+      queueRegions(true);
+      if (moved) {
+        // The host places the window at workArea + (workArea - window) * n, so
+        // normalise the window's new top-left (not the cursor) to keep the
+        // surface under the pointer instead of jumping toward the screen centre.
+        const left = Number(screen.availLeft) || 0, top = Number(screen.availTop) || 0;
+        const spanX = (screen.availWidth || 1920) - innerWidth;
+        const spanY = (screen.availHeight || 1080) - innerHeight;
+        const wx = d.wx + (e.screenX - d.sx) - left;
+        const wy = d.wy + (e.screenY - d.sy) - top;
+        const nx = Math.max(0.02, Math.min(0.98, spanX > 0 ? wx / spanX : 0.5));
+        const ny = Math.max(0.02, Math.min(0.98, spanY > 0 ? wy / spanY : 0.5));
+        post({ indicatorAction: actionName, x: nx, y: ny });
+        onMoved?.();
+      } else if (clickAction) {
+        const act = clickAction();
+        if (act) post({ indicatorAction: act });
+      }
+    });
+    el.addEventListener("pointercancel", () => { drag = null; dragActive = false; el.classList.remove("dragging"); queueRegions(true); });
+  }
+  bindDragOrClick(
+    $("pill").querySelector(".body"),
+    "button, .pill-btn, .mic-chip, .model-chip, .x",
+    "pill.move",
+    () => (current.state === "idle" && !current.modelTransfer ? "startDictation" : null)
+  );
+  bindDragOrClick(
+    $("circle-orb"),
+    null,
+    "circle.move",
+    () => (current.state === "idle" ? "startDictation" : (current.state === "recording" || current.state === "listening" ? "dictation.stop" : null))
+  );
+  // The Glass Pill moves the same way (#220). Its disc and mic slot keep their menus, and a
+  // drag must not also count as the click that locks or stops the dictation.
+  let gpillJustDragged = false;
+  bindDragOrClick($("gp-row"), "#gp-disc, #gp-slot", "pill.move", null, () => { gpillJustDragged = true; });
+  $("gp-row").addEventListener("click", (e) => {
+    if (!gpillJustDragged) return;
+    gpillJustDragged = false;
+    e.stopPropagation();
+  }, true);
+  $("gp-row").addEventListener("pointerdown", () => { gpillJustDragged = false; }, true);
+
+  $("orb").addEventListener("lostpointercapture", () => { orbDrag = null; queueRegions(true); });
+
   // Hit-testing interactive regions so transparent background passes clicks through
   let regionsTimer = null, lastRegions = "";
   function flushRegions() {
@@ -1541,16 +2915,35 @@
     for (const id of shown) {
       const el = $(id);
       if (!el.classList.contains("interactive")) continue;
-      for (const hit of el.querySelectorAll("button, .card, .toast, .tab, .bar, .body, .cmd-chip, #mic-popover, #orb-canvas, svg")) {
+      if (id === "gpill") { rects.push(...glassPill.regions()); continue; }
+      for (const hit of el.querySelectorAll("button, .card, .toast, .tab, .bar, .body, .cmd-chip, #runaway-chip, .model-status-chip, #mic-popover, #model-popover, .circle-orb, .circle-bar, .circle-pop, .circle-err, svg")) {
         if (hit.hidden || hit.offsetParent === null) continue;
+        const cs = getComputedStyle(hit);
+        if (cs.pointerEvents === "none" || cs.visibility === "hidden") continue;
         const r = hit.getBoundingClientRect();
         if (r.width && r.height) rects.push({ x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) });
+      }
+      if (id === "circle" && getComputedStyle($("circle-bar")).pointerEvents !== "none") {
+        // Orb, gap and bar as one region so moving from the orb to the bar keeps hover.
+        const r = el.getBoundingClientRect();
+        if (r.width && r.height) rects.push({ x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) });
+      }
+      if (id === "orb") {
+        // The canvas is 2.8x the ball (glow and shadow). Only the ball takes clicks, or the
+        // whole window while dragging so the drag isn't dropped.
+        const r = $("orb-canvas").getBoundingClientRect();
+        const d = orbState.diameter + 8;
+        rects.push(orbDrag
+          ? { x: 0, y: 0, width: innerWidth, height: innerHeight }
+          : { x: Math.round(r.left + (r.width - d) / 2), y: Math.round(r.top + (r.height - d) / 2), width: d, height: d });
       }
       if (id === "bezel" || id === "sliver") {
         const r = el.getBoundingClientRect();
         if (r.width && r.height) rects.push({ x: Math.round(r.left) - 4, y: Math.round(r.top) - 4, width: Math.round(r.width) + 8, height: Math.round(r.height) + 8 });
       }
     }
+    if (dragActive) rects.push({ x: 0, y: 0, width: Math.round(innerWidth), height: Math.round(innerHeight) });
+    // Hover and warning callouts both use #callout-live; the transfer callout is click-through.
     if (!$("callout").hidden && !$("callout-live").hidden) {
       const r = $("callout").getBoundingClientRect();
       if (r.width && r.height) rects.push({ x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) });
@@ -1565,7 +2958,7 @@
   }
   addEventListener("resize", () => queueRegions());
   new MutationObserver(() => queueRegions()).observe(document.body, { subtree: true, childList: true, characterData: true });
-  for (const id of ["medge"]) {
+  for (const id of ["medge", "mnotch", "circle"]) {
     $(id).addEventListener("mouseenter", () => queueRegions(true));
     $(id).addEventListener("mouseleave", () => queueRegions(true));
   }
@@ -1574,16 +2967,71 @@
     $("learn").addEventListener(type, () => queueRegions(true));
   }
 
-  // ── 60fps animation loop ──────────────────────────────────────────────
-  const waves = [...document.querySelectorAll(".wave")].map((w) => [...w.children]);
+  // The notice gets no further updates, so measure again once it has slid into place.
+  $("notice").addEventListener("transitionend", () => queueRegions(true));
+
+  // ── 60fps animation loop (on-demand; stops at rest/hidden) ────────────
+  const waves = [...document.querySelectorAll(".wave")].map((el) => ({
+    el,
+    surf: el.closest(".surface"),
+    bars: [...el.children],
+  }));
   let last = performance.now();
+  let rafId = null;
+
+  function needsAnimation() {
+    if (live) return true;
+    if (shown.size === 0) return false;
+    if (level > 0.005) return true;
+    if (shown.has("orb")) {
+      const staticOrb = Boolean(orbReducedMotion?.matches);
+      if (!staticOrb || orbState.energy > 0.005 || Math.abs(orbState.energyVel) > 0.005) return true;
+    }
+    if (shown.has("pill")) {
+      const pEl = $("pill");
+      if (!pEl.classList.contains("state-idle") && !pEl.classList.contains("state-done") && !pEl.classList.contains("state-error")) {
+        return true;
+      }
+    }
+    // The Glass Pill only comes out to work: its springs, wave and disc run while it shows.
+    if (shown.has("gpill")) return true;
+    if (shown.has("circle")) {
+      const cEl = $("circle");
+      if (!cEl.classList.contains("state-idle") && !cEl.classList.contains("state-done") && !cEl.classList.contains("state-error")) {
+        return true;
+      }
+    }
+    if (shown.has("mnotch") && !$("mnotch").classList.contains("paused")) return true;
+    if (shown.has("medge") || shown.has("notch") || shown.has("caret") || shown.has("pip") || shown.has("bezel") || shown.has("sliver") || shown.has("chamfer") || shown.has("glyph")) {
+      return true;
+    }
+    return false;
+  }
+
+  function syncAnimationLoop() {
+    if (needsAnimation()) {
+      if (rafId === null) {
+        last = performance.now();
+        rafId = requestAnimationFrame(frame);
+      }
+    } else if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  }
+  window.__resonantRafActive = () => rafId !== null;
+
   function frame(now) {
+    rafId = null;
     const dt = Math.min(64, now - last) / 1000; last = now;
     const k = targetLevel > level ? 1 - Math.exp(-dt * 28) : 1 - Math.exp(-dt * 9);
     level += (targetLevel - level) * k;
+    if (!live && targetLevel === 0 && level <= 0.005) level = 0;
     phase += dt * (live ? 7 : 2.2);
     const lv = live ? Math.pow(level, .7) : 0;
-    for (const bars of waves) {
+    for (const w of waves) {
+      if (w.el.hidden || w.surf?.hidden) continue;
+      const bars = w.bars;
       const n = bars.length, mid = (n - 1) / 2;
       for (let i = 0; i < n; i++) {
         const shape = 1 - Math.abs(i - mid) / (mid + 1) * .55;
@@ -1592,10 +3040,12 @@
         bars[i].style.transform = `scaleY(${Math.min(1, idle + lv * shape * wobble * 1.1).toFixed(3)})`;
       }
     }
-    if (live && pillTimerStart !== null && shown.has("pill")) {
+    if (live && pillTimerStart !== null && (shown.has("pill") || shown.has("circle"))) {
       const secs = Math.floor((now - pillTimerStart) / 1000);
-      $("pill-timer").textContent = fmt(secs);
+      if (shown.has("pill")) $("pill-timer").textContent = fmt(secs);
+      if (shown.has("circle")) $("circle-timer").textContent = fmt(secs);
     }
+    if (shown.has("gpill")) glassPill.frame(now, dt);
     const glow = (.55 + .45 * lv).toFixed(3);
     if (shown.has("bezel")) $("bezel").style.opacity = glow;
     if (shown.has("sliver")) $("sliver").style.opacity = glow;
@@ -1616,16 +3066,19 @@
       orbState.energy = Math.max(0, Math.min(1.25, orbState.energy + orbState.energyVel * dt));
       drawGlassOrb(orbState.time, staticOrb ? lv * 0.5 : orbState.energy);
     }
-    requestAnimationFrame(frame);
+    if (needsAnimation()) {
+      rafId = requestAnimationFrame(frame);
+    }
   }
-  requestAnimationFrame(frame);
   for (const id of ALL) $(id).hidden = true;
+  syncAnimationLoop();
 
   if (new URLSearchParams(location.search).has("demo")) {
     document.body.style.background = "linear-gradient(135deg, #252b36, #161a1f 55%, #374151)";
     const demos = [
       { kind: "dictation", style: "bottomPill", bottomPillLayout: "classic", state: "recording", mode: "dictation", previewText: "Send the deck to the design team", micName: "Shure MV7", hotkeyLabel: "Right Alt" },
       { kind: "dictation", style: "bottomPill", bottomPillLayout: "classic", state: "recording", mode: "dictation", locked: true, micFallback: true, micUnavailableName: "Headset", micName: "Realtek Array", previewText: "Locked hands-free mode with mic warning" },
+      { kind: "dictation", style: "bottomPill", bottomPillLayout: "compact", state: "recording", mode: "dictation", micName: "Shure MV7", runawayWarningHint: "No voice detected — cancelling in 14s" },
       { kind: "dictation", style: "bottomPill", state: "processing", processingStage: "Transcribing…", micName: "Shure MV7" },
       { kind: "dictation", style: "bottomPill", state: "done", doneText: "Pasted" },
       { kind: "dictation", style: "bottomPill", state: "error", errorTitle: "Microphone issue", errorMessage: "No input device found", errorActionLabel: "Choose microphone", errorActionKind: "openAudioSettings" },
@@ -1634,6 +3087,7 @@
       { kind: "meeting", style: "screenEdge", phase: "recording", title: "Design review", durationSeconds: 3725, muted: true, paused: false },
       { kind: "wordLearn", wordLearnKind: "confirm", spoken: "resonance", written: "Resonant", count: 3 },
       { kind: "pasteHint", text: "Copied to clipboard. Press Ctrl+V to paste." },
+      { kind: "notice", noticeTitle: "Recording saved to History", noticeDetail: "No voice detected for 1 minute", noticeSaved: true },
     ];
     let i = 0, t = 0;
     const tick = () => { const d = { ...demos[i % demos.length] }; t += 0.1; d.level = .35 + .35 * Math.sin(t * 3); d.elapsedSeconds = Math.floor(t); update(d); };

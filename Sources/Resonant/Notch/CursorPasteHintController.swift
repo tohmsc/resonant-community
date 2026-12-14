@@ -93,10 +93,14 @@ final class CursorPasteHintController {
     /// so the user can revert to the exact original highlighted text in one click.
     func showTransformUndo(
         timeout: Duration = .seconds(5),
+        actionTitle: String = "Undo",
+        actionSystemImage: String = "arrow.uturn.backward",
         onUndo: @escaping @MainActor () -> Void,
         onInvalidate: (@MainActor () -> Void)? = nil
     ) {
         let view = CursorTransformUndoView(
+            actionTitle: actionTitle,
+            actionSystemImage: actionSystemImage,
             onUndo: { [weak self] in
                 self?.interactiveDismissHandler = nil
                 self?.hide(animated: true)
@@ -751,6 +755,8 @@ private struct CursorConfirmationView: View {
 
 /// Interactive confirmation after a selection edit with one-click Undo.
 private struct CursorTransformUndoView: View {
+    let actionTitle: String
+    let actionSystemImage: String
     let onUndo: () -> Void
     @Environment(\.glassPillPalette) private var palette
 
@@ -770,9 +776,9 @@ private struct CursorTransformUndoView: View {
 
             Button(action: onUndo) {
                 HStack(spacing: 3) {
-                    Image(systemName: "arrow.uturn.backward")
+                    Image(systemName: actionSystemImage)
                         .font(.system(size: 9, weight: .semibold))
-                    Text("Undo")
+                    Text(actionTitle)
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
                 }
                 .foregroundStyle(palette.fixText)

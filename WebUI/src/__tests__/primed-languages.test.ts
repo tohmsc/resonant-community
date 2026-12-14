@@ -15,10 +15,12 @@ import {
 import {
   availableLanguageCodes,
   LANGUAGE_CODES,
+  LanguageChips,
   LanguagePrimingSection,
   nextDictationChoices,
   primedLanguagesPatch,
   primedSummary,
+  sortLanguagesForDisplay,
 } from "../components/LanguagePriming";
 
 // Primed languages: you prime up to two languages you switch between (English
@@ -235,5 +237,189 @@ describe("primed language settings", () => {
     );
     const secondarySelect = regionalPrimedHtml.match(/aria-label="Secondary language"[\s\S]*?<\/select>/)?.[0] ?? "";
     expect(secondarySelect).not.toContain('value="uk"');
+  });
+
+  it("normalizes regional active tags (nl-NL) against primed base codes without duplicate buttons and follows slot edits", () => {
+    const state = { transcriptionLanguage: "nl-NL", primedLanguages: ["nl", "en"] };
+    expect(nextDictationChoices(state)).toEqual(["auto", "nl", "en"]);
+    expect(primedLanguagesPatch(state, ["de", "en"])).toEqual({
+      primedLanguages: ["de", "en"],
+      transcriptionLanguage: "de",
+    });
+
+    const html = renderToStaticMarkup(
+      createElement(LanguagePrimingSection, { s: state, onUpdate: () => {} }),
+    );
+    const pressed = [...html.matchAll(/aria-pressed="true"[^>]*>([^<]+)</g)].map((m) => m[1]);
+    expect(pressed).toEqual(["Dutch"]);
+    expect(html.match(/<button[^>]*>Dutch<\/button>/g)).toHaveLength(1);
+  });
+});
+
+// The dictation model in use, inside the Languages card: its name, coverage and
+// every language it understands, with the ones you dictate in first and filled.
+const PARAKEET_V3_25 = ["bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "hr", "hu", "it", "lt", "lv", "mt", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "uk"];
+
+/** The chip labels in a rendered `.lang-chips` strip, in order. */
+const chipLabels = (html: string) => {
+  const strip = html.match(/<ul class="lang-chips[^"]*"[^>]*>([\s\S]*?)<\/ul>/)?.[1] ?? "";
+  return [...strip.matchAll(/<li(?: class="(on)")?>([^<]+)(?:<span class="sr-only">[^<]*<\/span>)?<\/li>/g)]
+    .map((m) => ({ label: m[2], on: m[1] === "on" }));
+};
+
+/** One `<optgroup>`'s option values, by label, inside the select named `aria`. */
+const groupValues = (html: string, aria: string, label: string) => {
+  const select = html.match(new RegExp(`aria-label="${aria}"[\\s\\S]*?</select>`))?.[0] ?? "";
+  const group = select.match(new RegExp(`<optgroup label="${label}">([\\s\\S]*?)</optgroup>`))?.[1] ?? "";
+  return [...group.matchAll(/value="([^"]+)"/g)].map((m) => m[1]);
+};
+
+describe("LanguagePrimingSection with the dictation model in use", () => {
+  const v3 = dm("parakeet-tdt-0.6b-v3", "Parakeet v3", "Best accuracy · 25 languages", PARAKEET_V3_25, "nvidia", true);
+
+  it("shows the model, its coverage and every language it understands, yours first and filled", () => {
+    const html = renderToStaticMarkup(
+      createElement(LanguagePrimingSection, {
+        s: { transcriptionLanguage: "auto", primedLanguages: ["en", "nl"] },
+        onUpdate: () => {},
+        activeModel: v3,
+        onOpenSpeechModels: () => {},
+      }),
+    );
+    expect(html).toContain('class="lp-model set-flush"');
+    expect(html).toContain("Parakeet v3<span class=\"lp-model-cov\"> · 25 languages</span>");
+    expect(html).toContain("Change model");
+    expect(html).toContain('aria-label="Languages Parakeet v3 understands"');
+    const chips = chipLabels(html);
+    expect(chips).toHaveLength(25);
+    expect(chips.slice(0, 3)).toEqual([
+      { label: "English", on: true },
+      { label: "Dutch", on: true },
+      { label: "Bulgarian", on: false },
+    ]);
+    expect(chips.filter((c) => c.on).map((c) => c.label)).toEqual(["English", "Dutch"]);
+    expect(html).toContain('<li class="on">English<span class="sr-only"> (your dictation language)</span></li>');
+    expect(html).toContain('<li>Bulgarian</li>');
+    // After your languages, A–Z.
+    const rest = chips.slice(2).map((c) => c.label);
+    expect(rest).toEqual([...rest].sort((a, b) => a.localeCompare(b)));
+    expect(html).not.toMatch(/[✨★✦⭐]/);
+  });
+
+  it("puts the model block above the mismatch warning", () => {
+    const html = renderToStaticMarkup(
+      createElement(LanguagePrimingSection, {
+        s: { transcriptionLanguage: "ja", primedLanguages: ["ja"] },
+        onUpdate: () => {},
+        activeModel: v3,
+        warning: "Parakeet v3 doesn’t understand Japanese.",
+      }),
+    );
+    expect(html.indexOf("lp-model")).toBeGreaterThan(0);
+    expect(html.indexOf("lp-model")).toBeLessThan(html.indexOf("mdl-tag mismatch"));
+    expect(html).not.toContain("Change model");
+    // Japanese isn't one of the model's, so nothing is filled.
+    expect(chipLabels(html).some((c) => c.on)).toBe(false);
+  });
+
+  it("keeps an English-only model to one clean line, without chips", () => {
+    const html = renderToStaticMarkup(
+      createElement(LanguagePrimingSection, {
+        s: { transcriptionLanguage: "en", primedLanguages: [] },
+        onUpdate: () => {},
+        activeModel: dm("nemotron-streaming-en-1120", "Nemotron Streaming (Beta)", "English", EN, "nvidia", true),
+      }),
+    );
+    expect(html).toContain("Nemotron Streaming<span class=\"lp-model-cov\"> · English only</span>");
+    expect(html).not.toContain("(Beta)");
+    expect(html).not.toContain("lang-chips");
+  });
+
+  it("shows Dutch only and retains Change model when a model supports a single non-English language", () => {
+    const html = renderToStaticMarkup(
+      createElement(LanguagePrimingSection, {
+        s: { transcriptionLanguage: "nl", primedLanguages: [] },
+        onUpdate: () => {},
+        activeModel: dm("dutch-only-model", "Dutch Model", "Dutch", ["nl"], "nvidia", true),
+        onOpenSpeechModels: () => {},
+      }),
+    );
+    expect(html).toContain("Dutch Model<span class=\"lp-model-cov\"> · Dutch only</span>");
+    expect(html).toContain("Change model");
+    expect(html).not.toContain("lang-chips");
+  });
+
+  it("groups each picker into the model's languages and the rest, keeping option values", () => {
+    const html = renderToStaticMarkup(
+      createElement(LanguagePrimingSection, {
+        s: { transcriptionLanguage: "auto", primedLanguages: [] },
+        onUpdate: () => {},
+        activeModel: v3,
+      }),
+    );
+    for (const aria of ["Dictation language", "Primary language", "Secondary language"]) {
+      const supported = groupValues(html, aria, "Supported by Parakeet v3");
+      const other = groupValues(html, aria, "Other languages");
+      expect(supported).toContain("nl");
+      expect(supported).toContain("en");
+      expect(supported).not.toContain("ja");
+      expect(other).toContain("ja");
+      expect(other).not.toContain("nl");
+    }
+    // Auto-detect and None stay outside the groups, first.
+    expect(html).toMatch(/aria-label="Dictation language"[^>]*><option value="auto"[^>]*>Auto-detect<\/option><optgroup/);
+    expect(html).toMatch(/aria-label="Primary language"[^>]*><option value=""[^>]*>None<\/option><optgroup/);
+  });
+
+  it("puts the slot's own Dutch in the supported group and keeps the other slot excluded", () => {
+    const html = renderToStaticMarkup(
+      createElement(LanguagePrimingSection, {
+        s: { transcriptionLanguage: "nl", primedLanguages: ["nl", "ja"] },
+        onUpdate: () => {},
+        activeModel: v3,
+      }),
+    );
+    expect(groupValues(html, "Primary language", "Supported by Parakeet v3")).toContain("nl");
+    expect(groupValues(html, "Primary language", "Other languages")).not.toContain("ja");
+    expect(groupValues(html, "Secondary language", "Other languages")).toContain("ja");
+    expect(groupValues(html, "Secondary language", "Supported by Parakeet v3")).not.toContain("nl");
+  });
+
+  it("stays flat and model-free when no model is passed (backward compatible)", () => {
+    const html = renderToStaticMarkup(
+      createElement(LanguagePrimingSection, { s: { transcriptionLanguage: "auto", primedLanguages: [] }, onUpdate: () => {} }),
+    );
+    expect(html).not.toContain("<optgroup");
+    expect(html).not.toContain("lp-model");
+    expect(html).not.toContain("lang-chips");
+  });
+
+  it("shows coverage alone when a model reports only a count", () => {
+    const counted: DictationModel = { ...v3, supportedLanguages: undefined, supportedLanguageCount: 25 };
+    const html = renderToStaticMarkup(
+      createElement(LanguagePrimingSection, { s: { transcriptionLanguage: "auto", primedLanguages: [] }, onUpdate: () => {}, activeModel: counted }),
+    );
+    expect(html).toContain("25 languages");
+    expect(html).not.toContain("lang-chips");
+    expect(html).not.toContain("<optgroup");
+  });
+});
+
+describe("sortLanguagesForDisplay", () => {
+  it("puts targets first in their order, then A–Z by label, deduped and without auto", () => {
+    expect(sortLanguagesForDisplay(["fr", "nl", "EN", "en-US", "de", "auto"], ["nl-NL", "en-US", "auto"])).toEqual(["nl", "en", "fr", "de"]);
+    expect(sortLanguagesForDisplay(["fr", "de", "nl"])).toEqual(["nl", "fr", "de"]);
+    expect(sortLanguagesForDisplay(["en", "en-US", "auto"])).toEqual(["en"]);
+  });
+
+  it("normalizes regional target codes when highlighting chips", () => {
+    const html = renderToStaticMarkup(
+      createElement(LanguageChips, { codes: ["fr", "nl", "en"], targets: ["nl-NL", "en-US", "auto"] }),
+    );
+    expect(chipLabels(html)).toEqual([
+      { label: "Dutch", on: true },
+      { label: "English", on: true },
+      { label: "French", on: false },
+    ]);
   });
 });

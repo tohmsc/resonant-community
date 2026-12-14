@@ -553,6 +553,75 @@ final class MemoryIdentityAndPacketsTests: XCTestCase {
         await store.checkpointAndClose()
     }
 
+    func testVoiceprintMergedAliasesResolveThroughMemoryQueryService() async throws {
+        let paths = makeIsolatedPaths(name: "VoiceprintMergedAliases")
+        let vaultRoot = tempRoot.appendingPathComponent("VoiceprintMergedAliasesVault", isDirectory: true)
+        let vault = MeetingVoiceprintVault(rootURL: vaultRoot)
+        let store = MemoryStore(paths: paths, voiceprintVault: vault)
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+
+        var embA = [Float](repeating: 0, count: MeetingVoiceprintVault.embeddingDimension)
+        embA[2] = 1.0
+        var embB = [Float](repeating: 0, count: MeetingVoiceprintVault.embeddingDimension)
+        embB[2] = 0.99
+        embB[3] = 0.14
+
+        let meeting1ID = UUID()
+        let meeting2ID = UUID()
+        _ = try vault.enrollOrUpdate(displayName: "Alex Chen", email: "alex@acme.com", embedding: embA, speechSeconds: 30, sourceMeetingID: meeting1ID, now: now)
+        _ = try vault.enrollOrUpdate(displayName: "Alex C.", email: "alex@newco.com", embedding: embB, speechSeconds: 20, sourceMeetingID: meeting2ID, now: now)
+        _ = try vault.mergeVoiceprints(primaryKey: "alex@acme.com", sourceKeys: ["alex@newco.com"], preferredDisplayName: "Alex Chen", now: now)
+
+        let m1 = MemorySourceSnapshot.MeetingSnapshot(
+            id: meeting1ID,
+            displayTitle: "Acme Sync",
+            startedAt: now.addingTimeInterval(-3600),
+            endedAt: now.addingTimeInterval(-3000),
+            detectedApp: "Zoom",
+            organizerName: nil,
+            attendeeNames: ["Alex Chen"],
+            attendeeEmails: ["alex@acme.com"],
+            speakerAliases: ["participant:SPEAKER_0": "Alex Chen"],
+            userNotes: nil,
+            postMeetingNotes: nil,
+            actionItems: [],
+            activeTranscriptKind: "refined",
+            activeTranscriptContent: "**Alex Chen** (00:00:10)\nRollout looks solid.",
+            sourceUpdatedAt: now.addingTimeInterval(-3000)
+        )
+        let m2 = MemorySourceSnapshot.MeetingSnapshot(
+            id: meeting2ID,
+            displayTitle: "NewCo Check-in",
+            startedAt: now.addingTimeInterval(-1800),
+            endedAt: now.addingTimeInterval(-1200),
+            detectedApp: "Zoom",
+            organizerName: nil,
+            attendeeNames: [],
+            attendeeEmails: [],
+            speakerAliases: ["participant:SPEAKER_0": "Alex C."],
+            userNotes: nil,
+            postMeetingNotes: nil,
+            actionItems: [],
+            activeTranscriptKind: "refined",
+            activeTranscriptContent: "**Alex C.** (00:00:10)\nLet's review pricing.",
+            sourceUpdatedAt: now.addingTimeInterval(-1200)
+        )
+
+        let snapshots: [MemorySourceSnapshot] = [.meeting(m1), .meeting(m2)]
+        _ = try await store.upsertSourcesBatch(snapshots.map { $0.buildIndexedPayload() })
+        try await store.markReconciled(at: now)
+
+        let query = MemoryQueryService(paths: paths, clock: { now })
+        let resolver = makeCitationResolver(for: snapshots)
+        let brief = await query.getPersonBrief(query: "alex@acme.com", citationResolver: resolver)
+        XCTAssertEqual(brief.resolutionStatus, .resolved)
+        XCTAssertEqual(brief.person?.entityID, "person:email:alex@acme.com")
+        XCTAssertEqual(brief.person?.sourceCount, 2)
+
+        MemoryQueryService.evictCachedReader(for: paths)
+        await store.checkpointAndClose()
+    }
+
     // MARK: - 6. Single-Source Retraction Invariant
 
     func testSingleSourceRetractionRemovesOnlyDeletedSourcesAliasesAndAttributions() async throws {

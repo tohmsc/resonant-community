@@ -63,7 +63,7 @@ export const SETTINGS_PAGES: SettingsPageMeta[] = [
   {
     id: "meetings", label: "Meetings", title: "Meetings",
     sub: "When meetings record, the notes they get, and what happens after.",
-    keywords: "calendar detect record transcription voice id speaker webhook notes templates ask apple notes pause media iphone sync",
+    keywords: "calendar detect record transcription voice id speaker webhook notes templates ask apple notes pause media iphone sync screen context screen share slides ocr visual capture",
     icon: () => <Icons.meeting />,
   },
   {

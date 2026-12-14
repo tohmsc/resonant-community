@@ -176,6 +176,22 @@ actor MeetingWebhookOutbox {
         return dropped
     }
 
+    /// Drops pending envelopes matching a meeting ID (used when a stopped meeting resumes).
+    @discardableResult
+    func dropPending(forMeetingID meetingID: String, reason: String) -> Int {
+        var dropped = 0
+        for idx in envelopes.indices
+        where envelopes[idx].state == .pending
+            && envelopes[idx].payload.meeting.meetingId.caseInsensitiveCompare(meetingID) == .orderedSame {
+            envelopes[idx].state = .dropped
+            envelopes[idx].lastError = reason
+            envelopes[idx].nextAttemptAt = nil
+            dropped += 1
+        }
+        if dropped > 0 { persist() }
+        return dropped
+    }
+
     /// Drop every pending envelope (used when the user disables the feature).
     @discardableResult
     func dropAllPending(reason: String) -> Int {

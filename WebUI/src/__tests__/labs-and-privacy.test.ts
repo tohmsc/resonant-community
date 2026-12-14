@@ -150,7 +150,12 @@ describe("Labs section and Privacy telemetry controls", () => {
       });
       await settle();
       expect(host.querySelector('[aria-label="Smart meeting auto-stop"]')).not.toBeNull();
-      expect(host.querySelector('[aria-label="Additional indicators"]')).toBeNull();
+      expect(host.querySelector('[aria-label="Glass Circle"]')).not.toBeNull();
+      expect(host.querySelector('[aria-label="Meeting tags"]')).not.toBeNull();
+      expect(host.querySelector('[aria-label="Additional indicators"]')).not.toBeNull();
+      expect(host.querySelector('[aria-label="Clear glass pill"]')).toBeNull();
+      expect(host.textContent).toContain("tray icon’s Dictation indicator menu");
+      expect(host.textContent).not.toContain("menu bar");
     } finally {
       document.documentElement.classList.remove("platform-win");
     }

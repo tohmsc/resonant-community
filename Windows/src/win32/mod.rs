@@ -2,6 +2,8 @@ pub mod context;
 pub mod hotkeys;
 pub mod icons;
 pub mod paste;
+pub mod selection_safety;
+pub mod session_power;
 pub mod shell;
 pub mod single_instance;
 pub mod window_chrome;

@@ -1,5 +1,5 @@
 use crate::meetings::synthesizer::{format_citation, MeetingTranscriptLine};
-use crate::meetings::MeetingBookmark;
+use crate::meetings::{truncate_clean, MeetingBookmark};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -85,6 +85,7 @@ pub struct MeetingQAContext {
     pub enhanced_notes: Option<String>,
     pub transcript_lines: Vec<MeetingTranscriptLine>,
     pub bookmarks: Vec<MeetingBookmark>,
+    pub screen_scenes: Vec<crate::meetings::screen_context::MeetingScreenScene>,
 }
 
 pub enum LocalMeetingQAEngine {}
@@ -95,7 +96,10 @@ impl LocalMeetingQAEngine {
         recipe: Option<MeetingAskRecipe>,
         ctx: &MeetingQAContext,
     ) -> AskResult {
-        if ctx.transcript_lines.is_empty() && ctx.human_notes.trim().is_empty() {
+        if ctx.transcript_lines.is_empty()
+            && ctx.human_notes.trim().is_empty()
+            && ctx.screen_scenes.is_empty()
+        {
             return AskResult {
                 question: recipe.map(|r| r.title().to_string()).unwrap_or_else(|| question.to_string()),
                 answer: "There isn't enough transcript or notes yet to answer that.".to_string(),
@@ -125,44 +129,81 @@ impl LocalMeetingQAEngine {
             None => rank_by_query(&ctx.transcript_lines, question),
         };
 
-        let mut picked: Vec<&MeetingTranscriptLine> = ranked_indices
+        let picked_speech: Vec<&MeetingTranscriptLine> = ranked_indices
             .into_iter()
             .filter_map(|idx| ctx.transcript_lines.get(idx))
             .take(4)
             .collect();
-        if picked.is_empty() && !ctx.transcript_lines.is_empty() {
-            picked = ctx.transcript_lines.iter().rev().take(3).collect();
-        }
 
-        let citations: Vec<AskCitation> = picked
+        let screen_picks = pick_relevant_screen_scenes(&ctx.screen_scenes, question, recipe);
+
+        let mut evidence: Vec<(f64, String, String)> = picked_speech
             .iter()
-            .map(|l| AskCitation {
-                seconds: l.offset_seconds,
-                speaker: l.speaker_label.clone(),
-                excerpt: truncate_clean(&l.text, 180),
+            .map(|l| {
+                (
+                    l.offset_seconds,
+                    l.speaker_label.clone(),
+                    truncate_clean(&l.text, 220),
+                )
             })
             .collect();
 
-        let answer = if picked.is_empty() {
+        for scene in &screen_picks {
+            if evidence.len() >= 5 {
+                break;
+            }
+            evidence.push((
+                scene.started_at_seconds,
+                format_screen_speaker(scene),
+                format_screen_excerpt(scene),
+            ));
+        }
+
+        if evidence.is_empty() && !ctx.transcript_lines.is_empty() {
+            for l in ctx.transcript_lines.iter().rev().take(3) {
+                evidence.push((
+                    l.offset_seconds,
+                    l.speaker_label.clone(),
+                    truncate_clean(&l.text, 220),
+                ));
+            }
+        }
+        if evidence.is_empty() && !ctx.screen_scenes.is_empty() {
+            for scene in ctx.screen_scenes.iter().rev().take(2) {
+                evidence.push((
+                    scene.started_at_seconds,
+                    format_screen_speaker(scene),
+                    format_screen_excerpt(scene),
+                ));
+            }
+        }
+
+        let citations: Vec<AskCitation> = evidence
+            .iter()
+            .map(|(seconds, speaker, excerpt)| AskCitation {
+                seconds: *seconds,
+                speaker: speaker.clone(),
+                excerpt: truncate_clean(excerpt, 180),
+            })
+            .collect();
+
+        let answer = if evidence.is_empty() {
             format!(
                 "From your notes on {}: {}",
                 ctx.title,
                 truncate_clean(ctx.human_notes.trim(), 280)
             )
         } else {
-            let bullets = picked
+            evidence
                 .iter()
-                .map(|l| {
+                .map(|(seconds, speaker, excerpt)| {
                     format!(
-                        "- **{}** [{}]: {}",
-                        l.speaker_label,
-                        format_citation(l.offset_seconds),
-                        truncate_clean(&l.text, 220)
+                        "- **{speaker}** [{}]: {excerpt}",
+                        format_citation(*seconds),
                     )
                 })
                 .collect::<Vec<_>>()
-                .join("\n");
-            bullets
+                .join("\n")
         };
 
         AskResult {
@@ -172,6 +213,92 @@ impl LocalMeetingQAEngine {
             engine: "On-device".to_string(),
         }
     }
+}
+
+fn format_screen_speaker(scene: &crate::meetings::screen_context::MeetingScreenScene) -> String {
+    let tag = scene
+        .presenter
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| scene.kind.display_label());
+    format!("Screen · {tag}")
+}
+
+fn format_screen_excerpt(scene: &crate::meetings::screen_context::MeetingScreenScene) -> String {
+    let body = scene
+        .visual_summary
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .or_else(|| {
+            if !scene.key_points.is_empty() {
+                Some(scene.key_points.join("; "))
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| scene.ocr_text.trim().replace('\n', " "));
+    if body.is_empty() {
+        truncate_clean(&scene.title, 200)
+    } else if scene.title.trim().is_empty() {
+        truncate_clean(&body, 200)
+    } else {
+        truncate_clean(&format!("{}: {body}", scene.title), 200)
+    }
+}
+
+fn pick_relevant_screen_scenes<'a>(
+    scenes: &'a [crate::meetings::screen_context::MeetingScreenScene],
+    question: &str,
+    recipe: Option<MeetingAskRecipe>,
+) -> Vec<&'a crate::meetings::screen_context::MeetingScreenScene> {
+    if scenes.is_empty() {
+        return Vec::new();
+    }
+    if matches!(recipe, Some(MeetingAskRecipe::WhatDidIMiss)) {
+        return scenes.iter().rev().take(2).collect();
+    }
+    let tokens: HashSet<String> = match recipe {
+        Some(MeetingAskRecipe::SummarizeKeyDecisions) => ["decid", "agreed", "approve", "roadmap", "architecture", "target"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        Some(MeetingAskRecipe::ExtractActionItems) => ["todo", "action", "owner", "ticket", "issue", "pr"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        Some(MeetingAskRecipe::ObjectionsAndRisks) => ["risk", "blocker", "error", "fail", "latency", "warning"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        Some(MeetingAskRecipe::WhatDidIMiss) | None => question
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 2)
+            .map(String::from)
+            .collect(),
+    };
+
+    let mut scored: Vec<(&crate::meetings::screen_context::MeetingScreenScene, usize)> = scenes
+        .iter()
+        .filter_map(|scene| {
+            let haystack = format!(
+                "{} {} {} {} {} {} {}",
+                scene.title,
+                scene.presenter.as_deref().unwrap_or(""),
+                scene.visual_summary.as_deref().unwrap_or(""),
+                scene.key_points.join(" "),
+                scene.ocr_text,
+                scene.entities.files_and_tickets.join(" "),
+                scene.entities.urls.join(" "),
+            )
+            .to_ascii_lowercase();
+            let hits = tokens.iter().filter(|t| haystack.contains(t.as_str())).count();
+            (hits > 0).then_some((scene, hits))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.cmp(&a.1));
+    scored.into_iter().take(2).map(|(s, _)| s).collect()
 }
 
 fn rank_by_keywords(lines: &[MeetingTranscriptLine], keywords: &[&str]) -> Vec<usize> {
@@ -208,15 +335,6 @@ fn rank_by_query(lines: &[MeetingTranscriptLine], question: &str) -> Vec<usize> 
         .collect();
     scored.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
     scored.into_iter().map(|(i, _)| i).collect()
-}
-
-fn truncate_clean(s: &str, max_chars: usize) -> String {
-    let count = s.chars().count();
-    if count <= max_chars {
-        return s.to_string();
-    }
-    let truncated: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-    format!("{truncated}...")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -370,6 +488,7 @@ mod tests {
                 MeetingTranscriptLine { speaker_label: "Priya".into(), text: "I will update the installer script before noon.".into(), offset_seconds: 95.0 },
             ],
             bookmarks: vec![],
+            screen_scenes: vec![],
         };
         let res = LocalMeetingQAEngine::answer("", Some(MeetingAskRecipe::SummarizeKeyDecisions), &ctx);
         assert_eq!(res.citations.len(), 1);
@@ -418,5 +537,46 @@ mod tests {
         assert_eq!(mutable.all_templates().len(), 5);
         assert!(mutable.delete_custom_template(&saved.id).unwrap());
         assert_eq!(mutable.all_templates().len(), 4);
+    }
+
+    #[test]
+    fn answers_grounded_in_screen_scenes() {
+        let scene = crate::meetings::screen_context::MeetingScreenScene {
+            id: "sc-qa".into(),
+            started_at_seconds: 125.0,
+            ended_at_seconds: 160.0,
+            dwell_seconds: 35.0,
+            presenter: Some("Maya".into()),
+            capture_source: crate::meetings::screen_context::ScreenCaptureSource::RemoteShare,
+            app_name: Some("Zoom".into()),
+            kind: crate::meetings::screen_context::ScreenSceneKind::Dashboard,
+            title: "Checkout Latency Dashboard".into(),
+            ocr_text: "p99 latency spiked to 420ms on ENG-777".into(),
+            visual_summary: Some("Line chart showing p99 latency spike after deploy.".into()),
+            key_points: vec!["ENG-777 tracks rollback".into()],
+            entities: crate::meetings::screen_context::ScreenSceneEntities {
+                urls: vec![],
+                files_and_tickets: vec!["ENG-777".into()],
+                metrics: vec!["420ms".into()],
+                terms: vec![],
+            },
+            change_score: 0.5,
+            frame_count: 2,
+            has_thumbnail: true,
+        };
+        let ctx = MeetingQAContext {
+            title: "Incident Review".into(),
+            duration_seconds: 200.0,
+            attendees: vec!["Maya".into()],
+            human_notes: String::new(),
+            enhanced_notes: None,
+            transcript_lines: vec![],
+            bookmarks: vec![],
+            screen_scenes: vec![scene],
+        };
+        let res = LocalMeetingQAEngine::answer("What happened on ENG-777 latency?", None, &ctx);
+        assert_eq!(res.citations.len(), 1);
+        assert_eq!(res.citations[0].speaker, "Screen · Maya");
+        assert!(res.answer.contains("Checkout Latency Dashboard"));
     }
 }

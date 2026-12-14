@@ -75,6 +75,15 @@ enum MeetingMarkdownExporter {
             md += "\n\n"
         }
 
+        if !session.screenScenes.isEmpty {
+            let screensBody = MeetingScreenContextAnalyzer.formatSharedScreensMarkdown(session.screenScenes)
+            if !screensBody.isEmpty {
+                md += "## Shared Screens\n\n"
+                md += screensBody
+                md += "\n\n"
+            }
+        }
+
         md += transcript(for: session, speakerAliases: resolvedSpeakerAliases)
 
         if !session.liveNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

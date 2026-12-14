@@ -81,4 +81,19 @@ final class AppEnvironmentTests: XCTestCase {
         XCTAssertEqual(convexCloudURL.absoluteString, "https://example.convex.cloud")
         XCTAssertEqual(authBaseURL.absoluteString, "https://auth.example.com")
     }
+
+    func testCommunityDistributionIsolatesDefaultsAndKeychainNamespaces() {
+        let byDistribution: [String: Any] = ["ResonantDistribution": "community"]
+        let byBundleID: [String: Any] = ["CFBundleIdentifier": "org.resonant.community"]
+        let official: [String: Any] = ["CFBundleIdentifier": "com.resonance.resonant"]
+
+        XCTAssertTrue(AppEnvironment.isCommunityDistribution(infoDictionary: byDistribution))
+        XCTAssertTrue(AppEnvironment.isCommunityDistribution(infoDictionary: byBundleID))
+        XCTAssertFalse(AppEnvironment.isCommunityDistribution(infoDictionary: official))
+
+        XCTAssertEqual(AppEnvironment.production.defaultsSuiteName(infoDictionary: byDistribution), "org.resonant.community")
+        XCTAssertEqual(AppEnvironment.production.keychainServiceName(infoDictionary: byDistribution), "org.resonant.community")
+        XCTAssertEqual(AppEnvironment.development.defaultsSuiteName(infoDictionary: byBundleID), "org.resonant.community.dev")
+        XCTAssertEqual(AppEnvironment.development.keychainServiceName(infoDictionary: byBundleID), "org.resonant.community.dev")
+    }
 }

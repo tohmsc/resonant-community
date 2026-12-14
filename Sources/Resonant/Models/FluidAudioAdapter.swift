@@ -46,7 +46,7 @@ final class FluidAudioAdapter: LivePreviewCapableTranscriber, VocabularyBoostSup
         var description: String {
             switch self {
             case .parakeetV3:
-                return "Best accuracy · Apple Neural Engine · ~500 MB"
+                return "Best accuracy · 25 languages · Apple Neural Engine · ~500 MB"
             case .parakeetUltra:
                 return "Higher-accuracy Parakeet · 25 languages · Apple Neural Engine · ~630 MB"
             case .bark3Clean:
@@ -77,9 +77,9 @@ final class FluidAudioAdapter: LivePreviewCapableTranscriber, VocabularyBoostSup
             switch self {
             case .parakeetV3, .parakeetUltra:
                 return [
-                    "en", "es", "fr", "de", "it", "pt", "ro",
-                    "pl", "cs", "sk", "sl", "hr", "bs",
-                    "ru", "uk", "be", "bg", "sr",
+                    "bg", "cs", "da", "de", "el", "en", "es", "et",
+                    "fi", "fr", "hr", "hu", "it", "lt", "lv", "mt",
+                    "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "uk",
                 ]
             case .bark3Clean:
                 return ["en"]
@@ -603,9 +603,6 @@ final class FluidAudioAdapter: LivePreviewCapableTranscriber, VocabularyBoostSup
                         samples: preparedInput.preparedSamples,
                         language: languageHint
                     )
-                },
-                shouldRetryResult: { result in
-                    result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 }
             )
         } catch {
@@ -654,22 +651,16 @@ final class FluidAudioAdapter: LivePreviewCapableTranscriber, VocabularyBoostSup
 enum FluidAudioRetryPolicy {
     static func retryOnce<Value>(
         operation: () async throws -> Value,
-        retry: () async throws -> Value,
-        shouldRetryResult: (Value) -> Bool = { _ in false }
+        retry: () async throws -> Value
     ) async throws -> Value {
-        let value: Value
         do {
-            value = try await operation()
+            return try await operation()
         } catch let cancellationError as CancellationError {
             throw cancellationError
         } catch {
             try Task.checkCancellation()
             return try await retry()
         }
-
-        guard shouldRetryResult(value) else { return value }
-        try Task.checkCancellation()
-        return try await retry()
     }
 }
 
@@ -679,9 +670,7 @@ enum FluidAudioRetryPolicy {
 /// script bias.
 enum FluidAudioLanguageHint {
     static func map(_ language: String?) -> Language? {
-        guard let language, !language.isEmpty else { return nil }
-        let normalized = language.lowercased()
-        if normalized == "auto" { return nil }
-        return Language(rawValue: normalized)
+        guard let base = CohereTranscribe2Adapter.normalizedBaseLanguageCode(language) else { return nil }
+        return Language(rawValue: base)
     }
 }

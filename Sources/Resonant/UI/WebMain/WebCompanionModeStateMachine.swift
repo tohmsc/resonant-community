@@ -50,7 +50,7 @@ struct WebCompanionModeStateMachine: Sendable, Equatable {
     enum Layout {
         static let dock = CGSize(width: 264, height: 44)
         static let dockOpen = CGSize(width: 264, height: 44)
-        static let detect = CGSize(width: 340, height: 96)
+        static let detect = CGSize(width: 200, height: 244)
         static let panel = CGSize(width: 280, height: 220)
         static let panelInset: CGFloat = 12
     }

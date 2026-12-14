@@ -3750,7 +3750,7 @@ dependencies = [
 
 [[package]]
 name = "resonant"
-version = "1.0.0"
+version = "0.1.113"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3765,6 +3765,7 @@ dependencies = [
  "image",
  "muda",
  "parakeet-rs",
+ "regex",
  "reqwest",
  "rusqlite",
  "serde",

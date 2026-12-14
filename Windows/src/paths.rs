@@ -57,6 +57,8 @@ pub struct AppPaths {
     pub voiceprints_dir: PathBuf,
     /// Windows DPAPI-encrypted secrets directory (`<data_root>\secrets`).
     pub secrets_dir: PathBuf,
+    /// Captured meeting screen thumbnails directory (`<data_root>\meeting-screens`).
+    pub meeting_screens_dir: PathBuf,
 }
 
 impl AppPaths {
@@ -134,6 +136,7 @@ impl AppPaths {
         let logs_dir = data_root.join("logs");
         let voiceprints_dir = data_root.join("voiceprints");
         let secrets_dir = data_root.join("secrets");
+        let meeting_screens_dir = data_root.join("meeting-screens");
 
         Self {
             data_root,
@@ -149,6 +152,7 @@ impl AppPaths {
             logs_dir,
             voiceprints_dir,
             secrets_dir,
+            meeting_screens_dir,
         }
     }
 
@@ -195,6 +199,11 @@ impl AppPaths {
         self.data_root.join("settings.json")
     }
 
+    /// Path to interrupted meeting continuation marker (`<data_root>\interrupted_meeting.json`).
+    pub fn interrupted_meeting_file(&self) -> PathBuf {
+        self.data_root.join("interrupted_meeting.json")
+    }
+
     /// Path to local API port file (`<user_dir>\api.port`).
     pub fn api_port_file(&self) -> PathBuf {
         self.user_dir.join("api.port")
@@ -233,6 +242,19 @@ impl AppPaths {
     pub fn meeting_original_archive_file(&self, id: &str) -> io::Result<PathBuf> {
         let safe = sanitize_filename_component(id)?;
         Ok(self.archive_meetings_dir.join(format!("{safe}.original.md")))
+    }
+
+    /// Directory holding captured screen thumbnails for one meeting (`<meeting_screens_dir>\<meeting_id>`).
+    pub fn meeting_screens_session_dir(&self, meeting_id: &str) -> io::Result<PathBuf> {
+        let safe_meeting = sanitize_filename_component(meeting_id)?;
+        Ok(self.meeting_screens_dir.join(safe_meeting))
+    }
+
+    /// Path to a captured screen scene thumbnail PNG (`<meeting_screens_dir>\<meeting_id>\<scene_id>.png`).
+    pub fn meeting_screen_scene_file(&self, meeting_id: &str, scene_id: &str) -> io::Result<PathBuf> {
+        let dir = self.meeting_screens_session_dir(meeting_id)?;
+        let safe_scene = sanitize_filename_component(scene_id)?;
+        Ok(dir.join(format!("{safe_scene}.png")))
     }
 }
 

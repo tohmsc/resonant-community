@@ -15,7 +15,7 @@ export function AIAppsSection() {
             <div className="sl-sec-hw">
               <h2 className="sl-sec-title" id="sec-ai-apps-h">Connect AI apps</h2>
               <p className="sl-sec-sub">
-                Let Claude, ChatGPT, Cursor and others search what you’ve said. Resonant connects locally on {thisDevice()}, but anything an app reads may be sent to its AI servers.
+                Let Claude, ChatGPT, Cursor and cloud agents search what you’ve said. Resonant connects locally on {thisDevice()} or over a remote HTTPS URL you turn on, and anything an app reads may be sent to its AI servers.
               </p>
             </div>
           </div>

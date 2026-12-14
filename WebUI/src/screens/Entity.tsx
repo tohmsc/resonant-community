@@ -17,6 +17,11 @@ import { Icons } from "../components/Icons";
 import { MenuSpecButton, MenuSpecItems, type MenuSpec } from "../components/ContextMenu";
 import { CompanyMark, Faces, ITEM_MIME, acceptSuggestion } from "../components/Organize";
 import { AddDomainPopover, CompanyPickerPopover, LinkPersonPopover } from "../components/LinkPersonPopover";
+import { MergePersonPopover } from "../components/MergePersonPopover";
+import { AliasPills, IdentityNoticeBanner } from "../components/PersonIdentity";
+import { PersonMergeCard } from "../components/PersonMergeCard";
+import { companyDomainsById, findOftenWithPeople, meetingHasPerson, personAliasIdentities, personIdentityKeys, resolveCompanyMembers } from "../personIdentity";
+export { findOftenWithPeople };
 import { SectionWelcome } from "../components/Welcome";
 import {
   canonicalCompanyId,
@@ -156,33 +161,6 @@ export function isUnfiledRecentMeeting(it: FeedItem, now: Date = new Date()): bo
   if (it.kind !== "meeting" || (it.folderIds ?? []).length > 0) return false;
   const ageMs = now.getTime() - new Date(it.date).getTime();
   return ageMs <= 30 * 86_400_000;
-}
-
-export function findOftenWithPeople(
-  personKey: string,
-  meetings: FeedItem[],
-  allPeople: PersonSummary[],
-  selfEmails: Set<string>,
-  max = 6
-): { key: string; name: string; email: string | null; count: number }[] {
-  const counts = new Map<string, { key: string; name: string; email: string | null; count: number }>();
-  const target = personKey.toLowerCase();
-  for (const m of meetings) {
-    for (const p of m.people ?? []) {
-      const email = p.email?.toLowerCase();
-      if (email && selfEmails.has(email)) continue;
-      const key = (email ?? p.name?.toLowerCase() ?? "").trim();
-      if (!key || key === target) continue;
-      const prev = counts.get(key);
-      const summary = allPeople.find((s) => s.key.toLowerCase() === key);
-      const name = summary?.name ?? p.name ?? p.email?.split("@")[0] ?? key;
-      if (prev) prev.count += 1;
-      else counts.set(key, { key, name, email: p.email, count: 1 });
-    }
-  }
-  return [...counts.values()]
-    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
-    .slice(0, max);
 }
 
 function previewLine(it: FeedItem): { text: string; muted: boolean } {
@@ -405,13 +383,13 @@ function MeetingTimeline({
                   setQuery("");
                 }
               }}
-              placeholder={`Search ${title} meetings`}
+              placeholder="Search meetings"
               aria-label={`Search ${title} meetings`}
             />
           </label>
           <Menu.Root>
             <Menu.Trigger className="btn g sm">
-              {activeFilterLabel}
+              <span className="ent-filter-l">{activeFilterLabel}</span>
               <Icons.chevDown />
             </Menu.Trigger>
             <Menu.Portal>
@@ -829,31 +807,10 @@ export function CompanyScreen({
   );
 
   // Authoritative visible members from Swift (falling back only to people summaries when omitted in fixtures).
-  const companyPeople = useMemo(() => {
-    if (company.members !== undefined) {
-      return [...company.members]
-        .map((m) => ({
-          key: m.key,
-          name: m.name,
-          email: m.email,
-          domain: m.domain,
-          viaLink: Boolean(m.viaLink),
-          count: m.count,
-        }))
-        .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
-    }
-    return people
-      .filter((p) => p.companyId === companyId)
-      .map((p) => ({
-        key: p.key,
-        name: p.name,
-        email: p.email,
-        domain: p.domain,
-        viaLink: Boolean(p.viaLink),
-        count: p.count,
-      }))
-      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
-  }, [company.members, people, companyId]);
+  const companyPeople = useMemo(
+    () => resolveCompanyMembers(company.members, people, companyId),
+    [company.members, people, companyId],
+  );
 
   const priorityKeys = useMemo(() => new Set(companyPeople.map((p) => p.key.toLowerCase())), [companyPeople]);
   const stats = useMemo(() => computeEntityStats(companyMeetings), [companyMeetings]);
@@ -938,7 +895,7 @@ export function CompanyScreen({
                   onOpenChange={setAddDomainOpen}
                   onAdded={(label) => flashNotice(label)}
                   trigger={
-                    <button type="button" className="md-link ent-add-dom">
+                    <button type="button" className="md-link ent-acts">
                       + Add domain
                     </button>
                   }
@@ -949,7 +906,7 @@ export function CompanyScreen({
                     <Menu.Root>
                       <Menu.Trigger
                         type="button"
-                        className="md-link ent-proj-chip"
+                        className={"md-link ent-proj-chip" + (assignedFolder ? "" : " ent-acts")}
                         data-tip={assignedFolder ? "Change project" : "Assign to a project"}
                       >
                         <Icons.folder />
@@ -1061,7 +1018,7 @@ export function CompanyScreen({
                         title={p.email ?? undefined}
                         onClick={() => onOpenPerson(p.key)}
                       >
-                        <PersonFace className="face" name={p.name} email={p.email} letters={2} />
+                        <PersonFace className="face" name={p.name} email={p.email} aliasEmails={p.emails} seed={p.key} companyDomain={company.domain} letters={2} />
                         <span className="co-p-n">{p.name}</span>
                         {p.viaLink && p.domain && <span className="co-p-x">{p.domain}</span>}
                         <span className="co-p-c">{p.count}</span>
@@ -1209,22 +1166,19 @@ export function PersonScreen({
   onOpenMeeting: (id: string, tab: "notes" | "transcript", query?: string) => void;
   onAsk: () => void;
 }) {
-  const target = person.key.toLowerCase();
+  // Match every merged identity (key, emails, alias keys); filter keeps each meeting once.
+  const identityKeys = useMemo(() => personIdentityKeys(person), [person]);
   const personMeetings = useMemo(
-    () =>
-      items.filter(
-        (it) =>
-          it.kind === "meeting" &&
-          (it.people ?? []).some((p) => (p.email?.toLowerCase() ?? p.name?.toLowerCase()) === target)
-      ),
-    [items, target]
+    () => items.filter((it) => it.kind === "meeting" && meetingHasPerson(it, identityKeys)),
+    [items, identityKeys]
   );
 
   const stats = useMemo(() => computeEntityStats(personMeetings), [personMeetings]);
   const oftenWith = useMemo(
-    () => findOftenWithPeople(person.key, personMeetings, allPeople, selfEmails, 6),
-    [person.key, personMeetings, allPeople, selfEmails]
+    () => findOftenWithPeople(identityKeys, personMeetings, allPeople, selfEmails, 6),
+    [identityKeys, personMeetings, allPeople, selfEmails]
   );
+  const companyDomainById = useMemo(() => companyDomainsById(companies), [companies]);
   const company = useMemo(
     () =>
       person.companyId
@@ -1251,39 +1205,30 @@ export function PersonScreen({
 
           <header className="ent-head">
             <div className="ent-mark">
-              <PersonFace className="face h1-face" name={person.name} email={person.email} letters={2} />
+              <PersonFace className="face h1-face" name={person.name} email={person.email} aliasEmails={person.emails} seed={person.key} companyDomain={company?.domain} letters={2} />
             </div>
             <div className="ent-head-w">
               <h1 className="ent-title">{person.name}</h1>
               <div className="ent-sub">
                 {person.email && <span>{person.email}</span>}
-                {person.email && <span className="md-sep" aria-hidden="true">·</span>}
-                {company ? (
+                {company && (
                   <>
-                    <button
-                      type="button"
-                      className="md-link ent-co-chip"
-                      onClick={() => onOpenCompany(company.id || company.domain)}
-                    >
+                    {person.email && <span className="md-sep" aria-hidden="true">·</span>}
+                    <button type="button" className="md-link ent-co-chip" onClick={() => onOpenCompany(company.id || company.domain)}>
                       {company.domain && <CompanyMark domain={company.domain} name={company.name} size={14} className="nav-co" />}
                       <span>{company.name}</span>
                     </button>
-                    <CompanyPickerPopover
-                      person={person}
-                      companies={companies}
-                      trigger={<button type="button" className="md-link ent-add-dom">Change</button>}
-                    />
                   </>
-                ) : (
-                  <CompanyPickerPopover
-                    person={person}
-                    companies={companies}
-                    trigger={<button type="button" className="md-link">Set company</button>}
-                  />
                 )}
+                <span className="ent-acts">
+                  <CompanyPickerPopover person={person} companies={companies} trigger={<button type="button" className="md-link">{company ? "Change" : "Set company"}</button>} />
+                  <MergePersonPopover person={person} allPeople={allPeople} trigger={<button type="button" className="md-link">Merge…</button>} />
+                </span>
               </div>
+              <AliasPills primaryKey={person.key} name={person.name} aliases={personAliasIdentities(person)} />
             </div>
           </header>
+          <IdentityNoticeBanner />
 
           <dl className="ent-stats">
             <div>
@@ -1304,6 +1249,8 @@ export function PersonScreen({
             </div>
           </dl>
 
+          {person.mergeSuggestion && <PersonMergeCard key={person.mergeSuggestion.id} compact suggestion={person.mergeSuggestion} />}
+
           {oftenWith.length > 0 && (
             <section className="ent-sec">
               <h2 className="md-h">Often with</h2>
@@ -1318,7 +1265,15 @@ export function PersonScreen({
                     title={co.email ?? undefined}
                     onClick={() => onOpenPerson(co.key)}
                   >
-                    <PersonFace className="face md-face" name={co.name} email={co.email} letters={2} />
+                    <PersonFace
+                      className="face md-face"
+                      name={co.name}
+                      email={co.email}
+                      aliasEmails={co.emails}
+                      seed={co.key}
+                      companyDomain={co.companyId ? companyDomainById.get(co.companyId) : undefined}
+                      letters={2}
+                    />
                     <span className="md-pill-n">{co.name}</span>
                   </button>
                 ))}

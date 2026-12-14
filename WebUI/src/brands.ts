@@ -40,6 +40,9 @@ import logo_whereby from "./logos/whereby.png";
 
 export type BrandGroup = "messaging" | "mail" | "meetings" | "work" | "browsers" | "social";
 
+/** Simple Icons that are wordmarks and blur at avatar/row size; `BrandMark` skips them. */
+export const WORDMARK_BRAND_IDS = new Set(["zoom", "zohomail", "zohomeeting", "kik", "line"]);
+
 export interface Brand {
   id: string;
   name: string;

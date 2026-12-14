@@ -77,7 +77,7 @@ enum AccessibilityPlaceholderFilter {
             return isKnownCodexPlaceholder(normalized)
         case .claudeWeb:
             return isKnownClaudeReplyPlaceholder(normalized)
-        case .unknown, .terminalApp, .electronEditorApp, .firefoxEngineBrowser, .discordDesktop, .discordWeb, .googleDocsWeb, .gmailWeb, .protonMailWeb, .webMailClient, .linkedInWeb:
+        case .unknown, .terminalApp, .electronEditorApp, .firefoxEngineBrowser, .microsoftOfficeApp, .discordDesktop, .discordWeb, .googleDocsWeb, .gmailWeb, .protonMailWeb, .webMailClient, .linkedInWeb, .grokBotApp, .grokWeb, .t3Web:
             return false
         }
     }

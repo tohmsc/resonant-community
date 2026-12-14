@@ -1,0 +1,325 @@
+import { useId, useMemo, useState } from "react";
+import { call, type VoiceMergeMemberDTO, type VoiceMergePairEvidenceDTO, type VoiceMergeSuggestionDTO } from "../bridge";
+import { announceIdentityChange, formatPercent, formatSpeech, mergePeopleWithUndo, plural } from "../personIdentity";
+import { Icons } from "./Icons";
+import { PersonFace } from "./PersonFace";
+import "./person-merge.css";
+
+const listFormat = new Intl.ListFormat("en", { style: "long", type: "conjunction" });
+
+function tierLabel(tier: string): string {
+  if (tier === "high") return "High confidence";
+  if (tier === "likely") return "Likely match";
+  return "Possible match";
+}
+
+/** "Are Alex Chen and Alex C. the same person?" — names deduped so three
+ *  "Alex Chen" profiles read as one question instead of a stutter. */
+export function mergeQuestion(members: VoiceMergeMemberDTO[]): string {
+  const names: string[] = [];
+  for (const m of members) {
+    const n = m.displayName.trim() || m.email || m.key;
+    if (!names.some((x) => x.toLowerCase() === n.toLowerCase())) names.push(n);
+  }
+  if (names.length <= 1) return `Are these ${members.length} ${names[0]} profiles the same person?`;
+  return `Are ${listFormat.format(names)} the same person?`;
+}
+
+function sameKey(a: string, b: string): boolean {
+  return a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+function pairFor(pairwise: VoiceMergePairEvidenceDTO[], a: string, b: string): VoiceMergePairEvidenceDTO | undefined {
+  return pairwise.find((p) => (sameKey(p.leftKey, a) && sameKey(p.rightKey, b)) || (sameKey(p.leftKey, b) && sameKey(p.rightKey, a)));
+}
+
+/** Voice similarity of `member` to the chosen primary: measured pair first,
+ *  the backend's figure when the primary is still the recommended one. */
+function similarityTo(suggestion: VoiceMergeSuggestionDTO, member: VoiceMergeMemberDTO, primaryKey: string): number | null {
+  if (sameKey(member.key, primaryKey)) return null;
+  const pair = pairFor(suggestion.pairwise, member.key, primaryKey);
+  if (pair) return pair.similarity;
+  if (sameKey(primaryKey, suggestion.recommendedPrimaryKey) && member.similarityToPrimary != null) return member.similarityToPrimary;
+  return null;
+}
+
+function memberMeta(m: VoiceMergeMemberDTO): string[] {
+  const parts: string[] = [];
+  if (m.hasVoiceprint && m.speechSeconds > 0) parts.push(`${formatSpeech(m.speechSeconds)} speech`);
+  parts.push(plural(m.meetingCount, "meeting"));
+  return parts;
+}
+
+function memberLabel(m: VoiceMergeMemberDTO): string {
+  const id = m.email || m.key;
+  return id.toLowerCase() === m.displayName.trim().toLowerCase() ? m.displayName : `${m.displayName} (${id})`;
+}
+
+function MemberRow({
+  member,
+  checked,
+  isPrimary,
+  similarity,
+  disabled,
+  radioName,
+  onToggle,
+  onMakePrimary,
+}: {
+  member: VoiceMergeMemberDTO;
+  checked: boolean;
+  isPrimary: boolean;
+  similarity: number | null;
+  disabled: boolean;
+  radioName: string;
+  onToggle: () => void;
+  onMakePrimary: () => void;
+}) {
+  const emails = [member.email, ...(member.aliasEmails ?? [])].filter((e): e is string => Boolean(e));
+  const who = memberLabel(member);
+  return (
+    <li className={"pmc-m" + (checked ? "" : " off")}>
+      <label className="pmc-check">
+        <input type="checkbox" checked={checked} disabled={disabled} onChange={onToggle} aria-label={`Include ${who}`} />
+        <span className="pmc-box" aria-hidden="true">{checked && <Icons.check />}</span>
+      </label>
+      <PersonFace className="face pmc-face" name={member.displayName} email={member.email} aliasEmails={member.aliasEmails} seed={member.key} letters={2} />
+      <div className="pmc-m-w">
+        <span className="pmc-name">{member.displayName}</span>
+        <div className="pmc-m-d">
+          {emails.length > 0 && <span className="pmc-m-e">{emails.map((e) => <span key={e}>{e}</span>)}</span>}
+          <span className="pmc-m-meta">
+            {similarity != null && <span data-tip="Voice similarity to the primary profile">{formatPercent(similarity)} voice</span>}
+            {memberMeta(member).map((part) => <span key={part}>{part}</span>)}
+          </span>
+        </div>
+      </div>
+      <label className={"pmc-prim" + (isPrimary ? " on" : "")} data-tip={isPrimary ? "Name and email the merged profile keeps" : "Keep this name and email"}>
+        <input type="radio" name={radioName} checked={isPrimary} disabled={disabled || !checked} onChange={onMakePrimary} aria-label={`Keep ${who} as primary`} />
+        <span>{isPrimary ? "Primary" : "Make primary"}</span>
+      </label>
+    </li>
+  );
+}
+
+function PairStats({ p }: { p: VoiceMergePairEvidenceDTO }) {
+  if (p.similarity == null && p.lowerQuartileSimilarity == null && p.zScore == null && p.margin == null) {
+    return null;
+  }
+  return (
+    <div className="pmc-pair-stats">
+      {p.similarity != null && <span data-tip="Median voice similarity">{formatPercent(p.similarity)} voice</span>}
+      {p.lowerQuartileSimilarity != null && <span data-tip="Lower-quartile similarity across samples">{formatPercent(p.lowerQuartileSimilarity)} low</span>}
+      {p.zScore != null && <span data-tip="Standard deviations above typical different-speaker similarity">z {p.zScore.toFixed(1)}</span>}
+      {p.margin != null && <span data-tip="Lead over the next-closest speaker">margin {p.margin.toFixed(1)}</span>}
+    </div>
+  );
+}
+
+function PairwiseEvidence({ suggestion, nameFor }: { suggestion: VoiceMergeSuggestionDTO; nameFor: (key: string) => string }) {
+  return (
+    <ul className="pmc-pairs">
+      {suggestion.pairwise.map((p) => (
+        <li key={`${p.leftKey}|${p.rightKey}`}>
+          <div className="pmc-pair-h">
+            <span className="pmc-pair-n">{nameFor(p.leftKey)} <span aria-hidden="true">↔</span><span className="sr-only">and</span> {nameFor(p.rightKey)}</span>
+            <span className="pmc-pair-rule">{p.rule}</span>
+          </div>
+          <PairStats p={p} />
+          {p.reasons.length > 0 && <p className="pmc-pair-why">{p.reasons.join(" · ")}</p>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function WhyTheseMatch({ suggestion, nameFor }: { suggestion: VoiceMergeSuggestionDTO; nameFor: (key: string) => string }) {
+  const uid = useId();
+  const [open, setOpen] = useState(false);
+  const reasons = suggestion.reasons.slice(0, 4);
+  if (suggestion.pairwise.length === 0 && reasons.length === 0) return null;
+  const avg = suggestion.acousticSimilarity;
+  return (
+    <div className="pmc-why">
+      <button type="button" className="pmc-why-t" aria-expanded={open} aria-controls={uid} onClick={() => setOpen((v) => !v)}>
+        <span>Why these match</span>
+        <Icons.chevDown />
+        {avg != null && <span className="pmc-why-n">{formatPercent(avg)} avg voice</span>}
+      </button>
+      {open && (
+        <div id={uid} className="pmc-why-b">
+          <ul className="pmc-reasons">{reasons.map((r) => <li key={r}>{r}</li>)}</ul>
+          <PairwiseEvidence suggestion={suggestion} nameFor={nameFor} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CardHeader({ suggestion, headingId }: { suggestion: VoiceMergeSuggestionDTO; headingId: string }) {
+  return (
+    <header className="pmc-h">
+      <h3 className="pmc-q" id={headingId}>{mergeQuestion(suggestion.members)}</h3>
+      <span className="pmc-tier" data-tip={`${formatPercent(suggestion.confidence)} match confidence`}>{tierLabel(suggestion.confidenceTier)}</span>
+    </header>
+  );
+}
+
+function footerNote(count: number, primary: VoiceMergeMemberDTO | undefined): string {
+  if (count < 2) return "Select at least two profiles to merge.";
+  if (!primary) return "";
+  return primary.email ? `Keeps ${primary.displayName} · ${primary.email}` : `Keeps ${primary.displayName}`;
+}
+
+function CardFooter({
+  count,
+  primary,
+  busy,
+  onDismiss,
+  onMerge,
+}: {
+  count: number;
+  primary: VoiceMergeMemberDTO | undefined;
+  busy: "merge" | "dismiss" | null;
+  onDismiss: () => void;
+  onMerge: () => void;
+}) {
+  return (
+    <footer className="pmc-f">
+      <span className={"pmc-f-note" + (count < 2 ? " warn" : "")}>{footerNote(count, primary)}</span>
+      <button type="button" className="btn g sm" disabled={busy !== null} onClick={onDismiss}>{busy === "dismiss" ? "Saving…" : "Not the same"}</button>
+      <button type="button" className="btn p sm" disabled={busy !== null || count < 2} onClick={onMerge}>{busy === "merge" ? "Merging…" : `Merge ${plural(count, "profile")}`}</button>
+    </footer>
+  );
+}
+
+/** Which members are in, and whose name/email the merged profile keeps.
+ *  Unchecking the primary hands it to the first member still checked. */
+function useMergeSelection(suggestion: VoiceMergeSuggestionDTO) {
+  const memberKeys = suggestion.members.map((m) => m.key);
+  const sig = `${suggestion.id}|${memberKeys.join(",")}`;
+  const [state, setState] = useState(() => ({
+    sig,
+    checked: new Set(memberKeys),
+    primary: suggestion.recommendedPrimaryKey,
+  }));
+  const active = state.sig === sig
+    ? state
+    : { sig, checked: new Set(memberKeys), primary: suggestion.recommendedPrimaryKey };
+
+  const included = suggestion.members.filter((m) => active.checked.has(m.key));
+  const primaryKey = included.some((m) => m.key === active.primary) ? active.primary : included[0]?.key;
+  const toggle = (key: string) => {
+    const next = new Set(active.checked);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    const fallback = suggestion.members.find((m) => next.has(m.key));
+    const nextPrimary = key === active.primary && !next.has(key) && fallback ? fallback.key : active.primary;
+    setState({ sig, checked: next, primary: nextPrimary });
+  };
+  const setPrimary = (key: string) => {
+    setState({ sig, checked: active.checked, primary: key });
+  };
+  return {
+    checked: active.checked,
+    included,
+    primaryKey,
+    primaryMember: suggestion.members.find((m) => m.key === primaryKey),
+    excluded: suggestion.members.filter((m) => !active.checked.has(m.key)),
+    toggle,
+    setPrimary,
+  };
+}
+
+function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+/** Multi-way "same person?" card. Settings shows the full card, the Person
+ *  screen the `compact` one. Merging and dismissing post the shared notice. */
+export function PersonMergeCard({
+  suggestion,
+  compact = false,
+  onResolved,
+}: {
+  suggestion: VoiceMergeSuggestionDTO;
+  compact?: boolean;
+  onResolved?: (outcome: "merged" | "dismissed") => void;
+}) {
+  const uid = useId();
+  const sel = useMergeSelection(suggestion);
+  const [busy, setBusy] = useState<"merge" | "dismiss" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [resolvedId, setResolvedId] = useState<string | null>(null);
+  const names = useMemo(
+    () => new Map(suggestion.members.map((m) => [m.key.toLowerCase(), m.email ? `${m.displayName} (${m.email})` : m.displayName])),
+    [suggestion.members],
+  );
+
+  if (resolvedId === suggestion.id) return null;
+
+  const run = async (kind: "merge" | "dismiss", action: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(kind);
+    setError(null);
+    try {
+      await action();
+      setResolvedId(suggestion.id);
+      onResolved?.(kind === "merge" ? "merged" : "dismissed");
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const merge = () => run("merge", async () => {
+    const primaryKey = sel.primaryKey;
+    if (!primaryKey || sel.included.length < 2) throw new Error("Select at least two profiles to merge.");
+    const rejectedKeys = sel.excluded.map((m) => m.key);
+    const chosenDisplayName = sel.primaryMember?.displayName.trim();
+    await mergePeopleWithUndo(
+      {
+        primaryKey,
+        sourceKeys: sel.included.filter((m) => m.key !== primaryKey).map((m) => m.key),
+        ...(chosenDisplayName ? { displayName: chosenDisplayName } : {}),
+        ...(rejectedKeys.length ? { rejectedKeys } : {}),
+      },
+      `Merged ${plural(sel.included.length, "profile")} into ${sel.primaryMember ? sel.primaryMember.displayName : primaryKey}`,
+    );
+  });
+
+  const dismiss = () => run("dismiss", async () => {
+    const res = await call("org.dismissPersonMerge", { keys: suggestion.members.map((m) => m.key) });
+    if (!res.ok) throw new Error("Couldn’t dismiss this suggestion. Try again.");
+    announceIdentityChange({}, { label: "Kept as separate people" });
+  });
+
+  return (
+    <section className={"pmc" + (compact ? " compact" : "")} aria-labelledby={`${uid}-q`}>
+      <CardHeader suggestion={suggestion} headingId={`${uid}-q`} />
+      <ul className="pmc-list" aria-label="Profiles to merge">
+        {suggestion.members.map((m) => (
+          <MemberRow
+            key={m.key}
+            member={m}
+            checked={sel.checked.has(m.key)}
+            isPrimary={m.key === sel.primaryKey}
+            similarity={sel.primaryKey ? similarityTo(suggestion, m, sel.primaryKey) : null}
+            disabled={busy !== null}
+            radioName={`${uid}-primary`}
+            onToggle={() => { setError(null); sel.toggle(m.key); }}
+            onMakePrimary={() => sel.setPrimary(m.key)}
+          />
+        ))}
+      </ul>
+      <WhyTheseMatch suggestion={suggestion} nameFor={(key) => names.get(key.toLowerCase()) ?? key} />
+      {error && (
+        <p className="pmc-err" role="alert">
+          <span>{error}</span>
+          <button type="button" className="md-link" onClick={() => setError(null)}>Dismiss</button>
+        </p>
+      )}
+      <CardFooter count={sel.included.length} primary={sel.primaryMember} busy={busy} onDismiss={() => void dismiss()} onMerge={() => void merge()} />
+    </section>
+  );
+}

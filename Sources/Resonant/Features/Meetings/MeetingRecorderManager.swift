@@ -56,6 +56,7 @@ final class MeetingRecorderManager {
     var onSystemAudioSilent: (() -> Void)?
     var onSystemAudioRecovered: (() -> Void)?
     var onSystemAudioTransportDetected: ((MeetingAudioTransport) -> Void)?
+    var onActiveSpeakerLifecycleHint: ((MeetingActiveSpeakerObserver.LifecycleHint) -> Void)?
     /// Fired whenever meeting capture lifecycle transitions back to idle (startup failure,
     /// cancellation, discard, session end, or audio import completion).
     var onCaptureStateBecameIdle: (() -> Void)?
@@ -116,6 +117,10 @@ final class MeetingRecorderManager {
     private(set) var pausedDurationSeconds: TimeInterval = 0
     private(set) var selectedTemplateID: String?
     private(set) var displayedElapsedSeconds: TimeInterval = 0
+    private(set) var screenShareActive = false
+    private(set) var screenCaptureUserPaused = false
+    private(set) var screenSharePresenter: String?
+    private(set) var liveScreenScenes: [MeetingScreenScene] = []
     let liveAudioMeter = MeetingLiveAudioMeter()
 
     /// Cap on the in-memory live transcript. The full transcript is always on
@@ -231,6 +236,7 @@ final class MeetingRecorderManager {
     private var engineHasStarted = false
     private var sessionRecordsSavedAudio = false
     private var activeSpeakerObserver: MeetingActiveSpeakerObserver?
+    private var screenContextObserver: MeetingScreenContextObserver?
     private let liveEchoFilter = MeetingLiveEchoFilter()
     private var runningInputSignalSource: CoreAudioMeetingAudioSignalSource?
     private var microphoneAutoRouteTask: Task<Void, Never>?
@@ -243,6 +249,7 @@ final class MeetingRecorderManager {
     private var priorUtteranceCount = 0
     private var priorSpeakerAliases: MeetingSpeakerAliasMap = [:]
     private var priorAudioURL: URL?
+    private var priorScreenScenes: [MeetingScreenScene] = []
     private var isContinuationSession = false
     private var continuationIsOfflineSyncOnly = false
     private var continuationPriorDeletionEpoch: UInt64?
@@ -255,6 +262,7 @@ final class MeetingRecorderManager {
         priorUtteranceCount = 0
         priorSpeakerAliases = [:]
         priorAudioURL = nil
+        priorScreenScenes = []
         isContinuationSession = false
         continuationIsOfflineSyncOnly = false
         continuationPriorDeletionEpoch = nil
@@ -540,6 +548,7 @@ final class MeetingRecorderManager {
         priorUtteranceCount = initialPriorUtterances.count
         priorSpeakerAliases = continuation?.priorSpeakerAliases ?? [:]
         priorAudioURL = continuation?.priorAudioURL
+        priorScreenScenes = continuation?.priorScreenScenes ?? []
 
         lifecycle.markRecordingStarted(info)
         liveUtterances = Array(initialPriorUtterances.suffix(Self.liveUtteranceLimit))
@@ -690,6 +699,7 @@ final class MeetingRecorderManager {
             activeSystemAudioDeviceName = transcriptionEngine.systemOutputDeviceName
         } catch {
             let shouldReportFailure = shouldContinue() && !workspaceClearPrepared
+            let hadPriorContinuation = isContinuationSession || !priorScreenScenes.isEmpty
             log.error("Failed to start transcription: \(error.localizedDescription)")
             lifecycle.markStartFailed()
             resetContinuationState()
@@ -719,6 +729,11 @@ final class MeetingRecorderManager {
             sessionRecordsSavedAudio = false
             activeSpeakerObserver?.stop()
             activeSpeakerObserver = nil
+            screenContextObserver?.discardAndCleanup(deleteSessionDirectory: !hadPriorContinuation)
+            screenContextObserver = nil
+            screenShareActive = false
+            screenSharePresenter = nil
+            liveScreenScenes = []
             self.selectedTemplateID = nil
             displayedElapsedSeconds = 0
             liveEchoFilter.reset()
@@ -762,6 +777,11 @@ final class MeetingRecorderManager {
                 initialPauseStartedUptime: pauseStartedUptime,
                 completedInitialPauseIntervals: preStartCompletedPauses
             )
+            observer.onLifecycleHint = { [weak self] hint in
+                Task { @MainActor [weak self] in
+                    self?.onActiveSpeakerLifecycleHint?(hint)
+                }
+            }
             observer.start(
                 detectedApp: detectedApp,
                 browserURL: captureContext?.conferencingURL
@@ -770,6 +790,43 @@ final class MeetingRecorderManager {
         } else {
             activeSpeakerObserver = nil
         }
+
+        screenShareActive = false
+        screenCaptureUserPaused = false
+        screenSharePresenter = nil
+        liveScreenScenes = priorScreenScenes
+        let screenObserver = MeetingScreenContextObserver(
+            sessionID: sessionID,
+            settingsManager: SettingsManager.shared,
+            elapsedProvider: { [weak self] in
+                self?.effectiveRecordingElapsed() ?? 0
+            },
+            detectedAppProvider: { [weak self] in
+                self?.activeSession?.detectedApp
+            },
+            browserURLProvider: { [weak self] in
+                self?.activeSession?.captureContext?.conferencingURL
+            },
+            onScenesUpdated: { [weak self] scenes, isSharing, presenter in
+                guard let self else { return }
+                let merged = MeetingScreenContextAnalyzer.mergeScenes(
+                    prior: self.priorScreenScenes,
+                    incoming: scenes
+                )
+                let changed = self.liveScreenScenes != merged
+                    || self.screenShareActive != isSharing
+                    || self.screenSharePresenter != presenter
+                self.liveScreenScenes = merged
+                self.screenShareActive = isSharing
+                self.screenSharePresenter = presenter
+                if changed {
+                    NotificationCenter.default.post(name: .meetingScreenContextChanged, object: nil)
+                }
+            }
+        )
+        screenObserver.setPaused(isPaused)
+        screenObserver.start()
+        screenContextObserver = screenObserver
 
         // Elapsed timer for live pill & companion header
         let initialActivityNow = Date()
@@ -837,6 +894,7 @@ final class MeetingRecorderManager {
         displayedElapsedSeconds = effectiveRecordingElapsed()
         engine?.setPaused(true)
         activeSpeakerObserver?.setPaused(true, uptime: nowUptime)
+        screenContextObserver?.setPaused(true)
         liveAudioMeter.setPaused(true)
         log.info("Meeting recording paused")
     }
@@ -863,6 +921,7 @@ final class MeetingRecorderManager {
         displayedElapsedSeconds = effectiveRecordingElapsed(now: resumedNow)
         engine?.setPaused(false)
         activeSpeakerObserver?.setPaused(false, uptime: nowUptime)
+        screenContextObserver?.setPaused(false)
         liveAudioMeter.setPaused(false)
         log.info("Meeting recording resumed")
     }
@@ -885,6 +944,30 @@ final class MeetingRecorderManager {
         return bookmark
     }
 
+    func setScreenCaptureUserPaused(_ paused: Bool) {
+        screenCaptureUserPaused = paused
+        screenContextObserver?.setUserPaused(paused)
+        NotificationCenter.default.post(name: .meetingScreenContextChanged, object: nil)
+    }
+
+    func captureScreenNow(label: String? = nil) async -> MeetingScreenContextObserver.CaptureNowOutcome {
+        guard isRecording else {
+            return MeetingScreenContextObserver.CaptureNowOutcome(
+                ok: false,
+                scene: nil,
+                error: "Start recording a meeting first to capture its screen."
+            )
+        }
+        guard let observer = screenContextObserver else {
+            return MeetingScreenContextObserver.CaptureNowOutcome(
+                ok: false,
+                scene: nil,
+                error: "Screen context observer is unavailable."
+            )
+        }
+        return await observer.captureNow(label: label)
+    }
+
     func updateActiveTitle(_ title: String?) {
         _ = lifecycle.updateActiveTitle(title)
     }
@@ -895,6 +978,8 @@ final class MeetingRecorderManager {
     }
 
     func endSession(forTermination: Bool = false) async {
+        let stopDate = Date()
+        let finalElapsedAtStop = effectiveRecordingElapsed(now: stopDate)
         guard let session = lifecycle.beginEndingSession() else {
             // Defensive cleanup even if state is inconsistent
             notifyCaptureStateIdleIfNeeded()
@@ -902,7 +987,6 @@ final class MeetingRecorderManager {
         }
         defer { resumeFinalizationWaiters() }
 
-        let stopDate = Date()
         if isPaused, let pauseStartedAt {
             pausedDurationSeconds += max(0, stopDate.timeIntervalSince(pauseStartedAt))
         }
@@ -918,11 +1002,24 @@ final class MeetingRecorderManager {
         let capturedPriorUtteranceCount = priorUtteranceCount
         let capturedPriorAliases = priorSpeakerAliases
         let capturedPriorAudioURL = priorAudioURL
+        let capturedPriorScreenScenes = priorScreenScenes
         resetContinuationState()
 
         // Stop elapsed timer, active-speaker observer & auto-routing monitor
         let uiObservations = activeSpeakerObserver?.stopAndSnapshot() ?? []
         activeSpeakerObserver = nil
+        let segmentScreenScenes = screenContextObserver?.stopAndSnapshot(
+            finalElapsedSeconds: finalElapsedAtStop
+        ) ?? liveScreenScenes
+        let capturedScreenScenes = MeetingScreenContextAnalyzer.mergeScenes(
+            prior: capturedPriorScreenScenes,
+            incoming: segmentScreenScenes
+        )
+        screenContextObserver = nil
+        screenShareActive = false
+        screenCaptureUserPaused = false
+        screenSharePresenter = nil
+        liveScreenScenes = []
         let captureModeAtStop = captureMode
         let saveAudio = sessionRecordsSavedAudio
         sessionRecordsSavedAudio = false
@@ -1089,6 +1186,7 @@ final class MeetingRecorderManager {
             recordingURL: recordingURL,
             shouldDeleteRecordingAfterSave: shouldDeleteRecordingAfterSave,
             bookmarks: notepad.bookmarks,
+            screenScenes: capturedScreenScenes,
             selectedTemplateID: currentTemplateID,
             pausedDurationSeconds: interSegmentGap + totalPaused,
             isOfflineSyncOnly: capturedContinuationIsOfflineSyncOnly,
@@ -1171,6 +1269,14 @@ final class MeetingRecorderManager {
         // no concurrent or subsequent session can ever share or lose them.
         activeSpeakerObserver?.stop()
         activeSpeakerObserver = nil
+        screenContextObserver?.discardAndCleanup(
+            deleteSessionDirectory: !isContinuationSession && priorScreenScenes.isEmpty
+        )
+        screenContextObserver = nil
+        screenShareActive = false
+        screenCaptureUserPaused = false
+        screenSharePresenter = nil
+        liveScreenScenes = []
         sessionRecordsSavedAudio = false
         stopMicrophoneAutoRoutingMonitor()
         elapsedTimerTask?.cancel()
@@ -1676,7 +1782,14 @@ final class MeetingRecorderManager {
             )
 
             if voiceprintLearningEnabled {
+                let orgPeopleRecords = await MainActor.run { OrganizationStore.shared.state.people }
                 for enrollment in fusion.autoEnrollments {
+                    let target = OrganizationStore.canonicalEnrollmentTarget(
+                        forKey: enrollment.candidate.personKey,
+                        displayName: enrollment.candidate.displayName,
+                        email: enrollment.candidate.email,
+                        records: orgPeopleRecords
+                    )
                     _ = try? vault.enrollOrUpdate(
                         personKey: enrollment.candidate.personKey,
                         displayName: enrollment.candidate.displayName,
@@ -1684,7 +1797,8 @@ final class MeetingRecorderManager {
                         embedding: enrollment.embedding,
                         speechSeconds: enrollment.speechSeconds,
                         sourceMeetingID: sessionID,
-                        expectedClearGeneration: clearGeneration
+                        expectedClearGeneration: clearGeneration,
+                        canonicalTarget: target
                     )
                 }
             }
@@ -1928,7 +2042,14 @@ final class MeetingRecorderManager {
                 allowAutoEnrollment: voiceprintLearningEnabled
             )
             if voiceprintLearningEnabled {
+                let orgPeopleRecords = await MainActor.run { OrganizationStore.shared.state.people }
                 for enrollment in fusion.autoEnrollments {
+                    let target = OrganizationStore.canonicalEnrollmentTarget(
+                        forKey: enrollment.candidate.personKey,
+                        displayName: enrollment.candidate.displayName,
+                        email: enrollment.candidate.email,
+                        records: orgPeopleRecords
+                    )
                     _ = try? vault.enrollOrUpdate(
                         personKey: enrollment.candidate.personKey,
                         displayName: enrollment.candidate.displayName,
@@ -1936,7 +2057,8 @@ final class MeetingRecorderManager {
                         embedding: enrollment.embedding,
                         speechSeconds: enrollment.speechSeconds,
                         sourceMeetingID: sessionID,
-                        expectedClearGeneration: clearGeneration
+                        expectedClearGeneration: clearGeneration,
+                        canonicalTarget: target
                     )
                 }
             }
@@ -2377,6 +2499,7 @@ final class MeetingRecorderManager {
                                 recordingURL: nil,
                                 shouldDeleteRecordingAfterSave: false,
                                 bookmarks: entry.bookmarks,
+                                screenScenes: entry.screenScenes,
                                 selectedTemplateID: entry.templateID,
                                 durationSecondsOverride: recoveredDurationOverride
                             )

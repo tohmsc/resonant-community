@@ -52,6 +52,7 @@ extension WebUIBridge {
         var enhancedNotesEngine: String? = nil
         var isEnhancingNotes: Bool = false
         var canContinue: Bool = false
+        var screenScenes: [MeetingScreenScene] = []
     }
 
     struct SpeakerVoiceStatus: Encodable, Equatable, Sendable {
@@ -141,6 +142,7 @@ extension WebUIBridge {
         let isActive: Bool
         let needsRemoteTranscription: Bool
         let isPrepEligible: Bool
+        let screenScenes: [MeetingScreenScene]
     }
 
     private struct MeetingParams: Decodable {
@@ -204,10 +206,23 @@ extension WebUIBridge {
                 enhancedNotesEngine: e.enhancedNotesEngine,
                 isActive: e.activeJSONLPath != nil,
                 needsRemoteTranscription: e.needsRemoteTranscription == true,
-                isPrepEligible: e.isPrepEligible
+                isPrepEligible: e.isPrepEligible,
+                screenScenes: e.screenScenes
             )
         }
         return rows.first { !$0.isActive } ?? rows.first
+    }
+
+    static func resolvedDetailScreenScenes(
+        rowID: UUID,
+        rowScenes: [MeetingScreenScene],
+        activeSessionID: UUID?,
+        liveScenes: [MeetingScreenScene]
+    ) -> [MeetingScreenScene] {
+        guard activeSessionID == rowID, !liveScenes.isEmpty else {
+            return rowScenes
+        }
+        return MeetingScreenContextAnalyzer.mergeScenes(prior: rowScenes, incoming: liveScenes)
     }
 
     func meetingDetail(params: [String: Any]) async throws -> MeetingDetail {
@@ -253,6 +268,12 @@ extension WebUIBridge {
             }
         let iso = ISO8601DateFormatter()
         try? OrganizationStore.shared.reloadIfLoadFailed()
+        let detailScreenScenes = Self.resolvedDetailScreenScenes(
+            rowID: row.id,
+            rowScenes: row.screenScenes,
+            activeSessionID: appState.meetingRecorderManager?.activeSession?.id,
+            liveScenes: appState.meetingRecorderManager?.liveScreenScenes ?? []
+        )
         var detail = MeetingDetail(
             id: row.id.uuidString,
             title: row.title,
@@ -289,7 +310,8 @@ extension WebUIBridge {
             isEnhancingNotes: appState.isGeneratingMeetingSummary(for: row.id)
                 || appState.isRefiningMeeting(for: row.id)
                 || appState.activeProcessingMeetingID == row.id,
-            canContinue: !row.isActive && !row.needsRemoteTranscription && !row.isPrepEligible
+            canContinue: !row.isActive && !row.needsRemoteTranscription && !row.isPrepEligible,
+            screenScenes: detailScreenScenes
         )
         if let eventID = Self.nonEmpty(row.calendarEventID),
            let event = await MeetingCalendarEventDetails.lookup(eventIdentifier: eventID, near: row.scheduledStartAt ?? row.startedAt) {
@@ -389,8 +411,7 @@ extension WebUIBridge {
                 return direct
             }
             return storedVoiceprints.first { vp in
-                vp.personKey == candidate.personKey
-                    || (candidate.email != nil && vp.email?.caseInsensitiveCompare(candidate.email!) == .orderedSame)
+                vp.matches(candidate: candidate)
                     || vp.displayName.caseInsensitiveCompare(candidate.displayName) == .orderedSame
             }
         }
@@ -398,6 +419,7 @@ extension WebUIBridge {
         var unaliasedClusterEmbeddings: [String: [Float]] = [:]
         var claimedNames = Set<String>()
         var claimedEmails = Set<String>()
+        var claimedVoiceprintKeys = Set<String>()
 
         for key in orderedKeys {
             if let alias = nonEmpty(speakerAliases[key]) {
@@ -406,6 +428,10 @@ extension WebUIBridge {
                 claimedNames.insert(cand.displayName.lowercased())
                 if let email = cand.email?.lowercased() {
                     claimedEmails.insert(email)
+                }
+                if let vp = matchingVoiceprint(for: cand) {
+                    claimedVoiceprintKeys.insert(vp.personKey)
+                    claimedEmails.formUnion(vp.allEmails)
                 }
             } else if let cluster = clusterByKey[key] {
                 unaliasedClusterEmbeddings[key] = cluster.embedding
@@ -416,14 +442,24 @@ extension WebUIBridge {
             if let email = cand.email?.lowercased(), claimedEmails.contains(email) {
                 return false
             }
-            return !claimedNames.contains(cand.displayName.lowercased())
+            if claimedNames.contains(cand.displayName.lowercased()) {
+                return false
+            }
+            if let vp = matchingVoiceprint(for: cand), claimedVoiceprintKeys.contains(vp.personKey) {
+                return false
+            }
+            return true
         }
 
-        let clusterMatches = vault.matchClusters(
+        let rawClusterMatches = vault.matchClusters(
             clusterEmbeddings: unaliasedClusterEmbeddings,
             calendarCandidates: unclaimedCalendarCandidates,
             allowGlobalFallback: true
         )
+        let clusterMatches = rawClusterMatches.filter { _, match in
+            guard let vp = matchingVoiceprint(for: match.candidate) else { return true }
+            return !claimedVoiceprintKeys.contains(vp.personKey)
+        }
 
         let unaliasedKeys = orderedKeys.filter { nonEmpty(speakerAliases[$0]) == nil }
 
@@ -512,15 +548,35 @@ extension WebUIBridge {
     /// a trailing "(m:ss)" becomes the item's time.
     nonisolated static func actionItems(fromMarkdown markdown: String) -> [ActionItem] {
         let lines = markdown.components(separatedBy: "\n")
-        guard let start = lines.firstIndex(where: {
-            let t = $0.trimmingCharacters(in: .whitespaces).lowercased()
-            return t.hasPrefix("#") && t.trimmingCharacters(in: CharacterSet(charactersIn: "# ")) == "action items"
-        }) else { return [] }
+        var inEnhancedNotes = false
+        var startIndex: Int?
+        for (idx, raw) in lines.enumerated() {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if trimmed == MeetingMarkdownExporter.enhancedNotesStartMarker {
+                inEnhancedNotes = true
+                continue
+            }
+            if trimmed == MeetingMarkdownExporter.enhancedNotesEndMarker {
+                inEnhancedNotes = false
+                continue
+            }
+            guard !inEnhancedNotes else { continue }
+            let t = trimmed.lowercased()
+            if t.hasPrefix("#") && t.trimmingCharacters(in: CharacterSet(charactersIn: "# ")) == "action items" {
+                startIndex = idx
+                break
+            }
+        }
+        guard let start = startIndex else { return [] }
         var items: [ActionItem] = []
         var owner: String?
         for raw in lines[(start + 1)...] {
             var line = raw.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("#") { break }
+            if line.hasPrefix("#")
+                || line == MeetingMarkdownExporter.enhancedNotesStartMarker
+                || line == MeetingMarkdownExporter.enhancedNotesEndMarker {
+                break
+            }
             if line.isEmpty { continue }
             if line.hasPrefix("**"), line.hasSuffix("**"), line.count > 4 {
                 owner = String(line.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
@@ -539,7 +595,8 @@ extension WebUIBridge {
                 if parts.count == 2, let mm = Double(parts[0]), let ss = Double(parts[1]) { seconds = mm * 60 + ss }
                 line = String(line[..<m.lowerBound])
             }
-            guard let text = nonEmpty(line) else { continue }
+            guard let text = nonEmpty(line),
+                  !MeetingActionItemExtractor.isPlaceholderActionText(text) else { continue }
             items.append(ActionItem(id: "md-\(items.count)", text: text, owner: owner, due: nil, done: done, seconds: seconds))
         }
         return items

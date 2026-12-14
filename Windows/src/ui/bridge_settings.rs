@@ -2,13 +2,14 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use serde_json::{json, Map, Value};
-use uuid::Uuid;
 
 use crate::ai::convex::{run_oauth_loopback, EmailSignInOutcome, OAuthProvider};
 use crate::analytics::build_props;
 use crate::api::mcp_manager::expand_env_path;
 use crate::api::WorkspaceTools;
-use crate::app_state::{AppState, HostEvent, Surface, SECRET_CONVEX_TOKEN};
+use crate::app_state::{
+    AppState, HostEvent, Surface, SECRET_CONVEX_TOKEN, SECRET_REMOTE_MCP_CF_TOKEN,
+};
 use crate::db::MAX_BACKUP_BYTES;
 use crate::progression::{build_insights_from_store, InsightsTimeRange};
 use crate::settings::set_launch_at_login;
@@ -73,13 +74,18 @@ pub async fn handle(
             if prev.analytics_enabled != next.analytics_enabled {
                 state.analytics.set_analytics_enabled(next.analytics_enabled);
             }
+            let labs_flags = [
+                ("all_indicators", prev.labs_all_indicators_enabled, next.labs_all_indicators_enabled),
+                ("smart_auto_stop", prev.labs_smart_auto_stop_enabled, next.labs_smart_auto_stop_enabled),
+                ("glass_circle", prev.glass_circle_enabled, next.glass_circle_enabled),
+                ("meeting_tags", prev.labs_meeting_tags_enabled, next.labs_meeting_tags_enabled),
+            ];
+            let labs_enabled_telemetry = !prev.extended_telemetry_enabled
+                && next.extended_telemetry_enabled
+                && labs_flags.iter().any(|(_, was, is)| !was && *is)
+                && !patch.get("extendedTelemetryEnabled").is_some_and(Value::is_boolean);
             if prev.extended_telemetry_enabled != next.extended_telemetry_enabled {
-                let source = if !prev.extended_telemetry_enabled
-                    && next.extended_telemetry_enabled
-                    && !prev.labs_smart_auto_stop_enabled
-                    && next.labs_smart_auto_stop_enabled
-                    && !patch.get("extendedTelemetryEnabled").is_some_and(Value::is_boolean)
-                {
+                let source = if labs_enabled_telemetry {
                     "labs_auto_enable"
                 } else {
                     "privacy_settings"
@@ -89,22 +95,20 @@ pub async fn handle(
                     source,
                 );
             }
-            if prev.labs_smart_auto_stop_enabled != next.labs_smart_auto_stop_enabled {
-                let auto_enabled_extended = !prev.extended_telemetry_enabled
-                    && next.extended_telemetry_enabled
-                    && !prev.labs_smart_auto_stop_enabled
-                    && next.labs_smart_auto_stop_enabled
-                    && !patch.get("extendedTelemetryEnabled").is_some_and(Value::is_boolean);
+            for (flag, was, is) in labs_flags {
+                if was == is {
+                    continue;
+                }
                 state.analytics.capture(
                     "labs_feature_flag_changed",
                     build_props([
-                        ("flag", json!("smart_auto_stop")),
-                        ("enabled", json!(next.labs_smart_auto_stop_enabled)),
+                        ("flag", json!(flag)),
+                        ("enabled", json!(is)),
                         (
                             "extended_telemetry_enabled",
                             json!(next.effective_extended_telemetry_enabled()),
                         ),
-                        ("auto_enabled_extended_telemetry", json!(auto_enabled_extended)),
+                        ("auto_enabled_extended_telemetry", json!(labs_enabled_telemetry && is)),
                     ]),
                 );
             }
@@ -118,8 +122,15 @@ pub async fn handle(
             if prev.show_in_dock != next.show_in_dock {
                 state.emit_host(HostEvent::SetSkipTaskbar(!next.show_in_dock));
             }
-            if prev.dictation_indicator_style != next.dictation_indicator_style
+            if prev.labs_all_indicators_enabled != next.labs_all_indicators_enabled
+                || prev.dictation_indicator_style != next.dictation_indicator_style
                 || prev.bottom_pill_layout != next.bottom_pill_layout
+                || prev.bottom_pill_position_x != next.bottom_pill_position_x
+                || prev.bottom_pill_position_y != next.bottom_pill_position_y
+                || prev.glass_circle_enabled != next.glass_circle_enabled
+                || prev.glass_circle_hide_when_idle != next.glass_circle_hide_when_idle
+                || prev.glass_circle_position_x != next.glass_circle_position_x
+                || prev.glass_circle_position_y != next.glass_circle_position_y
                 || prev.glass_orb_size != next.glass_orb_size
                 || prev.glass_orb_tint != next.glass_orb_tint
                 || (prev.glass_orb_opacity - next.glass_orb_opacity).abs() > 1e-6
@@ -141,6 +152,14 @@ pub async fn handle(
             }
             state.sync_hotkey_config();
             state.sync_local_api_server();
+            if prev.hipaa_mode != next.hipaa_mode {
+                state.sync_remote_mcp();
+                let val = state.remote_mcp_status_value_async().await;
+                state.push("mcp.remoteChanged", val);
+            }
+            if prev.meeting_screen_context_enabled != next.meeting_screen_context_enabled {
+                state.sync_meeting_screen_worker();
+            }
             Ok(serde_json::to_value(state.full_settings_dto())?)
         }
 
@@ -206,6 +225,91 @@ pub async fn handle(
                 "copiedToClipboard": copied,
                 "message": client.manual_note,
             }))
+        }
+        "mcp.remoteStatus" => Ok(state.remote_mcp_status_value_async().await),
+        "mcp.remoteConfigure" => {
+            let enabled = params
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| BridgeError::new("mcp.remoteConfigure needs enabled"))?;
+            let mode = req_str(params, "mode")?;
+            if !matches!(
+                mode.as_str(),
+                "local"
+                    | "cloudflare_quick"
+                    | "cloudflare_named"
+                    | "tailscale_funnel"
+                    | "tailscale_serve"
+            ) {
+                return Err(BridgeError::new("Invalid remote MCP mode."));
+            }
+            let custom_public_url = opt_str(params, "customPublicUrl")
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let secret_path_enabled = params
+                .get("secretPathEnabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let clear_cf_token = params
+                .get("clearCloudflareTunnelToken")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let cf_token = opt_str(params, "cloudflareTunnelToken");
+
+            if clear_cf_token {
+                state
+                    .settings
+                    .delete_secret(SECRET_REMOTE_MCP_CF_TOKEN)
+                    .map_err(|e| BridgeError::new(e.to_string()))?;
+            } else if let Some(ref raw_token) = cf_token {
+                let trimmed = raw_token.trim();
+                if !trimmed.is_empty() {
+                    state
+                        .settings
+                        .set_secret(SECRET_REMOTE_MCP_CF_TOKEN, trimmed)
+                        .map_err(|e| BridgeError::new(e.to_string()))?;
+                }
+            }
+
+            state.settings.update(|s| {
+                s.remote_mcp_enabled = enabled;
+                s.remote_mcp_mode = mode;
+                s.remote_mcp_custom_url = custom_public_url;
+                s.remote_mcp_secret_path_enabled = secret_path_enabled;
+            })?;
+            state.sync_remote_mcp();
+            let val = state.remote_mcp_status_value_async().await;
+            state.push("mcp.remoteChanged", val.clone());
+            Ok(val)
+        }
+        "mcp.remoteRotateToken" => {
+            state
+                .remote_mcp
+                .auth
+                .rotate_bearer_token()
+                .map_err(|e| BridgeError::new(e.to_string()))?;
+            let val = state.remote_mcp_status_value_async().await;
+            state.push("mcp.remoteChanged", val.clone());
+            Ok(val)
+        }
+        "mcp.remoteRotatePairingCode" => {
+            state.remote_mcp.auth.rotate_pairing_code();
+            let val = state.remote_mcp_status_value_async().await;
+            state.push("mcp.remoteChanged", val.clone());
+            Ok(val)
+        }
+        "mcp.remoteRevokeClient" => {
+            let all = params.get("all").and_then(Value::as_bool).unwrap_or(false);
+            let id = opt_str(params, "id");
+            state
+                .remote_mcp
+                .auth
+                .revoke_client(id.as_deref(), all)
+                .map_err(|e| BridgeError::new(e.to_string()))?;
+            let val = state.remote_mcp_status_value_async().await;
+            state.push("mcp.remoteChanged", val.clone());
+            Ok(val)
         }
 
         // --- Apple Notes (always disabled on Windows) ---
@@ -478,34 +582,46 @@ pub async fn handle(
 
         // --- Support ---
         "support.submit" => {
-            let kind = req_str(params, "kind")?;
-            let message = req_str(params, "message")?;
-            let severity = opt_str(params, "severity").unwrap_or_else(|| "normal".to_string());
-            let ticket_id = Uuid::new_v4().simple().to_string()[..8].to_uppercase();
-            std::fs::create_dir_all(&state.paths.logs_dir).ok();
-            let ticket_path = state
-                .paths
-                .logs_dir
-                .join(format!("support_{ticket_id}.json"));
-            let payload = json!({
-                "ticketId": ticket_id,
-                "kind": kind,
-                "severity": severity,
-                "message": message,
-                "createdAt": Utc::now().to_rfc3339(),
-                "version": env!("CARGO_PKG_VERSION"),
-                "os": "windows",
-            });
-            let _ = crate::paths::atomic_write(
-                &ticket_path,
-                &serde_json::to_vec_pretty(&payload).unwrap_or_default(),
-            );
-            Ok(json!({
-                "ok": true,
-                "ticketId": ticket_id,
-                "state": "savedLocally",
-                "t3Dispatched": false,
-            }))
+            let kind = opt_str(params, "kind")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "support".to_string());
+            let severity = opt_str(params, "severity")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let message = opt_str(params, "message")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if message.chars().count() < 3 {
+                return Err(BridgeError::new("Please describe your issue or request."));
+            }
+            let email = opt_str(params, "email")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if email.is_empty() {
+                return Err(BridgeError::new(
+                    "Enter an email address so we can reply to your request.",
+                ));
+            }
+            let support_base = state.convex.config().auth_base_url.trim().to_string();
+            if support_base.is_empty() {
+                return Err(BridgeError::new(
+                    "Hosted support is not configured in this Community build. Export diagnostics locally below or open an issue on GitHub.",
+                ));
+            }
+            let include_diagnostics = opt_bool(params, "includeDiagnostics").unwrap_or(true);
+            let dto = crate::diagnostics::submit_support_with_fallback(
+                &state,
+                &support_base,
+                kind,
+                severity,
+                message,
+                email,
+                include_diagnostics,
+            )
+            .await
+            .map_err(|e| BridgeError::new(e.to_string()))?;
+            Ok(serde_json::to_value(dto)?)
         }
 
         // --- Microphone routing & test ---

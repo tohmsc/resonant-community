@@ -1,4 +1,5 @@
 import type { DictationIndicatorStyle, MeetingIndicatorStyle } from "./bridge";
+import { isWindowsPlatform } from "./platform";
 
 // Settings › Indicators: every way Resonant shows it's listening, as a museum
 // you step through one exhibit at a time. Two wings (Dictation, Meetings), each
@@ -301,6 +302,18 @@ export function meetingPlacard(id: MeetingIndicatorStyle, hasNotch: boolean): Pl
 
 /** While only the Glass pill is offered, each wing has one exhibit and these describe it. */
 export function glassOnlyPlacard(wing: Wing): Placard {
+  // On Windows a call has its own tab at the side; the pill is for dictation only.
+  if (wing === "meetings" && isWindowsPlatform()) {
+    return {
+      name: "Glass Tab",
+      line: "A small glass tab for a call: both voices, elapsed time and Stop. Point at it for Pause and the rest of the controls.",
+      size: "Edge tab",
+      where: "Side of the screen; drag to move it",
+      bestFor: "Staying out of the way during calls",
+      mic: "Pick another in the meeting controls.",
+      note: "Hidden from screen sharing.",
+    };
+  }
   return wing === "dictation"
     ? {
         name: "Glass Pill",

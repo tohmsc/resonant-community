@@ -169,12 +169,24 @@
 .lp-warn { display: flex; align-items: flex-start; gap: var(--s-2); }
 .lp-warn .mdl-tag { flex: none; }
 .set-card.sl-card > .set-warn.lp-warn { margin-top: 0; }
+/* The dictation model in use and its languages: a hairline block under the pickers. */
+.lp-model { display: grid; gap: var(--s-3); padding: 14px 0; box-shadow: inset 0 1px 0 var(--line); }
+.lp-model-h { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; align-items: center; column-gap: var(--s-3); }
+.lp-model-h .mdl-logo { align-self: center; margin: 0; }
+.lp-model-w { min-width: 0; display: grid; gap: var(--s-h); }
+.lp-model-w b { font-weight: 500; font-size: 13px; line-height: 20px; color: var(--ink); }
+.lp-model-cov { font-weight: 400; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.lp-model-w small { font-size: 12.5px; line-height: 18px; color: var(--ink-3); text-wrap: pretty; }
+.lp-langs { padding-left: calc(22px + var(--s-3)); }
 
 /* ── narrow: controls go under their text ─────────────────────────────── */
 @container feed (max-width: 520px) {
   .sl-sec-h { flex-direction: column; align-items: flex-start; gap: var(--s-2); }
   .set-page .scr-head { flex-direction: column; gap: var(--s-3); }
   .lp-slots, .lp-seg { justify-content: flex-start; }
+  .lp-model-h { grid-template-columns: 22px minmax(0, 1fr); row-gap: var(--s-2); }
+  .lp-model-h .sm-link { grid-column: 2; justify-self: start; }
+  .lp-langs { padding-left: 0; }
   .sl-nav-meta { display: none; }
 }
 .mu > .sl-adv { margin-top: var(--s-8); }

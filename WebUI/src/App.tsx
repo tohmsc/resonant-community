@@ -101,7 +101,9 @@ import {
 import { displayName } from "./brands";
 import { MeetingDetailScreen } from "./screens/MeetingDetail";
 import { emailDomain } from "./components/PersonFace";
+import { invalidatePersonPhotos } from "./components/faceIcons";
 import { CompanyScreen, isUnfiledRecentMeeting, PersonScreen, ProjectScreen, UnfiledScreen } from "./screens/Entity";
+import { clearSnapshotMergeSuggestions, meetingHasPerson, personIdentityKeys, subscribeIdentityChanges } from "./personIdentity";
 import { HomeWelcome, SectionWelcome } from "./components/Welcome";
 import { isYoungVault } from "./welcome";
 import { buildFeedGroups, formatFeedTime, rowHoverMeta } from "./homeFeed";
@@ -926,6 +928,11 @@ export function App() {
     call("app.updateState").then(setAppUpdate).catch(() => undefined);
     return onPush((e) => {
       if (e.name === "feed.changed") void load().catch(() => undefined);
+      if (e.name === "icons.peopleChanged") invalidatePersonPhotos();
+      if (e.name === "voice.suggestionsChanged") {
+        setSnap((prev) => (prev ? clearSnapshotMergeSuggestions(prev) : prev));
+        load().catch((err: unknown) => console.warn("home.snapshot refresh after suggestion invalidation failed", err));
+      }
       if (e.name === "recording.changed") {
         setRecording(e.payload.isRecording);
         setRecordingSince(e.payload.startedAt);
@@ -937,6 +944,14 @@ export function App() {
       if (e.name === "nav.open") applyRoute(e.payload);
     });
   }, [load, applyRoute]);
+  // Person merges / undos / unmerges: refresh, and follow a merged-away profile to its primary.
+  useEffect(() => subscribeIdentityChanges((change) => {
+    load().catch((err: unknown) => console.warn("home.snapshot refresh after identity change failed", err));
+    const primary = change.primaryKey;
+    if (scope.type === "person" && primary && (change.consumedKeys ?? []).some((k) => k.toLowerCase() === scope.key.toLowerCase())) {
+      setScope({ type: "person", key: primary });
+    }
+  }), [load, scope, setScope]);
 
   useEffect(() => {
     loadCommandState();
@@ -1437,7 +1452,8 @@ export function App() {
   const scopePerson = useMemo<PersonSummary | undefined>(() => {
     if (scope.type !== "person") return undefined;
     const target = scope.key.toLowerCase();
-    const found = allPeople.find((p) => p.key.toLowerCase() === target);
+    // A merged-away key still resolves to the person that absorbed it.
+    const found = allPeople.find((p) => p.key.toLowerCase() === target) ?? allPeople.find((p) => personIdentityKeys(p).has(target));
     if (found) return found;
     for (const co of allCompanies) {
       const hit = co.members?.find((m) => m.key.toLowerCase() === target);
@@ -1682,11 +1698,7 @@ export function App() {
           label: `Ask About ${person.name}…`,
           icon: <Icons.chat />,
           onSelect: () =>
-            askAboutItems(
-              (snap?.items ?? []).filter((it) =>
-                (it.people ?? []).some((p) => (p.email?.toLowerCase() ?? p.name?.toLowerCase()) === person.key.toLowerCase())
-              )
-            ),
+            askAboutItems((snap?.items ?? []).filter((it) => meetingHasPerson(it, personIdentityKeys(person)))),
         },
         ...(person.email
           ? [{ type: "item" as const, label: "Copy Email", icon: <Icons.copy />, onSelect: () => { void call("clipboard.write", { text: person.email! }); } }]
@@ -1762,7 +1774,7 @@ export function App() {
     return buildItemMenuSpec(it, folders, {
       onOpenNotes: (x) => openMeeting(x.id, "notes"),
       onOpenTranscript: (x) => openMeeting(x.id, "transcript"),
-      onContinueMeeting: !isWindowsPlatform() && it.kind === "meeting" && it.canContinue !== false && !meetings.recording && live?.phase !== "processing"
+      onContinueMeeting: it.kind === "meeting" && it.canContinue !== false && !meetings.recording && live?.phase !== "processing"
         ? (x) => {
             void meetings.continueMeeting(x.id).then((err) => {
               if (err) flashSidebarRuleNotice({ message: err });
@@ -2372,7 +2384,7 @@ export function App() {
                 micName={effectiveMicName}
                 meetingRecording={meetings.recording && !live?.paused}
               />
-              <WinCaption />
+              {onWindows && <span className="win-caption win-caption-space" aria-hidden="true" />}
             </span>
           </div>
           <div className="main-body">{sidebarRuleNotice && (sideMode === "settings" || (!sidebarInline && !drawerOpen)) && <div className="nav-notice" role="status" style={{ position: "fixed", right: 16, bottom: 16, zIndex: 90, maxWidth: 360 }}><span className="nav-notice-t">{sidebarRuleNotice.message}</span>{sidebarRuleNotice.undo && <button type="button" className="nav-notice-btn" disabled={sidebarRuleNotice.undoBusy} onClick={() => { void handleUndoSidebarRuleNotice(); }}>Undo</button>}<button type="button" className="nav-notice-x" aria-label="Dismiss notification" onClick={() => setSidebarRuleNotice(null)}><Icons.x /></button></div>}
@@ -2520,13 +2532,7 @@ export function App() {
                   onOpenPerson={(key) => setScope({ type: "person", key })}
                   onOpenCompany={(cid) => setScope({ type: "company", domain: cid })}
                   onOpenMeeting={(id, initialTab, initialQuery) => openMeeting(id, initialTab, initialQuery ?? "")}
-                  onAsk={() => {
-                    askAboutItems(
-                      (snap?.items ?? []).filter((it) =>
-                        (it.people ?? []).some((p) => (p.email?.toLowerCase() ?? p.name?.toLowerCase()) === scopePerson.key.toLowerCase())
-                      )
-                    );
-                  }}
+                  onAsk={() => askAboutItems((snap?.items ?? []).filter((it) => meetingHasPerson(it, personIdentityKeys(scopePerson))))}
                 />
               ) : view === "unfiled" ? (
                 <UnfiledScreen
@@ -2643,6 +2649,7 @@ export function App() {
             </div>
           </div>
         </main>
+        <WinCaption placement="docked" />
       </div>
       <CommandPalette open={cmdkOpen} onOpenChange={setCmdkOpen} commands={commands} items={snap?.items ?? []} onOpenItem={openItem} />
       <FolderNameDialog

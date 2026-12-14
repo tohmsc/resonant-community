@@ -292,6 +292,7 @@ final class PersonAvatarManager {
 
     private(set) var imagesByKey: [String: NSImage] = [:]
     private(set) var contactsAuthorizationStatus: CNAuthorizationStatus = CNContactStore.authorizationStatus(for: .contacts)
+    private(set) var photosVersion: UInt64 = 0
     var uploadError: String?
 
     private let storageDirectory: URL
@@ -300,7 +301,10 @@ final class PersonAvatarManager {
     private var contactsImageDataByEmail: [String: Data] = [:]
     private var hasLoadedContactsIndex = false
     private var contactsLoadTask: Task<Void, Never>?
+    private var contactsPhotoGeneration: UInt64 = 0
+    @ObservationIgnored nonisolated(unsafe) private var contactsObserver: NSObjectProtocol?
     private var inFlightGravatarKeys: Set<String> = []
+    private var cachedDataURLByKey: [String: (isGravatar: Bool, url: String)] = [:]
     private var missedGravatarTimestamps: [String: Date] = [:]
     private var gravatarMissPersistTask: Task<Void, Never>?
     private nonisolated static let gravatarMissTTL: TimeInterval = 7 * 24 * 60 * 60
@@ -322,10 +326,14 @@ final class PersonAvatarManager {
             )
             request.setValue("image/*", forHTTPHeaderField: "Accept")
             let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse else { return nil }
+            guard let http = response as? HTTPURLResponse else {
+                throw URLError(.badServerResponse)
+            }
             if http.statusCode == 404 { return nil }
-            guard (200...299).contains(http.statusCode),
-                  data.count <= ProfileAvatarManager.maxRemoteDownloadBytes else {
+            if !(200...299).contains(http.statusCode) {
+                throw URLError(.badServerResponse)
+            }
+            guard data.count <= ProfileAvatarManager.maxRemoteDownloadBytes else {
                 return nil
             }
             return data
@@ -333,6 +341,47 @@ final class PersonAvatarManager {
         self.missedGravatarTimestamps = Self.loadMissedGravatarTimestamps(
             from: self.storageDirectory.appendingPathComponent("gravatar-misses.json", isDirectory: false)
         )
+        self.contactsObserver = NotificationCenter.default.addObserver(
+            forName: .CNContactStoreDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.invalidateContactsPhotos()
+            }
+        }
+    }
+
+    deinit {
+        if let contactsObserver {
+            NotificationCenter.default.removeObserver(contactsObserver)
+        }
+    }
+
+    /// Drops cached macOS Contacts photos (retaining uploaded custom photos & Gravatar disk hits)
+    /// and notifies WebUI faces to re-query.
+    func invalidateContactsPhotos() {
+        contactsLoadTask?.cancel()
+        contactsLoadTask = nil
+        contactsImageDataByEmail = [:]
+        hasLoadedContactsIndex = false
+        contactsPhotoGeneration &+= 1
+        cachedDataURLByKey = cachedDataURLByKey.filter { key, entry in
+            !entry.isGravatar && fileManager.fileExists(atPath: customPhotoURL(forKey: key).path)
+        }
+        imagesByKey = imagesByKey.filter { key, _ in
+            fileManager.fileExists(atPath: customPhotoURL(forKey: key).path)
+        }
+        photosVersion &+= 1
+    }
+
+    func syncContactsAuthorization() {
+        let current = CNContactStore.authorizationStatus(for: .contacts)
+        let hasStaleContacts = current != .authorized && (hasLoadedContactsIndex || !contactsImageDataByEmail.isEmpty)
+        if current != contactsAuthorizationStatus || hasStaleContacts {
+            contactsAuthorizationStatus = current
+            invalidateContactsPhotos()
+        }
     }
 
     func image(for email: String?) -> NSImage? {
@@ -347,16 +396,22 @@ final class PersonAvatarManager {
     }
 
     func prefetch(emails: [String], allowGravatar: Bool) {
-        contactsAuthorizationStatus = CNContactStore.authorizationStatus(for: .contacts)
+        syncContactsAuthorization()
         let normalizedEmails = Array(Set(emails.compactMap(Self.normalizedEmail)))
         guard !normalizedEmails.isEmpty else { return }
 
         if contactsAuthorizationStatus == .authorized, !hasLoadedContactsIndex, contactsLoadTask == nil {
+            let genBeforeLoad = contactsPhotoGeneration
             contactsLoadTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 let loaded = await Task.detached(priority: .utility) {
                     Self.loadContactsPhotoIndex()
                 }.value
+                guard CNContactStore.authorizationStatus(for: .contacts) == .authorized,
+                      self.contactsPhotoGeneration == genBeforeLoad else {
+                    self.contactsLoadTask = nil
+                    return
+                }
                 self.contactsImageDataByEmail = loaded
                 self.hasLoadedContactsIndex = true
                 self.contactsLoadTask = nil
@@ -377,18 +432,208 @@ final class PersonAvatarManager {
         }
         let updatedStatus = CNContactStore.authorizationStatus(for: .contacts)
         contactsAuthorizationStatus = updatedStatus
-        guard updatedStatus == .authorized else { return false }
+        guard updatedStatus == .authorized else {
+            if hasLoadedContactsIndex || !contactsImageDataByEmail.isEmpty {
+                invalidateContactsPhotos()
+            }
+            return false
+        }
 
-        hasLoadedContactsIndex = false
-        contactsLoadTask?.cancel()
-        contactsLoadTask = nil
+        invalidateContactsPhotos()
+        let genBeforeLoad = contactsPhotoGeneration
         let loaded = await Task.detached(priority: .utility) {
             Self.loadContactsPhotoIndex()
         }.value
+        guard CNContactStore.authorizationStatus(for: .contacts) == .authorized,
+              contactsPhotoGeneration == genBeforeLoad else {
+            return false
+        }
         contactsImageDataByEmail = loaded
         hasLoadedContactsIndex = true
+        photosVersion &+= 1
         resolveEmails(Array(Set(emails.compactMap(Self.normalizedEmail))), allowGravatar: allowGravatar)
         return true
+    }
+
+    /// PNG data URLs for WebUI `<PersonFace>`, keyed by normalized lowercase email.
+    /// Layer order mirrors `resolveEmails`:
+    ///   1. User-uploaded custom photo (`custom-<hash>.png`)
+    ///   2. Local macOS Contacts photo (when authorized)
+    ///   3. Optional cached / fetched Gravatar (`d=404`)
+    func avatarDataURLs(for rawEmails: [String], allowGravatar: Bool) async -> [String: String] {
+        let normalizedEmails = Array(Set(rawEmails.compactMap(Self.normalizedEmail))).prefix(64)
+        guard !normalizedEmails.isEmpty else { return [:] }
+
+        syncContactsAuthorization()
+        if contactsAuthorizationStatus == .authorized {
+            if !hasLoadedContactsIndex {
+                if let existingTask = contactsLoadTask {
+                    await existingTask.value
+                } else {
+                    let genBeforeLoad = contactsPhotoGeneration
+                    let task = Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        let loaded = await Task.detached(priority: .utility) {
+                            Self.loadContactsPhotoIndex()
+                        }.value
+                        if CNContactStore.authorizationStatus(for: .contacts) == .authorized,
+                           self.contactsPhotoGeneration == genBeforeLoad {
+                            self.contactsImageDataByEmail = loaded
+                            self.hasLoadedContactsIndex = true
+                        } else {
+                            self.contactsImageDataByEmail = [:]
+                            self.hasLoadedContactsIndex = false
+                        }
+                        self.contactsLoadTask = nil
+                    }
+                    contactsLoadTask = task
+                    await task.value
+                }
+            }
+        }
+
+        var result: [String: String] = [:]
+        var gravatarQueue: [(email: String, key: String, url: URL)] = []
+
+        for email in normalizedEmails {
+            let key = Self.sanitizedEmailKey(for: email)
+            if let cached = cachedDataURLByKey[key] {
+                if !cached.isGravatar || allowGravatar {
+                    result[email] = cached.url
+                    continue
+                }
+            }
+
+            if let customURL = readLocalPNGDataURLUnlocked(at: customPhotoURL(forKey: key)) {
+                cachedDataURLByKey[key] = (isGravatar: false, url: customURL)
+                result[email] = customURL
+                continue
+            }
+
+            if CNContactStore.authorizationStatus(for: .contacts) == .authorized,
+               let contactRaw = contactsImageDataByEmail[email] {
+                let genBeforeNormalize = contactsPhotoGeneration
+                let normalizedContact = await Task.detached(priority: .utility) { () -> String? in
+                    do {
+                        let pngData = try ProfileAvatarManager.normalizeImageData(
+                            contactRaw,
+                            targetPixelSize: 96,
+                            minimumPixelSize: ProfileAvatarManager.minimumRemotePixelSize,
+                            maxBytes: ProfileAvatarManager.maxUploadBytes
+                        )
+                        return "data:image/png;base64," + pngData.base64EncodedString()
+                    } catch {
+                        return nil
+                    }
+                }.value
+                if let normalizedContact,
+                   CNContactStore.authorizationStatus(for: .contacts) == .authorized,
+                   contactsPhotoGeneration == genBeforeNormalize {
+                    cachedDataURLByKey[key] = (isGravatar: false, url: normalizedContact)
+                    result[email] = normalizedContact
+                    continue
+                }
+            }
+
+            if allowGravatar {
+                if let cachedGravatar = readLocalPNGDataURLUnlocked(at: gravatarCacheURL(forKey: key)) {
+                    cachedDataURLByKey[key] = (isGravatar: true, url: cachedGravatar)
+                    result[email] = cachedGravatar
+                    continue
+                }
+                if !inFlightGravatarKeys.contains(key),
+                   !isGravatarRecentlyMissed(forKey: key),
+                   let url = Self.gravatarURL(for: email, pixelSize: 96) {
+                    inFlightGravatarKeys.insert(key)
+                    gravatarQueue.append((email: email, key: key, url: url))
+                }
+            }
+        }
+
+        if !gravatarQueue.isEmpty {
+            defer {
+                for item in gravatarQueue {
+                    inFlightGravatarKeys.remove(item.key)
+                }
+            }
+            enum GravatarFetchOutcome: Sendable {
+                case image(Data)
+                case notFound
+                case failed
+            }
+            let fetcher = gravatarFetcher
+            let fetched = await Task.detached(priority: .utility) { () -> [(email: String, key: String, outcome: GravatarFetchOutcome)] in
+                await withTaskGroup(of: (String, String, GravatarFetchOutcome).self) { group in
+                    for item in gravatarQueue {
+                        group.addTask {
+                            do {
+                                guard let rawData = try await fetcher(item.url) else {
+                                    return (item.email, item.key, .notFound)
+                                }
+                                let pngData = try ProfileAvatarManager.normalizeImageData(
+                                    rawData,
+                                    targetPixelSize: 96,
+                                    minimumPixelSize: ProfileAvatarManager.minimumRemotePixelSize,
+                                    maxBytes: ProfileAvatarManager.maxUploadBytes
+                                )
+                                return (item.email, item.key, .image(pngData))
+                            } catch {
+                                return (item.email, item.key, .failed)
+                            }
+                        }
+                    }
+                    var items: [(String, String, GravatarFetchOutcome)] = []
+                    for await entry in group {
+                        items.append(entry)
+                    }
+                    return items
+                }
+            }.value
+
+            for (email, key, outcome) in fetched {
+                switch outcome {
+                case .notFound:
+                    if !Task.isCancelled {
+                        recordGravatarMiss(forKey: key)
+                    }
+                case .failed:
+                    continue
+                case .image(let data):
+                    let cacheURL = gravatarCacheURL(forKey: key)
+                    let directory = storageDirectory
+                    Task.detached(priority: .utility) {
+                        do {
+                            let fm = FileManager.default
+                            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+                            try data.write(to: cacheURL, options: .atomic)
+                        } catch {
+                            return
+                        }
+                    }
+                    guard !hasCustomPhoto(for: email),
+                          contactsImageDataByEmail[email] == nil else { continue }
+                    let dataURL = "data:image/png;base64," + data.base64EncodedString()
+                    cachedDataURLByKey[key] = (isGravatar: true, url: dataURL)
+                    result[email] = dataURL
+                    if let img = NSImage(data: data) {
+                        imagesByKey[key] = img
+                    }
+                }
+            }
+        }
+
+        return result
+    }
+
+    private func readLocalPNGDataURLUnlocked(at url: URL) -> String? {
+        guard fileManager.fileExists(atPath: url.path) else { return nil }
+        do {
+            let raw = try Data(contentsOf: url)
+            guard !raw.isEmpty else { return nil }
+            return "data:image/png;base64," + raw.base64EncodedString()
+        } catch {
+            return nil
+        }
     }
 
     @discardableResult
@@ -427,6 +672,8 @@ final class PersonAvatarManager {
                 throw ProfileAvatarManager.AvatarUploadError.encodingFailed
             }
             imagesByKey[key] = image
+            cachedDataURLByKey[key] = (isGravatar: false, url: "data:image/png;base64," + normalizedData.base64EncodedString())
+            photosVersion &+= 1
             return true
         } catch {
             uploadError = error.localizedDescription
@@ -443,8 +690,10 @@ final class PersonAvatarManager {
             try? fileManager.removeItem(at: url)
         }
         imagesByKey.removeValue(forKey: key)
+        cachedDataURLByKey.removeValue(forKey: key)
         missedGravatarTimestamps.removeValue(forKey: key)
         persistMissedGravatarTimestamps()
+        photosVersion &+= 1
         resolveEmails([normalized], allowGravatar: allowGravatar)
     }
 

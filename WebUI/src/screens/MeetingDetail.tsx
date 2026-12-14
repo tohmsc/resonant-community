@@ -10,6 +10,7 @@ import {
   type FeedItem,
   type FolderSummary,
   type MeetingDetail,
+  type MeetingScreenScene,
   type MeetingTemplateDTO,
   type ProjectTemplateSummary,
   type SpeakerVoiceStatus,
@@ -19,6 +20,7 @@ import { AIActivityBanner, AIStatusPill, useAIStatus } from "../components/AISta
 import { AskTemplatesManager } from "../components/AskTemplatesManager";
 import { Icons } from "../components/Icons";
 import { MicPicker, Notes } from "../components/MeetingPanel";
+import { MeetingScreenTimeline, type CorrelatedTranscriptTurn } from "../components/MeetingScreenTimeline";
 import { BrandMark } from "../components/AppLogo";
 import { autoStopHeadline, autoStopLeft, liveElapsed, useOptionalMeetings } from "../meetings";
 import { PersonFace } from "../components/PersonFace";
@@ -35,13 +37,14 @@ import {
 } from "../organization";
 import "./meeting-detail.css";
 import { fileManagerName, isWindowsPlatform } from "../platform";
+import { formatActionDue, stripDuplicateActionItemsSection } from "../meetingActionItems";
 
 // The meeting page: a compact header (when, how long, on what, merged people &
 // organization context), Notes and Transcript as tabs in a scrolling document,
 // and a minified floating pill Ask dock centered near the bottom when a
 // transcript is present.
 
-type Tab = "notes" | "transcript";
+type Tab = "notes" | "transcript" | "screens";
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/, "");
 
@@ -73,6 +76,13 @@ const stamp = (s: number) => {
 // ── transcript ───────────────────────────────────────────────────────────
 
 export interface Turn { speaker: string; speakerKey?: string | null; time: string | null; text: string }
+
+function parseTurnSeconds(time: string | null): number | null {
+  if (!time) return null;
+  const nums = time.split(":").map((part) => Number(part));
+  if (nums.some((n) => Number.isNaN(n)) || (nums.length !== 2 && nums.length !== 3)) return null;
+  return nums.reduce((acc, n) => acc * 60 + n, 0);
+}
 
 /** Parses "**Speaker** (m:ss) <!-- … -->\nwords" blocks. Imported transcripts
  *  that don't follow it come back as one unlabeled turn per paragraph. */
@@ -392,6 +402,11 @@ export function MeetingDetailScreen({
   const isLiveRecording = Boolean(live && (live.phase === "recording" || live.phase === "starting") && live.meetingId === id);
   const isLiveProcessing = Boolean(live?.phase === "processing" && (!live.meetingId || live.meetingId === id));
   const [liveMarked, setLiveMarked] = useState(false);
+  const [screenUi, setScreenUi] = useState<{
+    focusedSceneId: string | null;
+    capturing: boolean;
+    notice: string | null;
+  }>({ focusedSceneId: null, capturing: false, notice: null });
   useEffect(() => {
     if (!liveMarked) return;
     const t = setTimeout(() => setLiveMarked(false), 1600);
@@ -426,12 +441,18 @@ export function MeetingDetailScreen({
       });
   }, [id]);
 
+  const liveLatestSceneId = live?.latestScreenScene?.id ?? null;
+  useEffect(() => {
+    if (!isLiveRecording || !liveLatestSceneId) return;
+    void load();
+  }, [isLiveRecording, liveLatestSceneId, load]);
+
   useEffect(() => {
     if (flashTimer.current != null) { clearTimeout(flashTimer.current); flashTimer.current = null; }
     if (ruleOfferTimer.current != null) { clearTimeout(ruleOfferTimer.current); ruleOfferTimer.current = null; }
     setM(null); setError(null); setTab(initialTab ?? "notes"); setQuery(initialQuery ?? ""); setDetails(false); setFlash(null);
     setEditingTitle(false); setEditingNotes(false); setRenamingSpeaker(null); setHoveredSpeaker(null); setPinnedSpeaker(null);
-    setRegenTemplateId(""); setRuleOfferState(null);
+    setRegenTemplateId(""); setRuleOfferState(null); setScreenUi((prev) => ({ ...prev, focusedSceneId: null, notice: null }));
     if (scroller.current) scroller.current.scrollTop = 0;
     void load();
     const unsub = onPush((e) => {
@@ -537,6 +558,53 @@ export function MeetingDetailScreen({
   const turns = useMemo(() => (m?.transcript ? parseTranscript(m.transcript) : []), [m?.transcript]);
   const q = query.trim().toLowerCase();
   const shownTurns = q ? turns.filter((t) => t.text.toLowerCase().includes(q) || t.speaker.toLowerCase().includes(q)) : turns;
+  const screenScenes = useMemo<MeetingScreenScene[]>(() => m?.screenScenes ?? [], [m?.screenScenes]);
+  const correlatedTurns = useMemo<CorrelatedTranscriptTurn[]>(() => {
+    const rows: CorrelatedTranscriptTurn[] = [];
+    for (const t of turns) {
+      const sec = parseTurnSeconds(t.time);
+      if (sec !== null) {
+        rows.push({ speaker: t.speaker, seconds: sec, text: t.text });
+      }
+    }
+    return rows;
+  }, [turns]);
+  const scenesBeforeTurn = useMemo(() => {
+    const map = new Map<number, MeetingScreenScene[]>();
+    if (q || screenScenes.length === 0 || shownTurns.length === 0) return map;
+    for (const scene of screenScenes) {
+      let idx = shownTurns.findIndex((t) => {
+        const sec = parseTurnSeconds(t.time);
+        return sec !== null && sec >= scene.startedAtSeconds - 2;
+      });
+      if (idx < 0) idx = shownTurns.length - 1;
+      const list = map.get(idx) ?? [];
+      list.push(scene);
+      map.set(idx, list);
+    }
+    return map;
+  }, [q, screenScenes, shownTurns]);
+  const handleCaptureScreenNow = useCallback(async () => {
+    if (!meetings?.captureScreenNow || screenUi.capturing) return;
+    setScreenUi((prev) => ({ ...prev, capturing: true, notice: null }));
+    try {
+      const res = await meetings.captureScreenNow();
+      if (res.ok && res.scene) {
+        const sceneId = res.scene.id;
+        setScreenUi((prev) => ({ ...prev, focusedSceneId: sceneId }));
+        setTab("screens");
+        await load();
+      } else {
+        const msg = res.error ?? "No active share or window could be captured.";
+        setScreenUi((prev) => ({ ...prev, notice: msg }));
+      }
+    } catch (err) {
+      const msg = errorText(err);
+      setScreenUi((prev) => ({ ...prev, notice: msg }));
+    } finally {
+      setScreenUi((prev) => ({ ...prev, capturing: false }));
+    }
+  }, [meetings, screenUi.capturing, load]);
   const speakers = useMemo(() => [...new Set(turns.map((t) => t.speaker).filter(Boolean))], [turns]);
   const speakerChips = useMemo(() => {
     const seen = new Map<string, string>();
@@ -827,8 +895,7 @@ export function MeetingDetailScreen({
   const hasDock = Boolean(m && m.id === id && m.transcript);
 
   const isRecordingThis = Boolean(meetings?.recording && meetings.data?.live?.meetingId === id);
-  const canContinueHere = !isWindowsPlatform()
-    && Boolean(m?.canContinue ?? true)
+  const canContinueHere = Boolean(m?.canContinue ?? true)
     && !meetings?.recording
     && meetings?.data?.live?.phase !== "processing";
   const handleContinue = async () => {
@@ -908,6 +975,9 @@ export function MeetingDetailScreen({
   }).slice(0, 4);
 
   const enhancedHasOverview = Boolean(m?.enhancedNotes && /^\s*#{1,2}\s+(?:overview|summary)\b/i.test(m.enhancedNotes));
+  const renderedEnhancedNotes = m?.enhancedNotes
+    ? (m.actionItems.length > 0 ? stripDuplicateActionItemsSection(m.enhancedNotes) : m.enhancedNotes)
+    : "";
 
   return (
     <section className={"md-shell" + (hasDock ? " has-dock" : "")} aria-busy={!m}>
@@ -1421,11 +1491,58 @@ export function MeetingDetailScreen({
                     >
                       {liveMarked ? <><Icons.check />Marked</> : <><Icons.bookmark />Bookmark</>}
                     </button>
+                    <button
+                      type="button"
+                      className="btn s sm"
+                      onClick={() => void handleCaptureScreenNow()}
+                      disabled={screenUi.capturing || Boolean(live.paused)}
+                      data-tip="Capture and OCR active shared screen"
+                      aria-label="Capture shared screen now"
+                    >
+                      <Icons.eye />
+                      {screenUi.capturing ? "Capturing…" : "Capture screen"}
+                    </button>
                     <button type="button" className="btn p sm" onClick={() => void meetings.stop()} disabled={meetings.busy}>
                       <span className="mp-sq" aria-hidden="true" />Stop
                     </button>
                   </div>
                 </div>
+                {(live.screenContextEnabled || live.screenShareActive || (live.screenSceneCount ?? 0) > 0 || screenUi.notice) && (
+                  <div className="md-live-top">
+                    {(live.screenShareActive || (live.screenSceneCount ?? 0) > 0) && (
+                      <button
+                        type="button"
+                        className={"md-live-share" + (live.screenShareActive ? " is-active" : "")}
+                        onClick={() => {
+                          const latestId = live.latestScreenScene ? live.latestScreenScene.id : null;
+                          if (latestId) setScreenUi((prev) => ({ ...prev, focusedSceneId: latestId }));
+                          setTab("screens");
+                        }}
+                        data-tip="Open shared screens timeline"
+                      >
+                        <Icons.eye />
+                        <span>
+                          {live.screenShareActive
+                            ? (live.screenSharePresenter ? `Sharing · ${live.screenSharePresenter}` : "Screen share")
+                            : `${live.screenSceneCount ?? 0} screens captured`}
+                        </span>
+                      </button>
+                    )}
+                    {live.screenContextEnabled && (
+                      <button
+                        type="button"
+                        className={"md-live-share" + (live.screenCapturePaused ? "" : " is-active")}
+                        aria-pressed={Boolean(live.screenCapturePaused)}
+                        onClick={() => void meetings.setScreenCapturePaused(!live.screenCapturePaused)}
+                        data-tip={live.screenCapturePaused ? "Resume automatic screen capture" : "Pause automatic screen capture for this meeting"}
+                      >
+                        {live.screenCapturePaused ? <Icons.eyeOff /> : <Icons.eye />}
+                        <span>{live.screenCapturePaused ? "Capture paused" : "Pause capture"}</span>
+                      </button>
+                    )}
+                    {screenUi.notice && <p className="md-live-notice">{screenUi.notice}</p>}
+                  </div>
+                )}
                 {stopIn != null && (
                   <div className="mp-alert mp-autostop" role="status">
                     <span>{autoStopHeadline(live)}. Recording stops in <b className="mp-count">{stopIn}s</b>.</span>
@@ -1444,6 +1561,9 @@ export function MeetingDetailScreen({
                 <Tabs.List className="tabs">
                   <Tabs.Tab className="tab" value="notes">Notes</Tabs.Tab>
                   <Tabs.Tab className="tab" value="transcript">Transcript{turns.length ? <span className="tab-c">{turns.length}</span> : null}</Tabs.Tab>
+                  {(screenScenes.length > 0 || isLiveRecording || tab === "screens") && (
+                    <Tabs.Tab className="tab" value="screens">Screens{screenScenes.length ? <span className="tab-c">{screenScenes.length}</span> : null}</Tabs.Tab>
+                  )}
                   <Tabs.Indicator className="tab-ind" />
                 </Tabs.List>
                 {tab === "notes" && (
@@ -1537,17 +1657,19 @@ export function MeetingDetailScreen({
                     <Markdown text={m.summary} onStamp={turns.length ? showAt : undefined} ledeFirst />
                   </section>
                 )}
-                {m.enhancedNotes && (
+                {renderedEnhancedNotes && (
                   <section className="md-sec">
-                    {!/^\s*#/.test(m.enhancedNotes) && <h2 className="md-h">Notes</h2>}
-                    <Markdown text={m.enhancedNotes} onStamp={turns.length ? showAt : undefined} />
+                    {!/^\s*#/.test(renderedEnhancedNotes) && <h2 className="md-h">Notes</h2>}
+                    <Markdown text={renderedEnhancedNotes} onStamp={turns.length ? showAt : undefined} />
                   </section>
                 )}
                 {m.actionItems.length > 0 && (
                   <section className="md-sec">
                     <h2 className="md-h">Action items</h2>
                     <ul className="md-todos">
-                      {m.actionItems.map((a, i) => (
+                      {m.actionItems.map((a, i) => {
+                        const dueLabel = formatActionDue(a.due);
+                        return (
                         <li key={a.id ?? i} className={a.done ? "done" : ""}>
                           <button
                             type="button"
@@ -1561,11 +1683,12 @@ export function MeetingDetailScreen({
                           </button>
                           <span className="md-todo-w">
                             <span className="md-todo-t">{a.text}</span>
-                            {(a.owner || a.due) && <small>{[a.owner, a.due && `due ${a.due}`].filter(Boolean).join(" · ")}</small>}
+                            {(a.owner || dueLabel) && <small>{[a.owner, dueLabel].filter(Boolean).join(" · ")}</small>}
                           </span>
                           {a.seconds != null && <button className="md-ts md-stamp" type="button" onClick={() => showAt(a.seconds!)} data-tip="Show in the transcript" aria-label={`${stamp(a.seconds)}, show in transcript`}>{stamp(a.seconds)}</button>}
                         </li>
-                      ))}
+                        );
+                      })}
                     </ul>
                   </section>
                 )}
@@ -1678,7 +1801,7 @@ export function MeetingDetailScreen({
                             <div className="md-spk-pop">
                               <div className="md-spk-card" role="dialog" aria-label={`Speaker ${cardName}`}>
                                 <div className="md-spk-card-head">
-                                  <PersonFace className="face md-spk-face" name={cardName} email={sp.email} letters={2} />
+                                  <PersonFace className="face md-spk-face" name={cardName} email={sp.email} seed={personKey} letters={2} />
                                   <div className="md-spk-card-meta">
                                     <strong>{cardName}</strong>
                                     {sp.email && <small className="md-spk-email">{sp.email}</small>}
@@ -1819,10 +1942,32 @@ export function MeetingDetailScreen({
                       ?? speakerChips.find((ch) => ch.label === t.speaker)?.key
                       ?? null;
                     const spItem = resolvedKey ? speakerByKey.get(resolvedKey) : undefined;
+                    const turnScenes = scenesBeforeTurn.get(i);
                     return (
-                      <li
-                        key={i}
-                        tabIndex={0}
+                      <Fragment key={i}>
+                        {turnScenes && turnScenes.length > 0 && (
+                          <li className="md-turn-screen">
+                            {turnScenes.map((sc) => (
+                              <button
+                                key={sc.id}
+                                type="button"
+                                className="md-turn-screen-btn"
+                                onClick={() => {
+                                  setScreenUi((prev) => ({ ...prev, focusedSceneId: sc.id }));
+                                  setTab("screens");
+                                }}
+                                data-tip="Inspect captured screen in Screens tab"
+                              >
+                                <Icons.eye />
+                                <span className="md-turn-screen-ts">{stamp(sc.startedAtSeconds)}</span>
+                                <span className="md-turn-screen-kind">{sc.kind}</span>
+                                <span className="md-turn-screen-title">{sc.title}</span>
+                              </button>
+                            ))}
+                          </li>
+                        )}
+                        <li
+                          tabIndex={0}
                         data-turn={i}
                         data-ctx="turn"
                         data-ctx-id={`${m.id}:${i}`}
@@ -1849,10 +1994,24 @@ export function MeetingDetailScreen({
                           <b className="md-who">{same ? "" : t.speaker}</b>
                         )}
                         <p>{q ? highlight(t.text, q) : t.text}</p>
-                      </li>
+                        </li>
+                      </Fragment>
                     );
                   })}
                 </ol>
+              </Tabs.Panel>
+
+              <Tabs.Panel value="screens" className="md-panel">
+                <MeetingScreenTimeline
+                  meetingId={m.id}
+                  scenes={screenScenes}
+                  turns={correlatedTurns}
+                  focusedSceneId={screenUi.focusedSceneId}
+                  onJumpToTranscript={(sec) => showAt(sec)}
+                  onCaptureNow={isLiveRecording && meetings?.captureScreenNow ? () => void handleCaptureScreenNow() : undefined}
+                  canCaptureNow={isLiveRecording && !live?.paused}
+                  capturing={screenUi.capturing}
+                />
               </Tabs.Panel>
             </Tabs.Root>
           )}

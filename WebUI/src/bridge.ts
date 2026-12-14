@@ -298,12 +298,15 @@ export interface PersonSummary {
   name: string;
   email: string | null;
   domain: string | null;
+  emails?: string[];
+  aliasKeys?: string[];
   companyId?: string | null;
   companyName?: string | null;
   viaLink?: boolean;
   isSelf?: boolean;
   count: number;
   lastAt: string;
+  mergeSuggestion?: VoiceMergeSuggestionDTO | null;
 }
 
 export interface CompanyMemberSummary {
@@ -434,6 +437,63 @@ export interface MCPCheck {
   checkedAt: string;
 }
 
+export type RemoteMCPMode =
+  | "local"
+  | "cloudflare_quick"
+  | "cloudflare_named"
+  | "tailscale_funnel"
+  | "tailscale_serve";
+
+export type RemoteMCPTunnelState =
+  | "off"
+  | "starting"
+  | "ready"
+  | "error"
+  | "blocked_hipaa";
+
+export interface RemoteMCPOAuthClient {
+  id: string;
+  name: string;
+  createdAt: string;
+  lastUsedAt?: string | null;
+}
+
+export interface RemoteMCPStatus {
+  enabled: boolean;
+  running: boolean;
+  port: number | null;
+  localUrl: string;
+  mode: RemoteMCPMode;
+  tunnelState: RemoteMCPTunnelState;
+  tunnelDetail: string | null;
+  publicUrl: string | null;
+  activeUrl: string;
+  secretPathEnabled: boolean;
+  secretPathUrl: string | null;
+  bearerToken: string;
+  pairingCode: string;
+  customPublicUrl: string;
+  hasCloudflareTunnelToken: boolean;
+  cloudflaredInstalled: boolean;
+  tailscaleInstalled: boolean;
+  tailscaleRunning: boolean;
+  tailscaleDnsName: string | null;
+  hipaaBlocked: boolean;
+  oauthClients: RemoteMCPOAuthClient[];
+  claudeCliCommand: string;
+  codexCliCommand: string;
+  httpJsonConfig: string;
+}
+
+export interface RemoteMCPConfigureParams {
+  enabled: boolean;
+  mode: RemoteMCPMode;
+  customPublicUrl?: string;
+  cloudflareTunnelToken?: string;
+  clearCloudflareTunnelToken?: boolean;
+  secretPathEnabled?: boolean;
+}
+
 export interface LevelColorOption {
   index: number;
   name: string;
@@ -479,6 +539,68 @@ export interface WebNavigationRoute {
   anchor?: string | null;
 }
 
+export interface VoiceMergeMemberDTO {
+  key: string;
+  displayName: string;
+  email: string | null;
+  hasVoiceprint: boolean;
+  speechSeconds: number;
+  meetingCount: number;
+  isPrimaryRecommended: boolean;
+  similarityToPrimary?: number | null;
+  aliasEmails?: string[];
+  sampleCount?: number;
+}
+
+export interface VoiceMergePairEvidenceDTO {
+  leftKey: string;
+  rightKey: string;
+  similarity: number | null;
+  lowerQuartileSimilarity: number | null;
+  zScore: number | null;
+  margin: number | null;
+  confidence: number;
+  rule: string;
+  reasons: string[];
+}
+
+export interface VoiceMergeSuggestionDTO {
+  id: string;
+  recommendedPrimaryKey: string;
+  confidence: number;
+  confidenceTier: "high" | "likely" | (string & {});
+  acousticSimilarity: number | null;
+  reasons: string[];
+  members: VoiceMergeMemberDTO[];
+  pairwise: VoiceMergePairEvidenceDTO[];
+}
+
+export interface LearnedVoiceprintDTO {
+  personKey: string;
+  displayName: string;
+  email: string | null;
+  aliasEmails: string[];
+  aliasKeys: string[];
+  speechSeconds: number;
+  sampleCount: number;
+  meetingCount: number;
+  lastUpdatedAt: string;
+}
+
+export interface VoiceMergeOverviewDTO {
+  suggestions: VoiceMergeSuggestionDTO[];
+  voiceprints: LearnedVoiceprintDTO[];
+  contactsAuthorized: boolean;
+}
+
+export interface MergePeopleResult {
+  ok: boolean;
+  primaryKey?: string | null;
+  mergedKeys?: string[];
+  consumedKeys?: string[];
+  undoToken?: string | null;
+}
+
 export interface VoiceProfileStatus {
   hasVoiceProfile: boolean;
   isRecording: boolean;
@@ -495,6 +617,7 @@ export interface VoiceProfileStatus {
   saveAudioEnabled: boolean;
   speakerModelReady: boolean;
   selectedInputDeviceAvailable: boolean;
+  mergeSuggestionCount?: number;
 }
 
 export interface SmartLinkDTO {
@@ -712,6 +835,62 @@ export interface DisplayOption {
   isPrimary?: boolean;
 }
 
+export type ScreenSceneKind =
+  | "slide"
+  | "code"
+  | "document"
+  | "spreadsheet"
+  | "diagram"
+  | "dashboard"
+  | "browser"
+  | "terminal"
+  | "screen";
+
+export type ScreenCaptureSource =
+  | "remote_share"
+  | "local_share"
+  | "window_capture"
+  | "manual";
+
+export type ScreenContextMode = "remote_only" | "auto_share" | "call_window" | "manual";
+
+export type ScreenContextVisualAIMode = "off" | "diagrams" | "all";
+
+export interface ScreenSceneEntities {
+  urls: string[];
+  filesAndTickets: string[];
+  metrics: string[];
+  terms: string[];
+}
+
+export interface MeetingScreenScene {
+  id: string;
+  startedAtSeconds: number;
+  endedAtSeconds: number;
+  dwellSeconds: number;
+  presenter?: string | null;
+  captureSource: ScreenCaptureSource;
+  appName?: string | null;
+  kind: ScreenSceneKind;
+  title: string;
+  ocrText: string;
+  visualSummary?: string | null;
+  keyPoints: string[];
+  entities: ScreenSceneEntities;
+  changeScore: number;
+  frameCount: number;
+  hasThumbnail: boolean;
+}
+
+export interface LiveScreenScenePreview {
+  id: string;
+  title: string;
+  kind: ScreenSceneKind;
+  presenter?: string | null;
+  startedAtSeconds: number;
+  summary?: string | null;
+}
+
 export interface FullSettings {
   showInDock: boolean;
   launchAtLogin: boolean;
@@ -836,6 +1015,11 @@ export interface FullSettings {
   meetingWebhookEnabled?: boolean;
   meetingWebhookURL?: string;
   meetingWebhookSecret?: string;
+  meetingScreenContextEnabled?: boolean;
+  meetingScreenContextMode?: ScreenContextMode;
+  meetingScreenContextVisualAI?: ScreenContextVisualAIMode;
+  meetingScreenContextSaveThumbnails?: boolean;
+  screenRecordingAuthorized?: boolean;
   peopleGravatarLookupEnabled?: boolean;
   selfEmails?: string[];
   detectedSelfEmails?: string[];
@@ -1016,6 +1200,12 @@ export interface LiveMeeting {
   savedRuleCompanyHasOffer?: boolean;
   aiEngineId?: string | null;
   aiEngineLabel?: string | null;
+  screenContextEnabled?: boolean;
+  screenShareActive?: boolean;
+  screenCapturePaused?: boolean;
+  screenSharePresenter?: string | null;
+  screenSceneCount?: number;
+  latestScreenScene?: LiveScreenScenePreview | null;
 }
 
 export interface SpeakerVoiceStatus {
@@ -1072,6 +1262,7 @@ export interface MeetingDetail {
   enhancedNotesEngine?: string | null;
   isEnhancingNotes?: boolean;
   canContinue?: boolean;
+  screenScenes?: MeetingScreenScene[];
 }
 
 export interface AppleNotesStatus {
@@ -1228,6 +1419,11 @@ interface Methods {
   "mcp.check": { params: undefined; result: MCPCheck };
   "mcp.register": { params: { id: string }; result: MCPCheck };
   "mcp.openClient": { params: { id: string; prompt?: string; folderPath?: string }; result: ClientLaunchResult };
+  "mcp.remoteStatus": { params: undefined; result: RemoteMCPStatus };
+  "mcp.remoteConfigure": { params: RemoteMCPConfigureParams; result: RemoteMCPStatus };
+  "mcp.remoteRotateToken": { params: undefined; result: RemoteMCPStatus };
+  "mcp.remoteRotatePairingCode": { params: undefined; result: RemoteMCPStatus };
+  "mcp.remoteRevokeClient": { params: { id?: string; all?: boolean }; result: RemoteMCPStatus };
   "memo.record": { params: undefined; result: { isRecording: boolean; startedAt: string | null; source?: AudioSource | null; micName?: string | null } };
   "memo.stop": { params: undefined; result: { isRecording: boolean; startedAt: string | null; source?: AudioSource | null; micName?: string | null } };
   "commands.run": { params: { prompt: string; botId?: string; folderPath?: string }; result: ClientLaunchResult };
@@ -1286,6 +1482,19 @@ interface Methods {
     result: { ok: boolean; companyId?: string | null; changed?: boolean };
   };
   "org.mergeCompanies": { params: { fromId: string; intoId: string }; result: { ok: boolean } };
+  "org.mergePeople": {
+    params: { primaryKey: string; sourceKeys: string[]; displayName?: string; rejectedKeys?: string[] };
+    result: MergePeopleResult;
+  };
+  "org.undoMergePeople": {
+    params: { undoToken: string };
+    result: { ok: boolean; primaryKey?: string | null; restored?: boolean };
+  };
+  "org.unmergePersonAlias": {
+    params: { primaryKey: string; aliasKey: string };
+    result: { ok: boolean; changed?: boolean };
+  };
+  "org.dismissPersonMerge": { params: { keys: string[] }; result: { ok: boolean } };
   "org.setSelf": { params: { email: string; isSelf: boolean }; result: { ok: boolean } };
   "org.hideEntity": { params: { kind: "company" | "person"; key: string; hidden: boolean }; result: { ok: boolean } };
   "org.addRule": { params: { folderId: string; kind: FilingRuleKind; value: string }; result: { ok: boolean; folderId?: string; ruleId?: string } };
@@ -1327,6 +1536,8 @@ interface Methods {
   /** PNG data URLs of installed apps' icons, keyed by bundle id; missing = not installed. */
   /** PNG data URLs of company website icons, keyed by email domain; personal mail domains and misses are left out. */
   "icons.domains": { params: { domains: string[] }; result: Record<string, string> };
+  /** PNG data URLs of person avatars (custom upload / macOS Contacts / optional Gravatar), keyed by normalized email. */
+  "icons.people": { params: { emails: string[] }; result: Record<string, string> };
   "icons.native": { params: { bundleIds: string[] }; result: Record<string, string> };
   "backup.exportLocal": { params: undefined; result: LocalBackupExportResult };
   "backup.importLocal": { params: undefined; result: LocalBackupImportResult };
@@ -1343,7 +1554,7 @@ interface Methods {
   "ai.update": { params: AIUpdate; result: AIStatus };
   "ai.clearKey": { params: { target: "byok" | "local_ai" }; result: AIStatus };
   "ai.test": { params: undefined; result: AITestResult };
-  "support.submit": { params: { kind: "support" | "bug" | "feature" | "team"; severity?: string; message: string; email?: string }; result: { ok: boolean; ticketId: string; state: string; t3Dispatched: boolean } };
+  "support.submit": { params: { kind: "support" | "bug" | "feature" | "team"; severity?: string; message: string; email?: string; includeDiagnostics?: boolean }; result: { ok: boolean; ticketId: string; state: string; t3Dispatched: boolean; diagnosticsAttached?: boolean } };
   "mic.refresh": { params: undefined; result: FullSettings };
   "mic.reorder": { params: { uids: string[] }; result: FullSettings };
   "mic.forget": { params: { uid: string }; result: FullSettings };
@@ -1354,6 +1565,7 @@ interface Methods {
   "account.signOut": { params: undefined; result: FullSettings };
   "onboarding.reopen": { params: { step?: string }; result: { ok: boolean } };
   "voice.status": { params: undefined; result: VoiceProfileStatus };
+  "voice.mergeSuggestions": { params: undefined; result: VoiceMergeOverviewDTO };
   "voice.enrollStart": { params: undefined; result: VoiceProfileStatus };
   "voice.enrollSave": { params: undefined; result: VoiceProfileStatus };
   "voice.enrollCancel": { params: undefined; result: VoiceProfileStatus };
@@ -1373,6 +1585,22 @@ interface Methods {
   "meetings.renameSpeaker": { params: { id: string; speakerKey: string; label: string; confirmVoice?: boolean; rememberVoice?: boolean }; result: MeetingDetail };
   "meetings.regenerateNotes": { params: { id: string; templateId?: string | null }; result: MeetingDetail };
   "meetings.importAudio": { params: undefined; result: { ok: boolean } };
+  "meetings.captureScreenNow": {
+    params: { label?: string } | undefined;
+    result: { ok: boolean; scene: MeetingScreenScene | null; error?: string | null };
+  };
+  "meetings.screenImage": {
+    params: { meetingId: string; sceneId: string };
+    result: { dataUrl: string | null };
+  };
+  "meetings.requestScreenPermission": {
+    params: undefined;
+    result: { authorized: boolean };
+  };
+  "meetings.setScreenCapturePaused": {
+    params: { paused: boolean };
+    result: { ok: boolean; paused: boolean };
+  };
   "templates.list": { params: undefined; result: MeetingTemplateDTO[] };
   "templates.save": { params: { id?: string; name: string; summary?: string; iconName?: string; sections: MeetingTemplateSectionDTO[] }; result: MeetingTemplateDTO[] };
   "templates.delete": { params: { id: string }; result: MeetingTemplateDTO[] };
@@ -1426,6 +1654,7 @@ export type PushEvent =
   | { name: "companion.mode"; payload: { mode: CompanionMode } }
   | { name: "meeting.level"; payload: { me: number; them: number } }
   | { name: "mcp.changed"; payload: MCPStatus | null }
+  | { name: "mcp.remoteChanged"; payload: RemoteMCPStatus }
   | { name: "models.changed"; payload: ModelsSnapshot }
   | { name: "nav.open"; payload: WebNavigationRoute }
   | { name: "update.changed"; payload: AppUpdateState }
@@ -1434,7 +1663,9 @@ export type PushEvent =
   | { name: "onboarding.changed"; payload: OnboardingSnapshot }
   | { name: "appleNotes.changed"; payload: AppleNotesStatus }
   | { name: "localSync.changed"; payload: LocalSyncStatus }
-  | { name: "commands.pairing"; payload: CommandPairingPayload | null };
+  | { name: "commands.pairing"; payload: CommandPairingPayload | null }
+  | { name: "icons.peopleChanged"; payload: null }
+  | { name: "voice.suggestionsChanged"; payload: null };
 
 export type CompanionMode = "dock" | "dock-open" | "detect" | "panel";
 
@@ -1489,6 +1720,10 @@ export const BRIDGE_METHODS = [
   "meetings.renameSpeaker",
   "meetings.regenerateNotes",
   "meetings.importAudio",
+  "meetings.captureScreenNow",
+  "meetings.screenImage",
+  "meetings.requestScreenPermission",
+  "meetings.setScreenCapturePaused",
   "templates.list",
   "templates.save",
   "templates.delete",
@@ -1500,6 +1735,11 @@ export const BRIDGE_METHODS = [
   "mcp.check",
   "mcp.register",
   "mcp.openClient",
+  "mcp.remoteStatus",
+  "mcp.remoteConfigure",
+  "mcp.remoteRotateToken",
+  "mcp.remoteRotatePairingCode",
+  "mcp.remoteRevokeClient",
   "memo.record",
   "memo.stop",
   "commands.run",
@@ -1547,6 +1787,10 @@ export const BRIDGE_METHODS = [
   "org.removeCompanyDomain",
   "org.undoCompanyLink",
   "org.mergeCompanies",
+  "org.mergePeople",
+  "org.undoMergePeople",
+  "org.unmergePersonAlias",
+  "org.dismissPersonMerge",
   "org.setSelf",
   "org.hideEntity",
   "org.addRule",
@@ -1573,6 +1817,7 @@ export const BRIDGE_METHODS = [
   "window.drag",
   "window.zoom",
   "icons.domains",
+  "icons.people",
   "icons.native",
   "backup.exportLocal",
   "backup.importLocal",
@@ -1599,6 +1844,7 @@ export const BRIDGE_METHODS = [
   "account.signOut",
   "onboarding.reopen",
   "voice.status",
+  "voice.mergeSuggestions",
   "voice.enrollStart",
   "voice.enrollSave",
   "voice.enrollCancel",
@@ -1642,6 +1888,7 @@ export const PUSH_EVENTS = [
   "companion.mode",
   "meeting.level",
   "mcp.changed",
+  "mcp.remoteChanged",
   "models.changed",
   "nav.open",
   "update.changed",
@@ -1651,6 +1898,8 @@ export const PUSH_EVENTS = [
   "appleNotes.changed",
   "localSync.changed",
   "commands.pairing",
+  "icons.peopleChanged",
+  "voice.suggestionsChanged",
 ] as const satisfies readonly PushEventName[];
 
 // Compile-time checks: each list names every member of its union (the

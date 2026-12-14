@@ -463,4 +463,119 @@ final class MeetingLocalIntelligenceTests: XCTestCase {
         XCTAssertFalse(consumedOnly.markdown.contains("*No additional discussion points captured.*"))
         XCTAssertTrue(consumedOnly.markdown.contains("## Progress & Wins\n- **Discuss Q4 enterprise support SLA targets**"))
     }
+
+    func testActionItemExtractorRejectsNoiseDisambiguatesOwnersAndAIReplacesLocalBaseline() async {
+        let lines = [
+            MeetingTranscriptLine(
+                speakerLabel: "You",
+                text: "That should be fine. We don't need to change it. This won't go down the road until Q4.",
+                offsetSeconds: 10
+            ),
+            MeetingTranscriptLine(
+                speakerLabel: "You",
+                text: "I'll be honest, I'll be on my own today. We'll see. Can you hear me? Could you repeat that?",
+                offsetSeconds: 25
+            ),
+            MeetingTranscriptLine(
+                speakerLabel: "Alex",
+                text: "We already sent the contract yesterday. We discussed it today.",
+                offsetSeconds: 40
+            ),
+            MeetingTranscriptLine(
+                speakerLabel: "You",
+                text: "I will send the deck to Sara by Friday.",
+                offsetSeconds: 65
+            ),
+            MeetingTranscriptLine(
+                speakerLabel: "You",
+                text: "Alex, can you review the spec by EOD?",
+                offsetSeconds: 95
+            ),
+            MeetingTranscriptLine(
+                speakerLabel: "You",
+                text: "I'll send the deck to Sara by Friday.",
+                offsetSeconds: 110
+            ),
+        ]
+
+        let extracted = MeetingActionItemExtractor.extractLocal(
+            humanAnchors: ["[ ] Email Alex", "Note: Background context only"],
+            lines: lines,
+            attendees: ["You", "Alex", "Sara"]
+        )
+        XCTAssertEqual(extracted.count, 3)
+        XCTAssertEqual(extracted[0].text, "Email Alex")
+        XCTAssertNil(extracted[0].owner)
+        XCTAssertTrue(extracted[1].text.contains("send the deck to Sara"))
+        XCTAssertEqual(extracted[1].owner, "You")
+        XCTAssertEqual(extracted[1].dueDate, "Friday")
+        XCTAssertTrue(extracted[2].text.contains("review the spec"))
+        XCTAssertEqual(extracted[2].owner, "Alex")
+        XCTAssertEqual(extracted[2].dueDate, "EOD")
+
+        let parsedParens = MeetingActionItemExtractor.extractFromMarkdown(
+            "## Next Steps\n- [ ] Fix auth bug (iOS) [1:05]",
+            template: MeetingTemplate.builtInTemplates[0],
+            transcriptLines: lines,
+            attendees: ["You", "Alex"]
+        )
+        XCTAssertEqual(parsedParens.first?.text, "Fix auth bug (iOS)")
+        XCTAssertNil(parsedParens.first?.dueDate)
+
+        // Mock direct AI enhancement replaces localBaseline.actionItems with AI-parsed structured items.
+        let context = MeetingIntelligenceContext(
+            title: "Pricing Review",
+            startedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            durationSeconds: 180,
+            appName: "Zoom",
+            attendees: ["You", "Maya"],
+            humanNotes: "",
+            enhancedNotes: nil,
+            transcriptLines: [
+                MeetingTranscriptLine(speakerLabel: "Maya", text: "I will send the pricing sheet by Friday.", offsetSeconds: 80)
+            ],
+            bookmarks: []
+        )
+        let aiEnhanced = await MeetingIntelligenceService.enhance(
+            context: context,
+            template: MeetingTemplate.builtInTemplates[0],
+            mode: .automatic,
+            allowCloud: false,
+            allowAppleIntelligence: false,
+            directAIEnhancer: { _, _ in
+                (
+                    text: "## Pricing\n- **Target rate:** Aligned on $40/seat [1:20]\n\n## Next Steps\n- [ ] **Maya** — Send pricing sheet (due Friday) [1:20]",
+                    engineLabel: "Mock AI"
+                )
+            }
+        )
+        XCTAssertEqual(aiEnhanced.actionItems.count, 1)
+        XCTAssertEqual(aiEnhanced.actionItems[0].owner, "Maya")
+        XCTAssertEqual(aiEnhanced.actionItems[0].text, "Send pricing sheet")
+        XCTAssertEqual(aiEnhanced.actionItems[0].dueDate, "Friday")
+        XCTAssertEqual(aiEnhanced.actionItems[0].sourceTimestamp, 80)
+
+        // Toggle AI-formatted markdown line in place.
+        var items = aiEnhanced.actionItems
+        var md: String? = aiEnhanced.markdown
+        XCTAssertTrue(MeetingTranscriptSupport.applyActionItemToggle(items[0], items: &items, enhancedNotes: &md))
+        XCTAssertTrue(items[0].isCompleted)
+        XCTAssertTrue(md?.contains("- [x] **Maya** — Send pricing sheet (due Friday) [1:20]") == true)
+
+        // When AI outputs *No action items.*, heuristic baseline items are cleared.
+        let clearedEnhanced = await MeetingIntelligenceService.enhance(
+            context: context,
+            template: MeetingTemplate.builtInTemplates[0],
+            mode: .automatic,
+            allowCloud: false,
+            allowAppleIntelligence: false,
+            directAIEnhancer: { _, _ in
+                (
+                    text: "## Pricing\n- **Discussion:** Casual chat only [1:20]\n\n## Next Steps\n*No action items.*",
+                    engineLabel: "Mock AI"
+                )
+            }
+        )
+        XCTAssertTrue(clearedEnhanced.actionItems.isEmpty)
+    }
 }

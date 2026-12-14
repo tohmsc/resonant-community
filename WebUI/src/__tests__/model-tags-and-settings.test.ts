@@ -1,6 +1,7 @@
-import { createElement } from "react";
+import { act, createElement } from "react";
+import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,8 +15,8 @@ vi.mock("../bridge", async () => {
   };
 });
 
-import { dictationAction, ModelRow, type ModelsApi } from "../screens/SettingsModels";
-import { CatalogRow, resolveRecommendedSetupStep, SlotRow } from "../screens/SpeechModels";
+import { dictationAction, DictationModelRow, MeetingModelRow, ModelRow, type ModelsApi } from "../screens/SettingsModels";
+import { CatalogRow, languageNames, resolveRecommendedSetupStep, SlotRow } from "../screens/SpeechModels";
 import { SettingsScreen } from "../screens/Settings";
 import type { DictationModel, MeetingModel, ModelsSnapshot } from "../bridge";
 
@@ -140,7 +141,7 @@ describe("Model state pill tags (Best fit / Beta / mismatch)", () => {
       expect(winDictationHtml).not.toContain('aria-label="Clear glass pill"');
 
       const winLabsHtml = renderToStaticMarkup(createElement(SettingsScreen, { page: "labs", onOpenImport: () => {} }));
-      expect(winLabsHtml).not.toContain('aria-label="Additional indicators"');
+      expect(winLabsHtml).toContain('aria-label="Additional indicators"');
       expect(winLabsHtml).not.toContain('aria-label="Clear glass pill"');
       expect(winLabsHtml).not.toContain('aria-label="Type live into the text field"');
       expect(winLabsHtml).toContain('aria-label="Smart meeting auto-stop"');
@@ -346,5 +347,124 @@ describe("Recommended setup recovery & loading labels", () => {
     );
     expect(downloadingHtml).toContain("42%");
     expect(downloadingHtml).not.toContain("Loading…");
+  });
+});
+
+describe("Supported languages on catalog, setup and model rows", () => {
+  const EU25 = ["bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "hr", "hu", "it", "lt", "lv", "mt", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "uk"];
+  const v3 = sampleDictationModel({ id: "parakeet-tdt-0.6b-v3", displayName: "Parakeet v3", maker: "nvidia", isActive: true, supportedLanguages: EU25, supportedLanguageCount: 25 });
+  let host: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    Reflect.deleteProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT");
+  });
+
+  const mount = (el: ReturnType<typeof createElement>) => act(() => root.render(el));
+  const toggle = (selector: string) => {
+    const btn = host.querySelector(selector);
+    if (!(btn instanceof HTMLButtonElement)) throw new Error(`no button ${selector}`);
+    act(() => btn.click());
+    return btn;
+  };
+  const chips = () =>
+    [...host.querySelectorAll(".lang-chips li")].map((li) => ({
+      label: li.firstChild?.textContent ?? "",
+      on: li.classList.contains("on"),
+    }));
+  const srCue = (index: number) => host.querySelectorAll(".lang-chips li")[index]?.querySelector(".sr-only")?.textContent ?? "";
+
+  it("CatalogRow fills every primed language (English and Dutch on Auto) and lists them first", () => {
+    mount(createElement("ul", null, createElement(CatalogRow, {
+      m: v3, lang: "auto", primedLanguages: ["en", "nl"], best: false, action: null, progress: null,
+    })));
+    expect(host.querySelector(".lang-chips")).toBeNull();
+    const btn = toggle(".cat-langs-btn");
+    expect(btn.getAttribute("aria-expanded")).toBe("true");
+    expect(btn.getAttribute("aria-controls")).toBe("cat-langs-parakeet-tdt-0.6b-v3");
+    expect(host.querySelector("#cat-langs-parakeet-tdt-0\\.6b-v3")?.classList.contains("cat-langs")).toBe(true);
+    const list = chips();
+    expect(list).toHaveLength(25);
+    expect(list.slice(0, 2)).toEqual([{ label: "English", on: true }, { label: "Dutch", on: true }]);
+    expect(srCue(0)).toContain("your dictation language");
+    expect(srCue(1)).toContain("your dictation language");
+    expect(srCue(2)).toBe("");
+    expect(list.filter((c) => c.on)).toHaveLength(2);
+    toggle(".cat-langs-btn");
+    expect(host.querySelector(".lang-chips")).toBeNull();
+    expect(host.innerHTML).not.toMatch(/[✨★✦⭐]/);
+  });
+
+  it("languageNames sorts every target first, then A–Z", () => {
+    expect(languageNames(v3, ["nl", "en"]).slice(0, 3)).toEqual(["Dutch", "English", "Bulgarian"]);
+    expect(languageNames(v3, [])[0]).toBe("Bulgarian");
+  });
+
+  it("SlotRow unfolds the active model's languages, yours filled", () => {
+    mount(createElement(SlotRow, {
+      kind: "Dictation", model: v3, isBest: false, meta: "25 languages · ~2 GB · Ready", progress: null,
+      switcher: createElement("span", null, "Switch"), targets: ["nl", "en"],
+    }));
+    const btn = host.querySelector(".sm-slot-meta .cat-langs-btn");
+    expect(btn?.textContent).toBe("Languages");
+    expect(btn?.getAttribute("aria-expanded")).toBe("false");
+    expect(btn?.getAttribute("data-tip")).toBe("Show the 25 languages Parakeet v3 understands");
+    toggle(".sm-slot-meta .cat-langs-btn");
+    expect(host.querySelector(".sm-slot-langs")?.id).toBe("sm-slot-langs-dictation-parakeet-tdt-0.6b-v3");
+    expect(chips().slice(0, 2)).toEqual([{ label: "Dutch", on: true }, { label: "English", on: true }]);
+    expect(host.innerHTML).not.toMatch(/[✨★✦⭐]/);
+  });
+
+  it("SlotRow stays plain for one language, no model, or no targets prop", () => {
+    mount(createElement(SlotRow, {
+      kind: "Meetings", model: sampleDictationModel({ supportedLanguages: ["en"] }), isBest: false, meta: "English · ~2 GB",
+      progress: null, switcher: null,
+    }));
+    expect(host.querySelector(".cat-langs-btn")).toBeNull();
+    mount(createElement(SlotRow, { kind: "Meetings", model: null, isBest: false, meta: "Pick a model.", progress: null, switcher: null }));
+    expect(host.querySelector(".cat-langs-btn")).toBeNull();
+    // Without targets, chips open with nothing filled.
+    mount(createElement(SlotRow, { kind: "Dictation", model: v3, isBest: false, meta: "", progress: null, switcher: null }));
+    toggle(".cat-langs-btn");
+    expect(chips().some((c) => c.on)).toBe(false);
+  });
+
+  it("ModelRow turns coverage into a disclosure only when it gets more than one language", () => {
+    const base = { name: "Parakeet v3", description: "Best accuracy", size: "~500 MB", action: null, coverage: "25 languages" };
+    const plain = renderToStaticMarkup(createElement(ModelRow, base));
+    expect(plain).toContain('<span class="mdl-cov">25 languages</span>');
+    expect(plain).not.toContain("mdl-cov-btn");
+
+    mount(createElement("ul", null, createElement(ModelRow, { ...base, supportedLanguages: EU25, targets: ["nl"] })));
+    expect(host.querySelector(".mdl-langs")).toBeNull();
+    const btn = toggle(".mdl-cov-btn");
+    expect(btn.getAttribute("aria-expanded")).toBe("true");
+    const strip = host.querySelector(".mdl-langs");
+    expect(strip?.id).toBe(btn.getAttribute("aria-controls"));
+    expect(chips()[0]).toEqual({ label: "Dutch", on: true });
+
+    mount(createElement("ul", null, createElement(ModelRow, { ...base, coverage: "English only", supportedLanguages: ["en"] })));
+    expect(host.querySelector(".mdl-cov-btn")).toBeNull();
+  });
+
+  it("DictationModelRow and MeetingModelRow pass the model's languages through", () => {
+    const api: ModelsApi = { models: sampleModelsSnapshot(), error: null, pending: null, run: async () => true, reload: () => {} };
+    mount(createElement("ul", null, createElement(DictationModelRow, { m: v3, api, targets: ["en"] })));
+    toggle(".mdl-cov-btn");
+    expect(chips()[0]).toEqual({ label: "English", on: true });
+    mount(createElement("ul", null, createElement(MeetingModelRow, {
+      m: sampleMeetingModel({ supportedLanguages: EU25 }), api, targets: ["de"],
+    })));
+    toggle(".mdl-cov-btn");
+    expect(chips()[0]).toEqual({ label: "German", on: true });
   });
 });

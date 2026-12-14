@@ -7,6 +7,7 @@ import {
   applyKeyAction,
   currentExhibit,
   exhibitAnnouncement,
+  glassOnlyPlacard,
   goToExhibit,
   indicatorsRedirect,
   initialMuseumState,
@@ -255,6 +256,19 @@ describe("IndicatorsScreen", () => {
     await settle();
     expect(host.querySelectorAll(".mu-thumb")).toHaveLength(9);
     expect([...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("Open Labs"))).toBeUndefined();
+  });
+
+  it("describes the call tab, not the Mac's pill, on Windows", () => {
+    expect(glassOnlyPlacard("meetings").name).toBe("Glass Pill");
+    document.documentElement.classList.add("platform-win");
+    try {
+      expect(glassOnlyPlacard("dictation").name).toBe("Glass Pill");
+      const tab = glassOnlyPlacard("meetings");
+      expect(tab.name).toBe("Glass Tab");
+      expect(JSON.stringify(tab)).not.toMatch(/Dock|Bottom center|red dot/);
+    } finally {
+      document.documentElement.classList.remove("platform-win");
+    }
   });
 
   it("plays one filmed state of the Glass pill at a time, with its caption", async () => {

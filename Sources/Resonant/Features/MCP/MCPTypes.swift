@@ -2,14 +2,14 @@ import Foundation
 
 // MARK: - JSON-RPC
 
-struct JSONRPCRequest: Codable {
-    let jsonrpc: String
+struct JSONRPCRequest: Codable, Sendable {
+    let jsonrpc: String?
     let id: JSONRPCId?
     let method: String
     let params: JSONValue?
 }
 
-struct JSONRPCResponse: Encodable {
+struct JSONRPCResponse: Encodable, Sendable {
     let jsonrpc: String = "2.0"
     let id: JSONRPCId?
     let result: JSONValue?
@@ -28,7 +28,7 @@ struct JSONRPCResponse: Encodable {
     }
 }
 
-struct JSONRPCError: Codable {
+struct JSONRPCError: Codable, Sendable {
     let code: Int
     let message: String
     let data: JSONValue?
@@ -46,7 +46,7 @@ struct JSONRPCError: Codable {
     }
 }
 
-enum JSONRPCId: Codable, Equatable {
+enum JSONRPCId: Codable, Equatable, Sendable {
     case string(String)
     case int(Int)
 
@@ -157,37 +157,37 @@ enum JSONValue: Codable, Equatable, Sendable {
 
 // MARK: - MCP protocol structures
 
-struct MCPServerInfo: Codable {
+struct MCPServerInfo: Codable, Sendable {
     let name: String
     let version: String
 }
 
-struct MCPCapabilities: Codable {
+struct MCPCapabilities: Codable, Sendable {
     let tools: MCPToolsCapability?
 }
 
-struct MCPToolsCapability: Codable {
+struct MCPToolsCapability: Codable, Sendable {
     let listChanged: Bool?
 }
 
-struct MCPInitializeResult: Codable {
+struct MCPInitializeResult: Codable, Sendable {
     let protocolVersion: String
     let capabilities: MCPCapabilities
     let serverInfo: MCPServerInfo
 }
 
-struct MCPTool: Codable {
+struct MCPTool: Codable, Sendable {
     let name: String
     let description: String
     let inputSchema: JSONValue
 }
 
-struct MCPToolResult: Codable {
+struct MCPToolResult: Codable, Sendable {
     let content: [MCPContent]
     let isError: Bool?
 }
 
-struct MCPContent: Codable {
+struct MCPContent: Codable, Sendable {
     let type: String
     let text: String?
 }

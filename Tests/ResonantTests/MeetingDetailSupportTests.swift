@@ -100,6 +100,24 @@ final class MeetingDetailSupportTests: XCTestCase {
         XCTAssertEqual(items.map(\.owner), ["Sara Kim", "Nik Weber", "Nik Weber"])
         XCTAssertEqual(items.map(\.seconds), [135, 30, nil])
         XCTAssertEqual(items.map(\.done), [false, false, true])
+
+        let embeddedEnhanced = """
+        ## Enhanced Notes
+
+        \(MeetingMarkdownExporter.enhancedNotesStartMarker)
+        ### Overview
+        Discussed roadmap.
+
+        ### Action Items
+        *No action items.*
+        \(MeetingMarkdownExporter.enhancedNotesEndMarker)
+
+        ## Transcript
+
+        **You** (0:00)
+        Hello.
+        """
+        XCTAssertTrue(WebUIBridge.actionItems(fromMarkdown: embeddedEnhanced).isEmpty)
     }
 
     // MARK: Icon fetch safety

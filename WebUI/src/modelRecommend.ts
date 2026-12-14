@@ -64,22 +64,30 @@ export function languageGroup(code: string | null | undefined): LanguageGroup {
   return "global";
 }
 
+function uniqueLanguages(m: SpeechModelLike): string[] {
+  return Array.from(new Set((m.supportedLanguages ?? []).map((c) => normalizeLanguage(c)).filter((c) => c !== "auto")));
+}
+
 /** How many languages a model covers (0 when unknown). */
 export function languageCount(m: SpeechModelLike): number {
-  if (m.supportedLanguages?.length) return m.supportedLanguages.length;
+  const unique = uniqueLanguages(m);
+  if (unique.length) return unique.length;
   return m.supportedLanguageCount ?? 0;
 }
 
 const isEnglishOnly = (m: SpeechModelLike) => {
-  const langs = m.supportedLanguages;
-  if (langs?.length) return langs.length === 1 && normalizeLanguage(langs[0]) === "en";
+  const unique = uniqueLanguages(m);
+  if (unique.length) return unique.length === 1 && unique[0] === "en";
   return m.supportedLanguageCount === 1;
 };
 
-/** "English only", "25 languages", or "" when unknown. */
+/** "English only", "Dutch only", "25 languages", or "" when unknown. */
 export function languageCoverage(m: SpeechModelLike): string {
-  if (isEnglishOnly(m)) return "English only";
-  const n = languageCount(m);
+  const unique = uniqueLanguages(m);
+  if (unique.length === 1) return `${languageLabel(unique[0])} only`;
+  if (unique.length > 1) return `${unique.length} languages`;
+  const n = m.supportedLanguageCount ?? 0;
+  if (n === 1) return "English only";
   return n > 1 ? `${n} languages` : "";
 }
 

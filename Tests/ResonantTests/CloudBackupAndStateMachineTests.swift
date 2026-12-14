@@ -213,6 +213,23 @@ final class CloudBackupAndStateMachineTests: XCTestCase {
         )
     }
 
+    private static func requestBodyData(_ request: URLRequest) -> Data? {
+        if let body = request.httpBody {
+            return body
+        }
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count <= 0 { break }
+            data.append(buffer, count: count)
+        }
+        return data
+    }
+
     func testCloudBackupClientHealthBackupAndSupportRequests() async throws {
         let client = CloudBackupClient(session: makeMockSession())
 
@@ -232,6 +249,15 @@ final class CloudBackupAndStateMachineTests: XCTestCase {
                 """
                 return (response, Data(json.utf8))
             case "/api/support/request":
+                if let body = Self.requestBodyData(req),
+                   let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+                    XCTAssertEqual(obj["diagnosticsFilename"] as? String, "Resonant-Diagnostics-20261210.txt")
+                    let hasDiag = (obj["diagnosticsReport"] as? String)?.isEmpty == false
+                    let json = """
+                    {"ok":true,"ticketId":"sup_test1","state":"webhook_dispatched","t3Dispatched":true,"diagnosticsAttached":\(hasDiag ? "true" : "false")}
+                    """
+                    return (response, Data(json.utf8))
+                }
                 let json = """
                 {"ok":true,"ticketId":"sup_test1","state":"webhook_dispatched","t3Dispatched":true}
                 """
@@ -280,10 +306,169 @@ final class CloudBackupAndStateMachineTests: XCTestCase {
                 message: "Test support wake-up",
                 source: "mac_app",
                 appVersion: "0.1.106",
-                macosVersion: "15.2"
+                macosVersion: "15.2",
+                diagnosticsFilename: "Resonant-Diagnostics-20261210.txt",
+                diagnosticsReport: "Resonant Diagnostic Report\nApp: 0.1.106"
             )
         )
         XCTAssertEqual(ticket.ticketId, "sup_test1")
         XCTAssertTrue(ticket.t3Dispatched)
+        XCTAssertEqual(ticket.diagnosticsAttached, true)
+    }
+
+    func testDiagnosticReportAttachmentTextPreservesSummaryAndNewestLogsWithinByteLimit() {
+        let baseDate = Date(timeIntervalSince1970: 1_765_386_000)
+        let smallReport = SupportDiagnostics.DiagnosticReport(
+            generatedAt: baseDate,
+            summary: "App: 0.1.114\nModel: parakeet-tdt-0.6b-v3\nLanguage: uk (primed: en,uk)",
+            entries: [
+                .init(timestamp: baseDate, category: "Audio", level: "INFO", message: "Started capture"),
+            ],
+            logCollectionError: nil,
+            windowMinutes: 30,
+            redactedForHIPAA: false
+        )
+        XCTAssertEqual(smallReport.attachmentText(), smallReport.formattedText())
+
+        let entries = (0..<200).map { idx in
+            SupportDiagnostics.LogEntry(
+                timestamp: baseDate.addingTimeInterval(Double(idx)),
+                category: "Dictation",
+                level: "INFO",
+                message: "Event #\(idx) — Українська діагностика payload"
+            )
+        }
+        let largeReport = SupportDiagnostics.DiagnosticReport(
+            generatedAt: baseDate,
+            summary: "App: 0.1.114\nModel: parakeet-tdt-0.6b-v3\nLanguage: uk (primed: en,uk)",
+            entries: entries,
+            logCollectionError: nil,
+            windowMinutes: 30,
+            redactedForHIPAA: false
+        )
+        let cap = 2_000
+        let attached = largeReport.attachmentText(maxUTF8Bytes: cap)
+        XCTAssertLessThanOrEqual(attached.utf8.count, cap)
+        XCTAssertTrue(attached.contains("=== System & App Summary ==="))
+        XCTAssertTrue(attached.contains("Language: uk (primed: en,uk)"))
+        XCTAssertTrue(attached.contains("Earlier log entries omitted"))
+        XCTAssertTrue(attached.contains("Event #199"))
+        XCTAssertFalse(attached.contains("Event #0 "))
+
+        XCTAssertLessThanOrEqual(largeReport.attachmentText(maxUTF8Bytes: 64).utf8.count, 64)
+        XCTAssertEqual(largeReport.attachmentText(maxUTF8Bytes: 0), "")
+    }
+
+    func testSupportDiagnosticsSanitizesMicNamesPasteMetadataAndHIPAAIdentifiers() {
+        let micSilence = SupportDiagnostics.sanitizeLogMessage(
+            "Microphone delivering digital silence: Thomas's AirPods Pro"
+        )
+        XCTAssertFalse(micSilence.contains("Thomas"))
+        XCTAssertFalse(micSilence.contains("AirPods"))
+        XCTAssertTrue(micSilence.contains("Microphone delivering digital silence:"))
+
+        let micFatal = SupportDiagnostics.sanitizeLogMessage(
+            "Microphone unresponsive after restarts: Jane's Studio Mic"
+        )
+        XCTAssertFalse(micFatal.contains("Jane"))
+        XCTAssertFalse(micFatal.contains("Studio Mic"))
+
+        let pasteMeta = SupportDiagnostics.sanitizeLogMessage(
+            "score=90,relation=focused,role=AXTextArea,subrole=-,title=Q4 Salary Plan,placeholder=Message #exec"
+        )
+        XCTAssertFalse(pasteMeta.contains("Q4 Salary Plan"))
+        XCTAssertFalse(pasteMeta.contains("Message #exec"))
+        XCTAssertTrue(pasteMeta.contains("role=AXTextArea"))
+
+        let pasteWithCommas = SupportDiagnostics.sanitizeLogMessage(
+            "score=90,role=AXTextArea,title=Draft, Alice,placeholder=Reply, Bob"
+        )
+        XCTAssertFalse(pasteWithCommas.contains("Draft"))
+        XCTAssertFalse(pasteWithCommas.contains("Alice"))
+        XCTAssertFalse(pasteWithCommas.contains("Reply"))
+        XCTAssertFalse(pasteWithCommas.contains("Bob"))
+        XCTAssertTrue(pasteWithCommas.contains("role=AXTextArea"))
+
+        let pasteWithCommasAndNewlines = SupportDiagnostics.sanitizeLogMessage(
+            "Inserted text via AX into score=90,relation=focused,role=AXTextArea,subrole=-,title=Draft, Alice Smith\nConfidential,placeholder=Reply, Bob\nSecond line"
+        )
+        XCTAssertFalse(pasteWithCommasAndNewlines.contains("Draft"))
+        XCTAssertFalse(pasteWithCommasAndNewlines.contains("Alice Smith"))
+        XCTAssertFalse(pasteWithCommasAndNewlines.contains("Confidential"))
+        XCTAssertFalse(pasteWithCommasAndNewlines.contains("Reply"))
+        XCTAssertFalse(pasteWithCommasAndNewlines.contains("Bob"))
+        XCTAssertFalse(pasteWithCommasAndNewlines.contains("Second line"))
+
+        let hipaaIDs = SupportDiagnostics.diagnosticIdentifiers(
+            hipaaMode: true,
+            crashDiagnosticsEnabled: true,
+            analyticsEnabled: true,
+            sentryUserID: "sentry_123",
+            posthogDistinctID: "ph_456"
+        )
+        XCTAssertEqual(hipaaIDs.sentry, "off")
+        XCTAssertEqual(hipaaIDs.posthog, "off")
+
+        let analyticsOffIDs = SupportDiagnostics.diagnosticIdentifiers(
+            hipaaMode: false,
+            crashDiagnosticsEnabled: true,
+            analyticsEnabled: false,
+            sentryUserID: "sentry_123",
+            posthogDistinctID: "ph_456"
+        )
+        XCTAssertEqual(analyticsOffIDs.sentry, "sentry_123")
+        XCTAssertEqual(analyticsOffIDs.posthog, "off")
+    }
+
+    @MainActor
+    func testResolveSupportServerURLFailsClosedInUnconfiguredCommunityBuild() {
+        let communityPlist: [String: Any] = [
+            "CFBundleIdentifier": "org.resonant.community",
+            "ResonantDistribution": "community",
+            AppEnvironment.InfoDictionaryKey.authBaseURL: ""
+        ]
+        XCTAssertNil(
+            WebUIBridge.resolveSupportServerURL(
+                processEnvironment: [:],
+                infoDictionary: communityPlist,
+                customCloudServerURL: nil
+            )
+        )
+        XCTAssertEqual(
+            WebUIBridge.resolveSupportServerURL(
+                processEnvironment: [AppEnvironment.ProcessEnvironmentKey.authBaseURL: "https://support.example.com"],
+                infoDictionary: communityPlist,
+                customCloudServerURL: nil
+            ),
+            "https://support.example.com"
+        )
+        XCTAssertEqual(
+            WebUIBridge.resolveSupportServerURL(
+                processEnvironment: [:],
+                infoDictionary: [
+                    "CFBundleIdentifier": "org.resonant.community",
+                    "ResonantDistribution": "community",
+                    AppEnvironment.InfoDictionaryKey.authBaseURL: "https://plist-support.example.com"
+                ],
+                customCloudServerURL: nil
+            ),
+            "https://plist-support.example.com"
+        )
+        XCTAssertEqual(
+            WebUIBridge.resolveSupportServerURL(
+                processEnvironment: [:],
+                infoDictionary: communityPlist,
+                customCloudServerURL: "https://selfhost.example.com"
+            ),
+            "https://selfhost.example.com"
+        )
+        XCTAssertEqual(
+            WebUIBridge.resolveSupportServerURL(
+                processEnvironment: [:],
+                infoDictionary: ["CFBundleIdentifier": "com.resonance.resonant"],
+                customCloudServerURL: nil
+            ),
+            SelfHostEndpointConfig.defaultServerURL
+        )
     }
 }

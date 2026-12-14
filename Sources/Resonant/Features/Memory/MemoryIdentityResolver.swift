@@ -311,29 +311,62 @@ enum MemoryIdentityResolver {
     }
 
     private struct VoiceprintIndex {
+        struct MeetingContributorEntry {
+            let voiceprint: MeetingVoiceprintVault.SpeakerVoiceprint
+            let names: Set<String>
+        }
+
         let all: [MeetingVoiceprintVault.SpeakerVoiceprint]
         let byPersonKey: [String: MeetingVoiceprintVault.SpeakerVoiceprint]
         let byEmail: [String: MeetingVoiceprintVault.SpeakerVoiceprint]
-        let byMeetingID: [String: [MeetingVoiceprintVault.SpeakerVoiceprint]]
+        let byMeetingID: [String: [MeetingContributorEntry]]
 
         init(voiceprints: [MeetingVoiceprintVault.SpeakerVoiceprint]) {
             self.all = voiceprints
             var byKey: [String: MeetingVoiceprintVault.SpeakerVoiceprint] = [:]
             var byEmailMap: [String: MeetingVoiceprintVault.SpeakerVoiceprint] = [:]
-            var byMeeting: [String: [MeetingVoiceprintVault.SpeakerVoiceprint]] = [:]
+            var byMeeting: [String: [MeetingContributorEntry]] = [:]
 
             for vp in voiceprints {
                 let normKey = vp.personKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if !normKey.isEmpty {
                     byKey[normKey] = vp
                 }
+                for aliasKey in vp.allPersonKeys {
+                    byKey[aliasKey] = byKey[aliasKey] ?? vp
+                }
                 if let email = MemoryIdentityResolver.normalizeEmail(vp.email) {
                     byEmailMap[email] = vp
                     byKey[email] = byKey[email] ?? vp
                 }
+                for aliasEmailRaw in vp.allEmails {
+                    if let aliasEmail = MemoryIdentityResolver.normalizeEmail(aliasEmailRaw) {
+                        byEmailMap[aliasEmail] = byEmailMap[aliasEmail] ?? vp
+                        byKey[aliasEmail] = byKey[aliasEmail] ?? vp
+                    }
+                }
+                var namesByMeetingID: [String: Set<String>] = [:]
+                let vpNormName = MemoryIdentityResolver.normalizeName(vp.displayName)
+                let recordName = { (meetingUUID: UUID, rawName: String?) in
+                    let norm = MemoryIdentityResolver.normalizeName(rawName ?? "")
+                    guard !norm.isEmpty else { return }
+                    namesByMeetingID[meetingUUID.uuidString.lowercased(), default: []].insert(norm)
+                }
                 for contrib in vp.contributions ?? [] {
-                    let meetingID = contrib.meetingID.uuidString.lowercased()
-                    byMeeting[meetingID, default: []].append(vp)
+                    recordName(contrib.meetingID, vpNormName.isEmpty ? nil : vp.displayName)
+                    recordName(contrib.meetingID, contrib.sourceDisplayName)
+                }
+                for src in vp.mergedSources ?? [] {
+                    for srcContrib in src.contributions ?? [] {
+                        recordName(srcContrib.meetingID, vpNormName.isEmpty ? nil : vp.displayName)
+                        recordName(srcContrib.meetingID, src.displayName)
+                        recordName(srcContrib.meetingID, srcContrib.sourceDisplayName)
+                    }
+                }
+                for (meetingID, names) in namesByMeetingID where !names.isEmpty {
+                    byMeeting[meetingID, default: []].append(
+                        MeetingContributorEntry(voiceprint: vp, names: names)
+                    )
                 }
             }
             self.byPersonKey = byKey
@@ -395,12 +428,10 @@ enum MemoryIdentityResolver {
                !meetingContribs.isEmpty {
                 let distinctSpeakerKeys = meetingSpeakerKeysByName[mention.sourceID.lowercased()]?[normName]?.count ?? 0
                 if distinctSpeakerKeys == 1 {
-                    let nameMatches = meetingContribs.filter {
-                        MemoryIdentityResolver.normalizeName($0.displayName) == normName
-                    }
-                    let uniqueContributors = Dictionary(grouping: nameMatches, by: { $0.personKey.lowercased() })
+                    let nameMatches = meetingContribs.filter { $0.names.contains(normName) }
+                    let uniqueContributors = Dictionary(grouping: nameMatches, by: { $0.voiceprint.personKey.lowercased() })
                     if uniqueContributors.count == 1, let matched = nameMatches.first {
-                        return matched
+                        return matched.voiceprint
                     }
                 }
             }

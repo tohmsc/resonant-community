@@ -1,3 +1,4 @@
+use crate::meetings::action_items::{extract_local_action_items, format_action_item_bullet};
 use crate::meetings::templates::{MeetingTemplate, SectionKind};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -174,11 +175,21 @@ impl LocalMeetingNoteSynthesizer {
         template: &MeetingTemplate,
         style: MeetingSummaryStyle,
     ) -> SynthesizedNotes {
+        Self::synthesize_with_screens(title, lines, user_notes, template, style, &[])
+    }
+
+    pub fn synthesize_with_screens(
+        title: &str,
+        lines: &[MeetingTranscriptLine],
+        user_notes: &str,
+        template: &MeetingTemplate,
+        style: MeetingSummaryStyle,
+        screen_scenes: &[crate::meetings::screen_context::MeetingScreenScene],
+    ) -> SynthesizedNotes {
         let mut decisions = Vec::new();
         let mut blockers = Vec::new();
         let mut questions = Vec::new();
         let mut key_points = Vec::new();
-        let mut action_items = Vec::new();
 
         for l in lines {
             let lower = l.text.to_ascii_lowercase();
@@ -193,20 +204,18 @@ impl LocalMeetingNoteSynthesizer {
             if l.text.trim_end().ends_with('?') || lower.starts_with("open question") {
                 questions.push(cited.clone());
             }
-            if lower.contains("i will ") || lower.contains("i'll ") || lower.contains("need to ") || lower.contains("action item") || lower.contains("follow up") || lower.contains("todo") {
-                action_items.push(ExtractedActionItem {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    text: l.text.clone(),
-                    owner: Some(l.speaker_label.clone()),
-                    due: extract_due_hint(&lower),
-                    done: false,
-                    seconds: Some(l.offset_seconds),
-                });
-            }
             if key_points.len() < 8 {
                 key_points.push(cited);
             }
         }
+
+        let max_items = match style {
+            MeetingSummaryStyle::BriefBullets => 3,
+            MeetingSummaryStyle::ExecutiveSummary => 4,
+            MeetingSummaryStyle::DetailedNotes => 8,
+        };
+        let mut action_items = extract_local_action_items(user_notes, lines, &[]);
+        action_items.truncate(max_items.max(8));
 
         let summary = if !user_notes.trim().is_empty() {
             format!(
@@ -217,14 +226,14 @@ impl LocalMeetingNoteSynthesizer {
             )
         } else if let Some(first) = lines.first() {
             format!("{}: {}", title, first.text)
+        } else if !screen_scenes.is_empty() {
+            let count = screen_scenes.len();
+            format!(
+                "{title}: {count} shared screen{} captured.",
+                if count == 1 { "" } else { "s" }
+            )
         } else {
             format!("{title}: No speech captured.")
-        };
-
-        let max_items = match style {
-            MeetingSummaryStyle::BriefBullets => 3,
-            MeetingSummaryStyle::ExecutiveSummary => 4,
-            MeetingSummaryStyle::DetailedNotes => 8,
         };
 
         let mut sections_md = Vec::new();
@@ -258,9 +267,12 @@ impl LocalMeetingNoteSynthesizer {
                     }
                 }
                 SectionKind::ActionItems => {
-                    for a in action_items.iter().take(max_items) {
-                        let owner = a.owner.as_deref().unwrap_or("Team");
-                        body.push(format!("- [ ] **{}**: {}", owner, a.text));
+                    if action_items.is_empty() {
+                        body.push("*No action items.*".to_string());
+                    } else {
+                        for a in &action_items {
+                            body.push(format_action_item_bullet(a));
+                        }
                     }
                 }
             }
@@ -268,6 +280,15 @@ impl LocalMeetingNoteSynthesizer {
                 body.push("- None captured.".to_string());
             }
             sections_md.push(format!("## {}\n{}", spec.title, body.join("\n")));
+        }
+
+        if !screen_scenes.is_empty() {
+            let screen_bullets: Vec<String> = screen_scenes
+                .iter()
+                .take(max_items.max(6))
+                .map(format_screen_scene_bullet)
+                .collect();
+            sections_md.push(format!("## Shared Screens\n{}", screen_bullets.join("\n")));
         }
 
         SynthesizedNotes {
@@ -279,13 +300,47 @@ impl LocalMeetingNoteSynthesizer {
     }
 }
 
-fn extract_due_hint(lower: &str) -> Option<String> {
-    for day in ["today", "tomorrow", "monday", "tuesday", "wednesday", "thursday", "friday", "next week"] {
-        if lower.contains(day) {
-            return Some(day.to_string());
-        }
+fn format_screen_scene_bullet(
+    scene: &crate::meetings::screen_context::MeetingScreenScene,
+) -> String {
+    let ts = format_citation(scene.started_at_seconds);
+    let who = scene
+        .presenter
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| format!(" · {p}"))
+        .unwrap_or_default();
+    let detail = scene
+        .visual_summary
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .or_else(|| scene.key_points.first().cloned())
+        .unwrap_or_else(|| scene.ocr_text.lines().next().unwrap_or("").trim().to_string());
+    let mut extras = Vec::new();
+    if !scene.entities.files_and_tickets.is_empty() {
+        extras.push(scene.entities.files_and_tickets.iter().take(3).cloned().collect::<Vec<_>>().join(", "));
     }
-    None
+    if !scene.entities.metrics.is_empty() {
+        extras.push(scene.entities.metrics.iter().take(3).cloned().collect::<Vec<_>>().join(", "));
+    }
+    if !scene.entities.urls.is_empty() {
+        extras.push(scene.entities.urls[0].clone());
+    }
+    let extra_suffix = if extras.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", extras.join(" · "))
+    };
+    if detail.is_empty() || detail == scene.title {
+        format!("- [{ts}] **{}** [{}]{who}{extra_suffix}", scene.title, scene.kind.display_label())
+    } else {
+        format!(
+            "- [{ts}] **{}** [{}]{who}: {detail}{extra_suffix}",
+            scene.title,
+            scene.kind.display_label()
+        )
+    }
 }
 
 #[cfg(test)]
@@ -313,5 +368,107 @@ mod tests {
         assert!(synth.enhanced_notes.contains("## Decisions"));
         assert_eq!(synth.action_items.len(), 1);
         assert_eq!(synth.action_items[0].due.as_deref(), Some("tomorrow"));
+
+        let scene = crate::meetings::screen_context::MeetingScreenScene {
+            id: "sc-1".into(),
+            started_at_seconds: 75.0,
+            ended_at_seconds: 90.0,
+            dwell_seconds: 15.0,
+            presenter: Some("Dana".into()),
+            capture_source: crate::meetings::screen_context::ScreenCaptureSource::RemoteShare,
+            app_name: Some("Zoom".into()),
+            kind: crate::meetings::screen_context::ScreenSceneKind::Diagram,
+            title: "Sync Pipeline Architecture".into(),
+            ocr_text: "Pipeline ENG-90".into(),
+            visual_summary: Some("Shows audio to OCR flow.".into()),
+            key_points: vec![],
+            entities: crate::meetings::screen_context::ScreenSceneEntities {
+                urls: vec![],
+                files_and_tickets: vec!["ENG-90".into()],
+                metrics: vec!["99.9%".into()],
+                terms: vec![],
+            },
+            change_score: 0.42,
+            frame_count: 1,
+            has_thumbnail: false,
+        };
+        let with_screen = LocalMeetingNoteSynthesizer::synthesize_with_screens(
+            "Launch Sync",
+            &lines,
+            "",
+            &tpl,
+            MeetingSummaryStyle::DetailedNotes,
+            &[scene],
+        );
+        assert!(with_screen.enhanced_notes.contains("## Shared Screens"));
+        assert!(with_screen.enhanced_notes.contains("Sync Pipeline Architecture"));
+        assert!(with_screen.enhanced_notes.contains("ENG-90"));
+    }
+
+    #[test]
+    fn local_action_item_extractor_rejects_noise_and_disambiguates_owners_and_due_dates() {
+        let attendees = vec!["You".to_string(), "Alex".to_string(), "Sara".to_string()];
+        let lines = vec![
+            MeetingTranscriptLine {
+                speaker_label: "You".into(),
+                text: "That should be fine. We don't need to change it right now. This won't go down the road until Q4.".into(),
+                offset_seconds: 10.0,
+            },
+            MeetingTranscriptLine {
+                speaker_label: "You".into(),
+                text: "I'll be honest, I'll be on my own today. We'll see how it goes. Can you hear me? Could you repeat that?".into(),
+                offset_seconds: 25.0,
+            },
+            MeetingTranscriptLine {
+                speaker_label: "Alex".into(),
+                text: "We already sent the contract yesterday. We discussed it today.".into(),
+                offset_seconds: 40.0,
+            },
+            MeetingTranscriptLine {
+                speaker_label: "You".into(),
+                text: "I will send the deck to Sara by Friday.".into(),
+                offset_seconds: 65.0,
+            },
+            MeetingTranscriptLine {
+                speaker_label: "You".into(),
+                text: "Alex, can you review the spec by EOD?".into(),
+                offset_seconds: 95.0,
+            },
+            MeetingTranscriptLine {
+                speaker_label: "You".into(),
+                text: "I'll send the deck to Sara by Friday.".into(),
+                offset_seconds: 110.0,
+            },
+        ];
+
+        let items = crate::meetings::action_items::extract_local_action_items(
+            "- [ ] Email Alex\n- Note: Random background note",
+            &lines,
+            &attendees,
+        );
+
+        assert_eq!(items.len(), 3, "got items: {:?}", items);
+        assert_eq!(items[0].text, "Email Alex");
+        assert_eq!(items[0].owner, None);
+
+        assert!(items[1].text.contains("send the deck to Sara"));
+        assert_eq!(items[1].owner.as_deref(), Some("You"));
+        assert_eq!(items[1].due.as_deref(), Some("Friday"));
+
+        assert!(items[2].text.contains("review the spec"));
+        assert_eq!(items[2].owner.as_deref(), Some("Alex"));
+        assert_eq!(items[2].due.as_deref(), Some("EOD"));
+
+        // Empty action items render clean placeholder instead of "- None captured."
+        let topics_tpl = MeetingTemplate::built_in_templates().remove(0);
+        let empty_synth = LocalMeetingNoteSynthesizer::synthesize(
+            "Chat",
+            &lines[..3],
+            "",
+            &topics_tpl,
+            MeetingSummaryStyle::DetailedNotes,
+        );
+        assert!(empty_synth.action_items.is_empty());
+        assert!(empty_synth.enhanced_notes.contains("*No action items.*"));
     }
 }

@@ -179,9 +179,12 @@ pub struct MeetingRecord {
     pub tags: Vec<String>,
     #[serde(default)]
     pub enhanced_notes_engine: Option<String>,
+    #[serde(default)]
+    pub screen_scenes: Vec<crate::meetings::MeetingScreenScene>,
+    pub calendar_event_id: Option<String>,
 }
 
-/// WebUI `MeetingDetail` DTO matching `WebUI/src/bridge.ts:734-771`.
+/// WebUI `MeetingDetail` DTO matching `WebUI/src/bridge.ts:993-1034`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeetingDetail {
@@ -214,12 +217,21 @@ pub struct MeetingDetail {
     pub has_refined_transcript: bool,
     pub has_audio: bool,
     pub folder_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filed_reason: Option<String>,
     pub pinned: bool,
     pub template_id: Option<String>,
     pub speaker_aliases: HashMap<String, String>,
     pub apple_notes_synced: bool,
     pub enhanced_notes_engine: Option<String>,
     pub is_enhancing_notes: bool,
+    pub can_continue: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_id_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meeting_tags_enabled: Option<bool>,
+    #[serde(default)]
+    pub screen_scenes: Vec<crate::meetings::MeetingScreenScene>,
 }
 
 impl MeetingRecord {
@@ -270,12 +282,17 @@ impl MeetingRecord {
             has_refined_transcript: has_refined,
             has_audio: self.has_audio || self.audio_path.is_some(),
             folder_id: self.folder_id.clone(),
+            filed_reason: None,
             pinned: self.pinned,
             template_id: self.template_id.clone(),
             speaker_aliases: self.speaker_aliases.clone(),
             apple_notes_synced: false,
             enhanced_notes_engine: self.enhanced_notes_engine.clone(),
             is_enhancing_notes: false,
+            can_continue: self.active_jsonl_path.is_none(),
+            voice_id_enabled: None,
+            meeting_tags_enabled: None,
+            screen_scenes: self.screen_scenes.clone(),
         }
     }
 }
@@ -355,6 +372,27 @@ pub struct MeetingAutoFileMeta {
     pub meeting_id: String,
     pub handled: bool,
     pub filed_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonProfileRecord {
+    pub canonical_key: String,
+    pub preferred_name: String,
+    pub emails: Vec<String>,
+    pub alias_keys: Vec<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyProfileRecord {
+    pub canonical_id: String,
+    pub preferred_name: String,
+    pub primary_domain: String,
+    pub domains: Vec<String>,
+    pub alias_ids: Vec<String>,
+    pub updated_at: String,
 }
 
 /// WebUI `PersonalizationEntityDTO` matching `WebUI/src/bridge.ts:300-311`.
@@ -658,6 +696,8 @@ impl DataStore {
 
         let _ = conn.execute("ALTER TABLE webhook_deliveries ADD COLUMN meeting_id TEXT", []);
         let _ = conn.execute("ALTER TABLE meetings ADD COLUMN enhanced_notes_engine TEXT", []);
+        let _ = conn.execute("ALTER TABLE meetings ADD COLUMN screen_scenes_json TEXT NOT NULL DEFAULT '[]'", []);
+        let _ = conn.execute("ALTER TABLE meetings ADD COLUMN calendar_event_id TEXT", []);
 
         Ok(conn)
     }
@@ -864,6 +904,7 @@ impl DataStore {
         let people_json = serde_json::to_string(&m.people)?;
         let speaker_aliases_json = serde_json::to_string(&m.speaker_aliases)?;
         let tags_json = serde_json::to_string(&m.tags)?;
+        let screen_scenes_json = serde_json::to_string(&m.screen_scenes)?;
         conn.execute(
             "INSERT OR REPLACE INTO meetings (
                 id, title, started_at, ended_at, scheduled_start, scheduled_end,
@@ -872,10 +913,12 @@ impl DataStore {
                 enhanced_notes, user_notes, post_meeting_notes, action_items_json,
                 bookmarks_json, people_json, transcript_md, refined_transcript_md,
                 speaker_aliases_json, has_audio, audio_path, folder_id, pinned,
-                template_id, active_jsonl_path, tags_json, enhanced_notes_engine
+                template_id, active_jsonl_path, tags_json, enhanced_notes_engine,
+                screen_scenes_json,
+                calendar_event_id
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33
+                ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35
              )",
             params![
                 m.id,
@@ -911,6 +954,8 @@ impl DataStore {
                 m.active_jsonl_path,
                 tags_json,
                 m.enhanced_notes_engine,
+                screen_scenes_json,
+                m.calendar_event_id,
             ],
         )?;
         Ok(())
@@ -929,6 +974,37 @@ impl DataStore {
     pub fn list_completed_meetings(&self, limit: Option<usize>) -> Result<Vec<MeetingRecord>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         list_meetings_conn(&conn, true, limit)
+    }
+
+    pub fn list_active_meetings(&self) -> Result<Vec<MeetingRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let all = list_meetings_conn(&conn, false, None)?;
+        Ok(all
+            .into_iter()
+            .filter(|m| m.active_jsonl_path.is_some())
+            .collect())
+    }
+
+    pub fn autosave_meeting_notes(
+        &self,
+        id: &str,
+        user_notes: Option<&str>,
+        bookmarks: &[Bookmark],
+        duration_seconds: f64,
+        ended_at: &str,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let bookmarks_json = serde_json::to_string(bookmarks)?;
+        let changed = conn.execute(
+            "UPDATE meetings
+                SET user_notes = ?2,
+                    bookmarks_json = ?3,
+                    duration_seconds = ?4,
+                    ended_at = ?5
+              WHERE id = ?1",
+            params![id, user_notes, bookmarks_json, duration_seconds, ended_at],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn update_meeting(&self, m: &MeetingRecord) -> Result<()> {
@@ -1605,6 +1681,61 @@ impl DataStore {
     }
 
     // -----------------------------------------------------------------------
+    // Organization profiles, merges & dismissals CRUD
+    // -----------------------------------------------------------------------
+
+    pub fn list_person_profiles(&self) -> Result<Vec<PersonProfileRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        list_person_profiles_conn(&conn)
+    }
+
+    pub fn list_dismissed_person_merges(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        list_dismissed_person_merges_conn(&conn)
+    }
+
+    pub fn list_company_profiles(&self) -> Result<Vec<CompanyProfileRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        list_company_profiles_conn(&conn)
+    }
+
+    pub fn list_dismissed_filing_suggestions(&self) -> Result<HashSet<String>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        list_dismissed_filing_suggestions_conn(&conn)
+    }
+
+    pub fn add_dismissed_filing_suggestion(&self, meeting_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        add_dismissed_filing_suggestion_conn(&conn, meeting_id)?;
+        self.company_graph_revision.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn list_dismissed_rule_offers(&self) -> Result<HashSet<String>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        list_dismissed_rule_offers_conn(&conn)
+    }
+
+    pub fn add_dismissed_rule_offer(&self, company_key: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        add_dismissed_rule_offer_conn(&conn, company_key)?;
+        self.company_graph_revision.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn list_dismissed_person_links(&self) -> Result<HashSet<(String, String)>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        list_dismissed_person_links_conn(&conn)
+    }
+
+    pub fn add_dismissed_person_link(&self, company_key: &str, person_key: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        add_dismissed_person_link_conn(&conn, company_key, person_key)?;
+        self.company_graph_revision.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
     // Voiceprints CRUD
     // -----------------------------------------------------------------------
 
@@ -1729,7 +1860,7 @@ impl DataStore {
 
     /// Builds a `.resonantbackup` JSON bundle from settings, dictionary words, and smart links.
     pub fn export_backup_bundle(&self, settings: &SettingsManager) -> Result<BackupBundle> {
-        let snap = settings.snapshot();
+        let snap = settings.stored();
         let dict_words = self.list_dictionary_words(false)?;
         let smart_links = self.list_smart_links()?;
 
@@ -1999,6 +2130,12 @@ impl DataStore {
              DELETE FROM hidden_people;
              DELETE FROM hidden_companies;
              DELETE FROM sidebar_order;
+             DELETE FROM person_profiles;
+             DELETE FROM dismissed_person_merges;
+             DELETE FROM company_profiles;
+             DELETE FROM dismissed_filing_suggestions;
+             DELETE FROM dismissed_rule_offers;
+             DELETE FROM dismissed_person_links;
              DELETE FROM personalization_entities;
              DELETE FROM personalization_format_prefs;
              DELETE FROM personalization_styles;
@@ -2125,6 +2262,12 @@ fn row_to_meeting(row: &rusqlite::Row<'_>) -> rusqlite::Result<MeetingRecord> {
         active_jsonl_path: row.get(30)?,
         tags: serde_json::from_str(&tags_raw).unwrap_or_default(),
         enhanced_notes_engine: row.get(32)?,
+        screen_scenes: {
+            let raw: Option<String> = row.get(33).unwrap_or(None);
+            raw.and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        },
+        calendar_event_id: row.get(34)?,
     })
 }
 
@@ -2152,7 +2295,8 @@ pub(crate) fn get_meeting_conn(conn: &Connection, id: &str) -> Result<Option<Mee
                 enhanced_notes, user_notes, post_meeting_notes, action_items_json,
                 bookmarks_json, people_json, transcript_md, refined_transcript_md,
                 speaker_aliases_json, has_audio, audio_path, folder_id, pinned,
-                template_id, active_jsonl_path, tags_json, enhanced_notes_engine
+                template_id, active_jsonl_path, tags_json, enhanced_notes_engine, screen_scenes_json,
+                calendar_event_id
          FROM meetings WHERE id = ?1",
         params![id],
         row_to_meeting,
@@ -2179,7 +2323,8 @@ pub(crate) fn list_meetings_conn(
                     enhanced_notes, user_notes, post_meeting_notes, action_items_json,
                     bookmarks_json, people_json, transcript_md, refined_transcript_md,
                     speaker_aliases_json, has_audio, audio_path, folder_id, pinned,
-                    template_id, active_jsonl_path, tags_json, enhanced_notes_engine
+                    template_id, active_jsonl_path, tags_json, enhanced_notes_engine, screen_scenes_json,
+                    calendar_event_id
              FROM meetings {where_clause}ORDER BY started_at DESC LIMIT {n}"
         ),
         None => format!(
@@ -2189,7 +2334,8 @@ pub(crate) fn list_meetings_conn(
                     enhanced_notes, user_notes, post_meeting_notes, action_items_json,
                     bookmarks_json, people_json, transcript_md, refined_transcript_md,
                     speaker_aliases_json, has_audio, audio_path, folder_id, pinned,
-                    template_id, active_jsonl_path, tags_json, enhanced_notes_engine
+                    template_id, active_jsonl_path, tags_json, enhanced_notes_engine, screen_scenes_json,
+                    calendar_event_id
              FROM meetings {where_clause}ORDER BY started_at DESC"
         ),
     };
@@ -2335,6 +2481,388 @@ pub(crate) fn batch_set_meeting_folders_conn(
     Ok(())
 }
 
+pub(crate) fn list_hidden_people_conn(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT person_key FROM hidden_people ORDER BY hidden_at ASC")?;
+    let rows = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn replace_hidden_people_conn(conn: &Connection, keys: &[String]) -> Result<()> {
+    conn.execute("DELETE FROM hidden_people", [])?;
+    let now = Utc::now().to_rfc3339();
+    for key in keys {
+        conn.execute(
+            "INSERT OR IGNORE INTO hidden_people (person_key, hidden_at) VALUES (?1, ?2)",
+            params![key, now],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn list_hidden_companies_conn(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT domain FROM hidden_companies ORDER BY hidden_at ASC")?;
+    let rows = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn replace_hidden_companies_conn(conn: &Connection, domains: &[String]) -> Result<()> {
+    conn.execute("DELETE FROM hidden_companies", [])?;
+    let now = Utc::now().to_rfc3339();
+    for domain in domains {
+        conn.execute(
+            "INSERT OR IGNORE INTO hidden_companies (domain, hidden_at) VALUES (?1, ?2)",
+            params![domain, now],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn list_sidebar_order_rows_conn(conn: &Connection) -> Result<Vec<SidebarOrderRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT section, sort_mode, custom_order_json FROM sidebar_order ORDER BY section ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            let raw_order: String = r.get(2)?;
+            let custom_order = serde_json::from_str(&raw_order).unwrap_or_default();
+            Ok(SidebarOrderRow {
+                section: r.get(0)?,
+                sort_mode: r.get(1)?,
+                custom_order,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn upsert_sidebar_order_row_conn(conn: &Connection, row: &SidebarOrderRow) -> Result<()> {
+    let order_json = serde_json::to_string(&row.custom_order)?;
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT OR REPLACE INTO sidebar_order (section, sort_mode, custom_order_json, updated_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![row.section, row.sort_mode, order_json, now],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn list_person_profiles_conn(conn: &Connection) -> Result<Vec<PersonProfileRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT canonical_key, preferred_name, emails_json, alias_keys_json, updated_at
+         FROM person_profiles ORDER BY canonical_key ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            let emails_raw: String = r.get(2)?;
+            let aliases_raw: String = r.get(3)?;
+            Ok(PersonProfileRecord {
+                canonical_key: r.get(0)?,
+                preferred_name: r.get(1)?,
+                emails: serde_json::from_str(&emails_raw).unwrap_or_default(),
+                alias_keys: serde_json::from_str(&aliases_raw).unwrap_or_default(),
+                updated_at: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn upsert_person_profile_conn(
+    conn: &Connection,
+    rec: &PersonProfileRecord,
+) -> Result<()> {
+    let emails_json = serde_json::to_string(&rec.emails)?;
+    let aliases_json = serde_json::to_string(&rec.alias_keys)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO person_profiles (
+            canonical_key, preferred_name, emails_json, alias_keys_json, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            rec.canonical_key,
+            rec.preferred_name,
+            emails_json,
+            aliases_json,
+            rec.updated_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn delete_person_profile_conn(conn: &Connection, canonical_key: &str) -> Result<usize> {
+    let changed = conn.execute(
+        "DELETE FROM person_profiles WHERE canonical_key = ?1",
+        params![canonical_key],
+    )?;
+    Ok(changed)
+}
+
+pub(crate) fn list_dismissed_person_merges_conn(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt =
+        conn.prepare("SELECT pair_key FROM dismissed_person_merges ORDER BY created_at ASC")?;
+    let rows = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn add_dismissed_person_merge_conn(conn: &Connection, pair_key: &str) -> Result<bool> {
+    let now = Utc::now().to_rfc3339();
+    let changed = conn.execute(
+        "INSERT OR IGNORE INTO dismissed_person_merges (pair_key, created_at) VALUES (?1, ?2)",
+        params![pair_key, now],
+    )?;
+    Ok(changed > 0)
+}
+
+pub(crate) fn remove_dismissed_person_merge_conn(
+    conn: &Connection,
+    pair_key: &str,
+) -> Result<bool> {
+    let changed = conn.execute(
+        "DELETE FROM dismissed_person_merges WHERE pair_key = ?1",
+        params![pair_key],
+    )?;
+    Ok(changed > 0)
+}
+
+pub(crate) fn list_company_profiles_conn(conn: &Connection) -> Result<Vec<CompanyProfileRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT canonical_id, preferred_name, primary_domain, domains_json, alias_ids_json, updated_at
+         FROM company_profiles ORDER BY canonical_id ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            let domains_raw: String = r.get(3)?;
+            let aliases_raw: String = r.get(4)?;
+            Ok(CompanyProfileRecord {
+                canonical_id: r.get(0)?,
+                preferred_name: r.get(1)?,
+                primary_domain: r.get(2)?,
+                domains: serde_json::from_str(&domains_raw).unwrap_or_default(),
+                alias_ids: serde_json::from_str(&aliases_raw).unwrap_or_default(),
+                updated_at: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn upsert_company_profile_conn(
+    conn: &Connection,
+    rec: &CompanyProfileRecord,
+) -> Result<()> {
+    let domains_json = serde_json::to_string(&rec.domains)?;
+    let aliases_json = serde_json::to_string(&rec.alias_ids)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO company_profiles (
+            canonical_id, preferred_name, primary_domain, domains_json, alias_ids_json, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            rec.canonical_id,
+            rec.preferred_name,
+            rec.primary_domain,
+            domains_json,
+            aliases_json,
+            rec.updated_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn delete_company_profile_conn(conn: &Connection, canonical_id: &str) -> Result<usize> {
+    let changed = conn.execute(
+        "DELETE FROM company_profiles WHERE canonical_id = ?1",
+        params![canonical_id],
+    )?;
+    Ok(changed)
+}
+
+pub(crate) fn list_dismissed_filing_suggestions_conn(conn: &Connection) -> Result<HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT meeting_id FROM dismissed_filing_suggestions")?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn add_dismissed_filing_suggestion_conn(
+    conn: &Connection,
+    meeting_id: &str,
+) -> Result<()> {
+    let trimmed = meeting_id.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT OR IGNORE INTO dismissed_filing_suggestions (meeting_id, created_at) VALUES (?1, ?2)",
+        params![trimmed, now],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn list_dismissed_rule_offers_conn(conn: &Connection) -> Result<HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT company_key FROM dismissed_rule_offers")?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn add_dismissed_rule_offer_conn(conn: &Connection, company_key: &str) -> Result<()> {
+    let trimmed = company_key.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT OR IGNORE INTO dismissed_rule_offers (company_key, created_at) VALUES (?1, ?2)",
+        params![trimmed, now],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn remove_dismissed_rule_offer_conn(
+    conn: &Connection,
+    company_key: &str,
+) -> Result<()> {
+    conn.execute(
+        "DELETE FROM dismissed_rule_offers WHERE company_key = ?1",
+        params![company_key.trim().to_ascii_lowercase()],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn list_dismissed_person_links_conn(
+    conn: &Connection,
+) -> Result<HashSet<(String, String)>> {
+    let mut stmt = conn.prepare("SELECT company_key, person_key FROM dismissed_person_links")?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn add_dismissed_person_link_conn(
+    conn: &Connection,
+    company_key: &str,
+    person_key: &str,
+) -> Result<bool> {
+    let ck = company_key.trim().to_ascii_lowercase();
+    let pk = person_key.trim().to_ascii_lowercase();
+    if ck.is_empty() || pk.is_empty() {
+        return Ok(false);
+    }
+    let now = Utc::now().to_rfc3339();
+    let changed = conn.execute(
+        "INSERT OR IGNORE INTO dismissed_person_links (company_key, person_key, created_at) VALUES (?1, ?2, ?3)",
+        params![ck, pk, now],
+    )?;
+    Ok(changed > 0)
+}
+
+pub(crate) fn remove_dismissed_person_link_conn(
+    conn: &Connection,
+    company_key: &str,
+    person_key: &str,
+) -> Result<()> {
+    conn.execute(
+        "DELETE FROM dismissed_person_links WHERE company_key = ?1 AND person_key = ?2",
+        params![
+            company_key.trim().to_ascii_lowercase(),
+            person_key.trim().to_ascii_lowercase()
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn list_voiceprints_conn(conn: &Connection) -> Result<Vec<VoiceprintRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, email, embedding_json, sample_count, updated_at
+         FROM voiceprints ORDER BY id ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            let raw_emb: String = r.get(3)?;
+            let embedding = serde_json::from_str(&raw_emb).unwrap_or_default();
+            Ok(VoiceprintRecord {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                email: r.get(2)?,
+                embedding,
+                sample_count: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn upsert_voiceprint_conn(conn: &Connection, vp: &VoiceprintRecord) -> Result<()> {
+    let embedding_json = serde_json::to_string(&vp.embedding)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO voiceprints (
+            id, name, email, embedding_json, sample_count, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            vp.id,
+            vp.name,
+            vp.email,
+            embedding_json,
+            vp.sample_count,
+            vp.updated_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn delete_voiceprint_conn(conn: &Connection, id: &str) -> Result<bool> {
+    let changed = conn.execute("DELETE FROM voiceprints WHERE id = ?1", params![id])?;
+    Ok(changed > 0)
+}
+
+pub(crate) fn list_table_item_tags_conn(
+    conn: &Connection,
+    table: &str,
+) -> Result<Vec<(String, Vec<String>)>> {
+    let sql = match table {
+        "dictations" => "SELECT id, tags_json FROM dictations",
+        "memos" => "SELECT id, tags_json FROM memos",
+        "meetings" => "SELECT id, tags_json FROM meetings",
+        _ => anyhow::bail!("Unsupported tags table: {table}"),
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map([], |r| {
+            let raw: String = r.get(1)?;
+            let tags: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+            Ok((r.get::<_, String>(0)?, tags))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn update_table_item_tags_conn(
+    conn: &Connection,
+    table: &str,
+    id: &str,
+    tags: &[String],
+) -> Result<()> {
+    let sql = match table {
+        "dictations" => "UPDATE dictations SET tags_json = ?2 WHERE id = ?1",
+        "memos" => "UPDATE memos SET tags_json = ?2 WHERE id = ?1",
+        "meetings" => "UPDATE meetings SET tags_json = ?2 WHERE id = ?1",
+        _ => anyhow::bail!("Unsupported tags table: {table}"),
+    };
+    let tags_json = serde_json::to_string(tags)?;
+    conn.execute(sql, params![id, tags_json])?;
+    Ok(())
+}
+
 pub(crate) fn delete_folder_full_conn(conn: &Connection, folder_id: &str) -> Result<usize> {
     let now = Utc::now().to_rfc3339();
     conn.execute(
@@ -2461,7 +2989,9 @@ CREATE TABLE IF NOT EXISTS meetings (
     template_id TEXT,
     active_jsonl_path TEXT,
     tags_json TEXT NOT NULL DEFAULT '[]',
-    enhanced_notes_engine TEXT
+    enhanced_notes_engine TEXT,
+    screen_scenes_json TEXT NOT NULL DEFAULT '[]',
+    calendar_event_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_meetings_started_at ON meetings(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_meetings_folder_id ON meetings(folder_id);
@@ -2607,6 +3137,45 @@ CREATE TABLE IF NOT EXISTS meeting_autofile_meta (
     filed_reason TEXT,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS person_profiles (
+    canonical_key TEXT PRIMARY KEY,
+    preferred_name TEXT NOT NULL DEFAULT '',
+    emails_json TEXT NOT NULL DEFAULT '[]',
+    alias_keys_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dismissed_person_merges (
+    pair_key TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS company_profiles (
+    canonical_id TEXT PRIMARY KEY,
+    preferred_name TEXT NOT NULL DEFAULT '',
+    primary_domain TEXT NOT NULL DEFAULT '',
+    domains_json TEXT NOT NULL DEFAULT '[]',
+    alias_ids_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dismissed_filing_suggestions (
+    meeting_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dismissed_rule_offers (
+    company_key TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dismissed_person_links (
+    company_key TEXT NOT NULL,
+    person_key TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (company_key, person_key)
+);
 "#;
 
 #[cfg(test)]
@@ -2684,6 +3253,8 @@ mod tests {
             active_jsonl_path: None,
             tags: vec!["roadmap".to_string()],
             enhanced_notes_engine: None,
+            calendar_event_id: None,
+            screen_scenes: Vec::new(),
         }
     }
 
@@ -2876,6 +3447,9 @@ mod tests {
             .update(|s| {
                 s.hotkey_trigger = "f14".to_string();
                 s.transcription_language = "de".to_string();
+                // Out of sight while Labs is off, but still the user's choice.
+                s.dictation_indicator_style = "notch".to_string();
+                s.meeting_indicator_style = "notch".to_string();
             })
             .unwrap();
         store1
@@ -2919,6 +3493,10 @@ mod tests {
         assert_eq!(import_stats.smart_links_imported, 1);
         assert_eq!(settings2.snapshot().hotkey_trigger, "f14");
         assert_eq!(settings2.snapshot().transcription_language, "de");
+        assert_eq!(settings2.snapshot().dictation_indicator_style, "bottomPill");
+        settings2.update(|s| s.labs_all_indicators_enabled = true).unwrap();
+        assert_eq!(settings2.snapshot().dictation_indicator_style, "notch");
+        assert_eq!(settings2.snapshot().meeting_indicator_style, "notch");
 
         // Second import is idempotent (all skipped).
         let second = store2

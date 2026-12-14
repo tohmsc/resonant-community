@@ -15,6 +15,7 @@ struct MeetingContinuationSeed: Sendable {
     let priorUserNotes: String
     let priorPostMeetingNotes: String
     let priorBookmarks: [MeetingBookmark]
+    let priorScreenScenes: [MeetingScreenScene]
     let priorTitle: String?
     let priorDetectedApp: String?
     let priorCaptureContext: MeetingCaptureContext?
@@ -42,6 +43,7 @@ struct MeetingContinuationSeed: Sendable {
         priorUserNotes: String,
         priorPostMeetingNotes: String,
         priorBookmarks: [MeetingBookmark],
+        priorScreenScenes: [MeetingScreenScene] = [],
         priorTitle: String?,
         priorDetectedApp: String?,
         priorCaptureContext: MeetingCaptureContext?,
@@ -68,6 +70,7 @@ struct MeetingContinuationSeed: Sendable {
         self.priorUserNotes = priorUserNotes
         self.priorPostMeetingNotes = priorPostMeetingNotes
         self.priorBookmarks = priorBookmarks
+        self.priorScreenScenes = priorScreenScenes
         self.priorTitle = priorTitle
         self.priorDetectedApp = priorDetectedApp
         self.priorCaptureContext = priorCaptureContext
@@ -97,6 +100,7 @@ struct MeetingContinuationSeed: Sendable {
             priorUserNotes: priorUserNotes,
             priorPostMeetingNotes: priorPostMeetingNotes,
             priorBookmarks: priorBookmarks,
+            priorScreenScenes: priorScreenScenes,
             priorTitle: priorTitle,
             priorDetectedApp: priorDetectedApp,
             priorCaptureContext: priorCaptureContext,
@@ -361,6 +365,7 @@ enum MeetingContinuationMatcher {
         let detectedAppName: String?
         let interruptedMeetingID: UUID?
         let lastAutoStoppedMeetingID: UUID?
+        let lastAutoStopWasCleanExit: Bool
         let now: Date
 
         init(
@@ -370,6 +375,7 @@ enum MeetingContinuationMatcher {
             detectedAppName: String? = nil,
             interruptedMeetingID: UUID? = nil,
             lastAutoStoppedMeetingID: UUID? = nil,
+            lastAutoStopWasCleanExit: Bool = false,
             now: Date = Date()
         ) {
             self.calendarEventID = calendarEventID
@@ -378,6 +384,7 @@ enum MeetingContinuationMatcher {
             self.detectedAppName = detectedAppName
             self.interruptedMeetingID = interruptedMeetingID
             self.lastAutoStoppedMeetingID = lastAutoStoppedMeetingID
+            self.lastAutoStopWasCleanExit = lastAutoStopWasCleanExit
             self.now = now
         }
     }
@@ -399,7 +406,8 @@ enum MeetingContinuationMatcher {
         // Tier 1: Calendar event + occurrence match
         if let targetEventID {
             for candidate in eligible {
-                guard let candEventID = trimmedNonEmpty(candidate.calendarEventID),
+                guard !hasConflictingURL(candidate: candidate, targetNormalizedURL: targetNormalizedURL),
+                      let candEventID = trimmedNonEmpty(candidate.calendarEventID),
                       candEventID.caseInsensitiveCompare(targetEventID) == .orderedSame else {
                     continue
                 }
@@ -477,7 +485,8 @@ enum MeetingContinuationMatcher {
                 }
                 let age = target.now.timeIntervalSince(candidate.referenceEnd)
                 if age <= sameAppRejoinWindowSeconds {
-                    let isStrongAutoStopRejoin = targetNormalizedURL == nil
+                    let isStrongAutoStopRejoin = !target.lastAutoStopWasCleanExit
+                        && targetNormalizedURL == nil
                         && candidate.id == target.lastAutoStoppedMeetingID
                         && age <= autoStopStrongRejoinWindowSeconds
                     return Match(

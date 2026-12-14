@@ -166,7 +166,7 @@ export function MeetingPanel({ onClose, onMini, onOpenMcp, onOpenAISettings, flo
   } else if (live?.phase === "error") {
     state = <span className="mp-dim">{isWindowsPlatform() ? "Transcription failed" : "Recording failed"}</span>;
   } else if (live?.phase === "detecting") {
-    state = live.continuingMeetingId && !isWindowsPlatform()
+    state = live.continuingMeetingId
       ? <span className="mp-dim">Rejoined “{live.continuingMeetingTitle ?? title}”</span>
       : <span className="mp-dim">Meeting detected{live.appName ? ` in ${live.appName}` : ""}</span>;
   } else if (focus) {
@@ -218,7 +218,7 @@ export function MeetingPanel({ onClose, onMini, onOpenMcp, onOpenAISettings, flo
                   <button className="btn g" onClick={dismiss} disabled={busy}>Dismiss</button>
                 </>
             : live?.phase === "detecting"
-              ? live.continuingMeetingId && !isWindowsPlatform()
+              ? live.continuingMeetingId
                 ? <>
                     <button className="btn p" onClick={() => continueMeeting(live.continuingMeetingId!)} disabled={busy}><span className="mp-dot" />Continue</button>
                     <button className="btn s" onClick={() => record(undefined, { forceNew: true })} disabled={busy}>Start new</button>
@@ -230,13 +230,13 @@ export function MeetingPanel({ onClose, onMini, onOpenMcp, onOpenAISettings, flo
                     {live.canStartRoomMode && <button className="btn s" onClick={startRoom} disabled={busy} title="In the room: record the microphone only">Mic only</button>}
                     <button className="btn g" onClick={dismiss} disabled={busy}>Not now</button>
                   </>
-            : live?.phase === "saved" && live.savedMeetingId && !isWindowsPlatform()
+            : live?.phase === "saved" && live.savedMeetingId
               ? <>
                   <button className="btn p" onClick={() => continueMeeting(live.savedMeetingId!)} disabled={busy}><span className="mp-dot" />Continue</button>
                   <button className="btn s" onClick={() => record(focus?.id, { forceNew: true })} disabled={busy}>New</button>
                 </>
               : live?.phase !== "processing" && (
-                  focus?.recordedMeetingId && !isWindowsPlatform()
+                  focus?.recordedMeetingId
                     ? <>
                         <button className="btn p" onClick={() => continueMeeting(focus.recordedMeetingId!)} disabled={busy}><span className="mp-dot" />Continue</button>
                         <button className="btn s" onClick={() => record(focus.id, { forceNew: true })} disabled={busy}>Start new</button>
@@ -248,7 +248,7 @@ export function MeetingPanel({ onClose, onMini, onOpenMcp, onOpenAISettings, flo
 
         {actionError && <p className="mp-alert" role="alert">{actionError}</p>}
 
-        {!live && data.recentContinuable && !isWindowsPlatform() && (
+        {!live && data.recentContinuable && (
           <div className="mp-alert mp-continue-bar" role="region" aria-label="Continue recent meeting">
             <span className="ttl">
               {data.recentContinuable.interrupted ? "Interrupted: " : "Recent: "}

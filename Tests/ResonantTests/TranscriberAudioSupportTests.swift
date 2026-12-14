@@ -143,7 +143,7 @@ final class TranscriberAudioSupportTests: XCTestCase {
         XCTAssertEqual(attempts, 1)
     }
 
-    func testFluidRetryPolicyRetriesOneEmptyResult() async throws {
+    func testFluidRetryPolicyReturnsEmptyResultWithoutSecondAttempt() async throws {
         let counter = RetryInvocationCounter()
         let result: String = try await FluidAudioRetryPolicy.retryOnce(
             operation: {
@@ -152,12 +152,29 @@ final class TranscriberAudioSupportTests: XCTestCase {
             },
             retry: {
                 await counter.increment()
-                return "short dictation"
-            },
-            shouldRetryResult: { $0.isEmpty }
+                return "unexpected retry"
+            }
         )
 
-        XCTAssertEqual(result, "short dictation")
+        XCTAssertEqual(result, "")
+        let attempts = await counter.value
+        XCTAssertEqual(attempts, 1)
+    }
+
+    func testFluidRetryPolicyRetriesThrownErrorOnce() async throws {
+        let counter = RetryInvocationCounter()
+        let result: String = try await FluidAudioRetryPolicy.retryOnce(
+            operation: {
+                await counter.increment()
+                throw RetryStubError.expected
+            },
+            retry: {
+                await counter.increment()
+                return "recovered after transient error"
+            }
+        )
+
+        XCTAssertEqual(result, "recovered after transient error")
         let attempts = await counter.value
         XCTAssertEqual(attempts, 2)
     }
@@ -190,19 +207,18 @@ final class TranscriberAudioSupportTests: XCTestCase {
         XCTAssertEqual(attempts, 1)
     }
 
-    func testFluidEmptyResultRetryFailureDoesNotRunThirdAttempt() async {
+    func testFluidThrownErrorRetryFailureDoesNotRunThirdAttempt() async {
         let counter = RetryInvocationCounter()
         do {
             let _: String = try await FluidAudioRetryPolicy.retryOnce(
                 operation: {
                     await counter.increment()
-                    return ""
+                    throw RetryStubError.expected
                 },
                 retry: {
                     await counter.increment()
                     throw RetryStubError.expected
-                },
-                shouldRetryResult: { $0.isEmpty }
+                }
             )
             XCTFail("Expected retry error")
         } catch RetryStubError.expected {

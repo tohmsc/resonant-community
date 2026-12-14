@@ -207,6 +207,11 @@ extension WebUIBridge {
         var meetingWebhookEnabled: Bool = false
         var meetingWebhookURL: String = ""
         var meetingWebhookSecret: String = ""
+        var meetingScreenContextEnabled: Bool = false
+        var meetingScreenContextMode: String = ScreenContextMode.autoShare.rawValue
+        var meetingScreenContextVisualAI: String = ScreenContextVisualAIMode.off.rawValue
+        var meetingScreenContextSaveThumbnails: Bool = true
+        var screenRecordingAuthorized: Bool = false
         var peopleGravatarLookupEnabled: Bool = true
         var selfEmails: [String] = []
         var detectedSelfEmails: [String] = []
@@ -1393,6 +1398,11 @@ extension WebUIBridge {
             meetingWebhookEnabled: settings.meetingWebhookEnabled,
             meetingWebhookURL: settings.meetingWebhookURL,
             meetingWebhookSecret: settings.meetingWebhookSecret,
+            meetingScreenContextEnabled: settings.meetingScreenContextEnabled,
+            meetingScreenContextMode: settings.meetingScreenContextMode,
+            meetingScreenContextVisualAI: settings.meetingScreenContextVisualAI,
+            meetingScreenContextSaveThumbnails: settings.meetingScreenContextSaveThumbnails,
+            screenRecordingAuthorized: MeetingScreenContextObserver.isAuthorized,
             peopleGravatarLookupEnabled: settings.peopleGravatarLookupEnabled,
             selfEmails: selfEmails,
             detectedSelfEmails: detectedSelfEmails,
@@ -1658,6 +1668,14 @@ extension WebUIBridge {
         if let v = patch["meetingWebhookEnabled"] as? Bool { settings.meetingWebhookEnabled = v }
         if let v = patch["meetingWebhookURL"] as? String { settings.meetingWebhookURL = v }
         if let v = patch["meetingWebhookSecret"] as? String { settings.meetingWebhookSecret = v }
+        if let v = patch["meetingScreenContextEnabled"] as? Bool { settings.meetingScreenContextEnabled = v }
+        if let raw = patch["meetingScreenContextMode"] as? String {
+            settings.meetingScreenContextMode = ScreenContextMode.fromWire(raw).rawValue
+        }
+        if let raw = patch["meetingScreenContextVisualAI"] as? String {
+            settings.meetingScreenContextVisualAI = ScreenContextVisualAIMode.fromWire(raw).rawValue
+        }
+        if let v = patch["meetingScreenContextSaveThumbnails"] as? Bool { settings.meetingScreenContextSaveThumbnails = v }
         if let v = patch["peopleGravatarLookupEnabled"] as? Bool { settings.peopleGravatarLookupEnabled = v }
         if let arr = patch["sidebarHiddenShortcuts"] as? [String] {
             settings.sidebarHiddenShortcuts = arr.filter { $0 != "home" }

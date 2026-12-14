@@ -1500,11 +1500,10 @@ fn ends_sentence(gap: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 const EMAIL_TLDS: &[&str] = &[
-    "com", "org", "net", "edu", "gov", "mil", "int", "co", "io", "ai", "app", "dev", "me", "info",
-    "biz", "xyz", "tech", "online", "store", "site", "cloud", "email", "news", "live", "team",
-    "design", "page", "us", "uk", "ca", "au", "de", "fr", "es", "it", "nl", "se", "no", "fi", "dk",
-    "ie", "ch", "at", "be", "pl", "pt", "cz", "eu", "jp", "cn", "in", "br", "mx", "ru", "za", "nz",
-    "kr", "tv", "fm", "gg", "ly", "sh", "so", "to", "cc", "ws", "id",
+    "com", "org", "net", "edu", "gov", "mil", "int", "co", "io", "ai", "info", "biz", "xyz",
+    "tech", "uk", "ca", "au", "de", "fr", "es", "nl", "se", "no", "fi", "dk", "ie", "ch", "pl",
+    "pt", "cz", "eu", "jp", "cn", "br", "mx", "ru", "za", "nz", "kr", "tv", "fm", "gg", "ly",
+    "sh", "cc", "ws",
 ];
 
 const WEB_TLDS: &[&str] = &[
@@ -4648,6 +4647,11 @@ mod tests {
             itn.process_default("send email to asa at growthfarm dot com"),
             "send email to asa@growthfarm.com"
         );
+        // English words must not become fake emails (#217).
+        assert_eq!(itn.process_default("meet me at home"), "meet me at home");
+        assert_eq!(itn.process_default("check in live"), "check in live");
+        assert_eq!(itn.process_default("send it to team"), "send it to team");
+        assert_eq!(itn.process_default("talk at work dot live"), "talk at work dot live");
         assert_eq!(itn.process_default("look at this"), "look at this");
         assert_eq!(itn.process_default("twenty four seven"), "24/7");
         assert_eq!(itn.process_default("two hours"), "2 hours");
