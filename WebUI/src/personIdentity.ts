@@ -9,10 +9,38 @@
 // Undo banner survives navigation (merging away the profile you're viewing
 // remounts the Person screen) and App / Settings can refresh without new props.
 
-import { useSyncExternalStore } from "react";
-import { call, type FeedItem, type HomeSnapshot, type MergePeopleResult, type PersonSummary } from "./bridge";
+import { type FeedItem, type HomeSnapshot, type PersonSummary } from "./bridge";
+import { personKeyVariants, reconcileResolvedSuggestions } from "./identityNotice";
 
-function list(values: string[] | undefined): string[] {
+export {
+  announceIdentityChange,
+  clearIdentityNotice,
+  clearResolvedSuggestions,
+  currentSuggestionResolutionGen,
+  dismissIdentityNotice,
+  expandPersonKeys,
+  getIdentityNoticeRemainingMs,
+  identityNoticeMatchesPerson,
+  keysIntersect,
+  mergePeopleWithUndo,
+  pauseIdentityNoticeTimer,
+  reconcileResolvedSuggestions,
+  resumeIdentityNoticeTimer,
+  runIdentityUndo,
+  subscribeIdentityChanges,
+  unmergeAliasWithUndo,
+  useIdentityNotice,
+  useResolvedSuggestionIds,
+  type IdentityChange,
+  type IdentityNotice,
+  type IdentityNoticeInput,
+  type IdentityNoticeKind,
+  type IdentityNoticeOrigin,
+  type IdentityNoticePhase,
+  type IdentityNoticeSurface,
+} from "./identityNotice";
+
+function list<T>(values: T[] | undefined): T[] {
   return values ? values : [];
 }
 
@@ -41,6 +69,19 @@ export function clearSnapshotMergeSuggestions(snap: HomeSnapshot): HomeSnapshot 
   };
 }
 
+/** Reconciles locally resolved suggestion IDs against a freshly landed HomeSnapshot. */
+export function reconcileSnapshotSuggestions(
+  people: PersonSummary[] | undefined,
+  hiddenPeople: PersonSummary[] | undefined,
+  expectedGen?: number,
+): void {
+  const ids: string[] = [];
+  for (const p of [...list(people), ...list(hiddenPeople)]) {
+    if (p.mergeSuggestion?.id) ids.push(p.mergeSuggestion.id);
+  }
+  reconcileResolvedSuggestions(ids, expectedGen, "person");
+}
+
 /** The identity a meeting participant is listed under (email first, then name). */
 export function participantKey(p: { name: string | null; email: string | null }): string {
   return norm(p.email) || norm(p.name);
@@ -60,18 +101,10 @@ export function meetingHasPerson(item: FeedItem, keys: ReadonlySet<string>): boo
   });
 }
 
-function keyVariants(raw: string | null | undefined): string[] {
-  const k = norm(raw);
-  if (!k) return [];
-  if (k.includes("@") && !k.startsWith("name:")) return [k];
-  const bare = k.startsWith("name:") ? k.slice("name:".length).trim() : k;
-  return bare ? [bare, `name:${bare}`] : [];
-}
-
 /** Merged identities beyond the primary key and non-alias email, deduped, emails first. */
 export function personAliasIdentities(person: Pick<PersonSummary, "key" | "email" | "emails" | "aliasKeys">): string[] {
-  const explicitAliases = new Set(list(person.aliasKeys).flatMap(keyVariants));
-  const primary = new Set(keyVariants(person.key));
+  const explicitAliases = new Set(list(person.aliasKeys).flatMap(personKeyVariants));
+  const primary = new Set(personKeyVariants(person.key));
   const primaryEmail = norm(person.email);
   if (primaryEmail && !explicitAliases.has(primaryEmail)) {
     primary.add(primaryEmail);
@@ -231,148 +264,6 @@ export function resolveCompanyMembers(
     deduped.set(k, prev ? { ...prev, viaLink: prev.viaLink && row.viaLink, count: Math.max(prev.count, row.count) } : row);
   }
   return [...deduped.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
-}
-
-// ── notice store ────────────────────────────────────────────────────────────
-
-export interface IdentityNotice {
-  id: number;
-  label: string;
-  undo?: () => Promise<void>;
-  error?: string | null;
-}
-
-export interface IdentityChange {
-  primaryKey?: string | null;
-  consumedKeys?: string[];
-}
-
-const NOTICE_MS = 10_000;
-let notice: IdentityNotice | null = null;
-let noticeSeq = 0;
-let noticeTimer: ReturnType<typeof setTimeout> | null = null;
-const noticeListeners = new Set<() => void>();
-const changeListeners = new Set<(change: IdentityChange) => void>();
-
-function emitNotice() {
-  for (const fn of noticeListeners) fn();
-}
-
-function armTimer() {
-  if (noticeTimer !== null) clearTimeout(noticeTimer);
-  const id = notice?.id;
-  noticeTimer = setTimeout(() => {
-    if (notice?.id === id) clearIdentityNotice();
-  }, NOTICE_MS);
-}
-
-export function clearIdentityNotice() {
-  if (noticeTimer !== null) clearTimeout(noticeTimer);
-  noticeTimer = null;
-  if (notice === null) return;
-  notice = null;
-  emitNotice();
-}
-
-/** Shows `next` in every mounted banner and tells listeners people changed. */
-export function announceIdentityChange(change: IdentityChange, next: { label: string; undo?: () => Promise<void> } | null) {
-  notice = next ? { id: ++noticeSeq, label: next.label, undo: next.undo, error: null } : null;
-  if (notice) armTimer();
-  emitNotice();
-  for (const fn of changeListeners) fn(change);
-}
-
-function setNoticeError(id: number, error: string) {
-  if (!notice || notice.id !== id) return;
-  notice = { ...notice, error };
-  armTimer();
-  emitNotice();
-}
-
-/** Runs the notice's Undo; failures stay visible in the banner. */
-export async function runIdentityUndo(target: IdentityNotice): Promise<void> {
-  if (!target.undo) return;
-  try {
-    await target.undo();
-  } catch (e) {
-    setNoticeError(target.id, e instanceof Error ? e.message : String(e));
-  }
-}
-
-/** Subscribe to merges, undos and unmerges. Returns the unsubscribe function. */
-export function subscribeIdentityChanges(fn: (change: IdentityChange) => void): () => void {
-  changeListeners.add(fn);
-  return () => {
-    changeListeners.delete(fn);
-  };
-}
-
-function subscribeNotice(fn: () => void) {
-  noticeListeners.add(fn);
-  return () => {
-    noticeListeners.delete(fn);
-  };
-}
-
-export function useIdentityNotice(): IdentityNotice | null {
-  return useSyncExternalStore(subscribeNotice, () => notice, () => null);
-}
-
-// ── actions ─────────────────────────────────────────────────────────────────
-
-function errorMessage(e: unknown, fallback: string): string {
-  if (e instanceof Error && e.message) return e.message;
-  return typeof e === "string" && e ? e : fallback;
-}
-
-/** Merges `sourceKeys` into `primaryKey` and posts an Undo notice. Throws on failure. */
-export async function mergePeopleWithUndo(
-  params: { primaryKey: string; sourceKeys: string[]; rejectedKeys?: string[]; displayName?: string },
-  label: string,
-): Promise<MergePeopleResult> {
-  let result: MergePeopleResult;
-  try {
-    result = await call("org.mergePeople", params);
-  } catch (e) {
-    throw new Error(errorMessage(e, "Couldn’t merge these profiles."), { cause: e });
-  }
-  if (!result.ok) throw new Error("Couldn’t merge these profiles. Try again.");
-  const token = result.undoToken;
-  const undo = token
-    ? async () => {
-        const res = await call("org.undoMergePeople", { undoToken: token });
-        if (!res.ok || res.restored === false) throw new Error("Couldn’t undo the merge. It may have already been undone.");
-        announceIdentityChange({ primaryKey: res.primaryKey }, { label: "Merge undone" });
-      }
-    : undefined;
-  announceIdentityChange({ primaryKey: result.primaryKey, consumedKeys: result.consumedKeys }, { label, undo });
-  return result;
-}
-
-/** Splits `aliasKey` back out of `primaryKey`; Undo merges it back in. Throws on failure. */
-export async function unmergeAliasWithUndo(primaryKey: string, aliasKey: string, name: string): Promise<void> {
-  let res: { ok: boolean; changed?: boolean };
-  try {
-    res = await call("org.unmergePersonAlias", { primaryKey, aliasKey });
-  } catch (e) {
-    throw new Error(errorMessage(e, `Couldn’t unmerge ${aliasKey}.`), { cause: e });
-  }
-  if (!res.ok) throw new Error(`Couldn’t unmerge ${aliasKey}. Try again.`);
-  if (res.changed === false) {
-    announceIdentityChange({ primaryKey }, { label: `${aliasKey} was already separate` });
-    return;
-  }
-  announceIdentityChange(
-    { primaryKey },
-    {
-      label: `Unmerged ${aliasKey} from ${name}`,
-      undo: async () => {
-        const back = await call("org.mergePeople", { primaryKey, sourceKeys: [aliasKey] });
-        if (!back.ok) throw new Error("Couldn’t merge it back. Try again.");
-        announceIdentityChange({ primaryKey: back.primaryKey, consumedKeys: back.consumedKeys }, { label: `Merged ${aliasKey} back` });
-      },
-    },
-  );
 }
 
 // ── formatting ──────────────────────────────────────────────────────────────

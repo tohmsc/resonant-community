@@ -1,7 +1,7 @@
 import Foundation
 
-/// Spoken fraction, currency, and date-ordinal normalization.
-/// Pre-NeMo passes work on word forms ("two thirds", "fifth of january");
+/// Spoken fraction and currency normalization.
+/// Pre-NeMo passes work on word forms ("two thirds");
 /// post-NeMo passes work on the digit forms NeMo leaves behind ("5 grand").
 extension ITNProcessor {
 
@@ -147,84 +147,6 @@ extension ITNProcessor {
         return Self.halfAPercentPattern.stringByReplacingMatches(
             in: text, range: range, withTemplate: "0.5 percent"
         )
-    }
-
-    // MARK: - Date ordinals (pre-NeMo, before ordinal protection)
-
-    private static let dateOrdinalValues: [String: Int] = [
-        "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
-        "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10,
-        "eleventh": 11, "twelfth": 12, "thirteenth": 13, "fourteenth": 14,
-        "fifteenth": 15, "sixteenth": 16, "seventeenth": 17, "eighteenth": 18,
-        "nineteenth": 19, "twentieth": 20, "thirtieth": 30,
-    ]
-
-    private static let dateOrdinalOnesValues: [String: Int] = [
-        "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
-        "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9,
-    ]
-
-    private static let monthNames = [
-        "january", "february", "march", "april", "may", "june", "july",
-        "august", "september", "october", "november", "december",
-    ]
-
-    private static let dateOrdinalOfMonthPattern: NSRegularExpression = {
-        let simple = dateOrdinalValues.keys.sorted { $0.count > $1.count }.joined(separator: "|")
-        let ones = dateOrdinalOnesValues.keys.joined(separator: "|")
-        let compound = "(?:twenty|thirty)[\\s-](?:\(ones))"
-        let months = monthNames.joined(separator: "|")
-        return try! NSRegularExpression(
-            pattern: "\\b(\(compound)|\(simple))\\s+of\\s+(\(months))\\b",
-            options: [.caseInsensitive]
-        )
-    }()
-
-    /// "the fifth of january" → "the 5th of january",
-    /// "twenty third of march" → "23rd of march".
-    /// Complements the existing month-then-ordinal handling ("january fifth").
-    func normalizingDateOrdinals(in text: String) -> String {
-        var result = text
-        let nsText = text as NSString
-        let matches = Self.dateOrdinalOfMonthPattern.matches(
-            in: text, range: NSRange(location: 0, length: nsText.length)
-        ).reversed()
-
-        for match in matches {
-            guard let ordinalRange = Range(match.range(at: 1), in: result) else { continue }
-            let ordinalText = String(result[ordinalRange]).lowercased()
-            guard let day = Self.dateOrdinalDay(from: ordinalText) else { continue }
-            result.replaceSubrange(ordinalRange, with: Self.ordinalNumeral(day))
-        }
-
-        return result
-    }
-
-    private static func dateOrdinalDay(from text: String) -> Int? {
-        if let simple = dateOrdinalValues[text] { return simple }
-        let parts = text.split(whereSeparator: { $0 == " " || $0 == "-" }).map(String.init)
-        guard parts.count == 2,
-              let ones = dateOrdinalOnesValues[parts[1]] else { return nil }
-        switch parts[0] {
-        case "twenty": return 20 + ones
-        case "thirty": return 30 + ones
-        default: return nil
-        }
-    }
-
-    private static func ordinalNumeral(_ value: Int) -> String {
-        let suffix: String
-        switch value % 100 {
-        case 11, 12, 13: suffix = "th"
-        default:
-            switch value % 10 {
-            case 1: suffix = "st"
-            case 2: suffix = "nd"
-            case 3: suffix = "rd"
-            default: suffix = "th"
-            }
-        }
-        return "\(value)\(suffix)"
     }
 
     // MARK: - Currency phrases (post-NeMo)

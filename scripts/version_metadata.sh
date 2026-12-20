@@ -673,3 +673,49 @@ resonant_find_webui_index_in_bundle() {
 
     return 1
 }
+
+RESONANT_CURATED_AUDIO_CUES=(
+    cue_start
+    cue_stop
+    cue_paste
+    cue_error
+    cue_lock
+    cue_command_start
+    cue_memo_start
+    cue_memo_stop
+)
+
+resonant_find_audio_cue_in_bundle() {
+    local bundle_dir="$1"
+    local cue_name="$2"
+    local candidate
+
+    for candidate in \
+        "$bundle_dir/Sounds/${cue_name}.wav" \
+        "$bundle_dir/Contents/Resources/Sounds/${cue_name}.wav"; do
+        if [[ -s "$candidate" ]]; then
+            print -r -- "$candidate"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+resonant_bundle_has_fresh_audio_cues() {
+    local bundle_dir="$1"
+    local source_dir="$2"
+    local cue_name
+    local built_cue
+
+    for cue_name in "${RESONANT_CURATED_AUDIO_CUES[@]}"; do
+        if ! built_cue="$(resonant_find_audio_cue_in_bundle "$bundle_dir" "$cue_name")"; then
+            return 1
+        fi
+        if [[ -n "$source_dir" ]] && ! cmp -s "$source_dir/${cue_name}.wav" "$built_cue"; then
+            return 1
+        fi
+    done
+
+    return 0
+}

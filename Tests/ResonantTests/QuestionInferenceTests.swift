@@ -408,4 +408,127 @@ final class QuestionInferenceTests: XCTestCase {
             "Will Smith stars in the film."
         )
     }
+
+    // MARK: - Bare "do" imperatives vs inverted questions
+
+    func testBareDoImperativesStayStatements() {
+        let imperatives = [
+            "Do that.",
+            "Do this first.",
+            "Do the latest sync.",
+            "Do that for the WKO.",
+            "Do that thing where you help them define their boundaries.",
+            "Do that pass as a design engineer with a subagent for that bit.",
+            "Do the exact same thing for the highlights on slide number 2.",
+            "Do the work.",
+            "Do the same thing when they open the skills page.",
+            "Do both email accounts.",
+            "Do all that stuff.",
+            "Do all of it.",
+            "Do some deep research.",
+            "Do your homework.",
+            "Do our best.",
+            "Do Sam a favor.",
+            "Do not touch that.",
+            "Does it.",
+            "Did it.",
+            "Did that.",
+            "Did it yesterday.",
+            "Did it myself.",
+            "Did it last week.",
+            "Did it quickly.",
+            "Did that yesterday.",
+        ]
+        for imperative in imperatives {
+            XCTAssertEqual(QuestionInference.apply(to: imperative), imperative, imperative)
+            XCTAssertFalse(QuestionInference.isQuestion(imperative), imperative)
+        }
+        XCTAssertEqual(
+            QuestionInference.apply(to: "Do the latest sync", appendWhenUnterminated: true),
+            "Do the latest sync"
+        )
+        XCTAssertEqual(
+            QuestionInference.apply(to: "Are you in the U.S. Do the work."),
+            "Are you in the U.S.? Do the work."
+        )
+    }
+
+    func testDoDoesDidInvertedQuestionsRemainSupported() {
+        let questions: [(String, String)] = [
+            ("Do I need to restart.", "Do I need to restart?"),
+            ("Do you want me to send it.", "Do you want me to send it?"),
+            ("Do we have time.", "Do we have time?"),
+            ("Do they support it.", "Do they support it?"),
+            ("Do you.", "Do you?"),
+            ("Does it work.", "Does it work?"),
+            ("Does that make sense.", "Does that make sense?"),
+            ("Does the build pass.", "Does the build pass?"),
+            ("Did it work.", "Did it work?"),
+            ("Did it actually work.", "Did it actually work?"),
+            ("Did it just crash.", "Did it just crash?"),
+            ("Did it already finish.", "Did it already finish?"),
+            ("Did that help.", "Did that help?"),
+            ("Did the build pass.", "Did the build pass?"),
+        ]
+        for (input, expected) in questions {
+            XCTAssertEqual(QuestionInference.apply(to: input), expected, input)
+        }
+    }
+
+    // MARK: - Trailing "Which ..." relative fragments vs inverted questions
+
+    func testNonRestrictiveWhichRelativeFragmentsStayStatements() {
+        let fragments = [
+            "Which could be a decent ticket.",
+            "Which might be a problem.",
+            "Which is proprietary to them.",
+            "Which is always much easier from the old side.",
+            "Which is essentially AI transformation.",
+            "Which is the right type of booking.",
+            "Which should be automated as a solution.",
+            "Which would become effective blog posts.",
+            "Which can happen as background tasks.",
+            "Which can happen as background tasks or intent related tasks.",
+            "Which is useful, especially for teams or individuals.",
+            "Which is a problem, or at least a risk.",
+            "Which doesn't make sense.",
+            "Which did the trick.",
+            "Which does the job.",
+            "Which does it automatically.",
+            "Which did it yesterday.",
+            "Which did it.",
+            "Which has it built in.",
+            "Which has you covered.",
+            "Which is you.",
+            "It allows organizations to produce their own intelligence. Which is proprietary to them.",
+        ]
+        for fragment in fragments {
+            XCTAssertEqual(QuestionInference.apply(to: fragment), fragment, fragment)
+        }
+    }
+
+    func testInvertedWhichQuestionsRemainSupported() {
+        let questions: [(String, String)] = [
+            ("Which is it.", "Which is it?"),
+            ("Which was it.", "Which was it?"),
+            ("Which isn't it.", "Which isn't it?"),
+            ("Which could it be.", "Which could it be?"),
+            ("Which does it use by default, Wi-Fi or Bluetooth.", "Which does it use by default, Wi-Fi or Bluetooth?"),
+            ("Which does it support.", "Which does it support?"),
+            ("Which did it break.", "Which did it break?"),
+            ("Which is faster, the train or the bus.", "Which is faster, the train or the bus?"),
+            ("Which do you prefer.", "Which do you prefer?"),
+            ("Which did you pick.", "Which did you pick?"),
+            ("Which should we use.", "Which should we use?"),
+            ("Which can they support.", "Which can they support?"),
+            ("Which are you using.", "Which are you using?"),
+            ("Which does he want.", "Which does he want?"),
+            ("Which am I missing.", "Which am I missing?"),
+            ("Which failed.", "Which failed?"),
+            ("Which build did fail.", "Which build did fail?"),
+        ]
+        for (input, expected) in questions {
+            XCTAssertEqual(QuestionInference.apply(to: input), expected, input)
+        }
+    }
 }

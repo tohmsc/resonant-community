@@ -1,48 +1,12 @@
 import Foundation
 
-/// How a learning prompt leaves its surface.
-enum LearningPromptExit: Equatable, Sendable {
-    /// Cut short by something more urgent (a dictation starting): gone at once.
-    case cut
-    /// Taken back or left unanswered: its drop flows back in, nothing more.
-    case recede
-    /// Kept: its drop flows back in and the indicator answers with a pulse.
-    case absorb
-}
-
-/// When each beat of a liquid whisper happens, in seconds from the moment it
-/// comes out of the indicator.
-enum MemoryWhisperTimeline {
-    /// The muted spoken form resolves into the written one.
-    static let morphAt: TimeInterval = 0.4
-    /// A passive whisper flows back into the indicator.
-    static let absorbAt: TimeInterval = WordLearningPrompt.passiveWhisperDuration
-    /// From the start of the absorb to the indicator's pulse.
-    static let pulseDelay: TimeInterval = 0.12
-    /// The pulse a caret-side whisper sets off waits for its drift.
-    static let caretPulseDelay: TimeInterval = 0.2
-    static let pulseDuration: TimeInterval = 0.25
-    /// How long the indicator stays for the absorb and its pulse once the
-    /// whisper itself is gone.
-    static let absorbTail: TimeInterval = 0.66
-
-    /// Waits for the morph beat. False when the wait was cancelled first.
-    static func waitForMorph() async -> Bool {
-        do {
-            try await Task.sleep(for: .seconds(morphAt))
-        } catch {
-            return false
-        }
-        return !Task.isCancelled
-    }
-}
-
-/// One learning prompt as a single quiet row: what the liquid-glass pill,
-/// the glass circle and the caret-side capsule all draw. Monochrome, one
-/// line, no badge, no countdown, no close button.
+/// One learning prompt, said quietly: what the liquid-glass pill, the glass
+/// circle and the caret-side capsule all draw. Monochrome, no badge, no
+/// countdown, no close button.
 struct MemoryWhisper: Equatable, Sendable {
     enum Signal: String, CaseIterable, Sendable {
         case wordLearned
+        case editLearned
         case wordSuggestion
         case formatHabit
         case recipientMatch
@@ -82,10 +46,35 @@ struct MemoryWhisper: Equatable, Sendable {
     let symbol: String?
     /// Always on the row (a question needs its answers).
     let standingActions: [Action]
-    /// Only while the pointer is on the row.
+    /// On the caret capsule and the cards only under the pointer; the liquid
+    /// drop keeps them in sight, quietly, the whole time.
     let hoverActions: [Action]
     /// "Saved" or "Undone", in place of everything else, once answered.
     let status: String?
+    /// Optional app or site scope for edit notifications.
+    let surfaceName: String?
+
+    init(
+        promptID: UUID,
+        signal: Signal,
+        lead: String?,
+        text: String,
+        symbol: String?,
+        standingActions: [Action],
+        hoverActions: [Action],
+        status: String?,
+        surfaceName: String? = nil
+    ) {
+        self.promptID = promptID
+        self.signal = signal
+        self.lead = lead
+        self.text = text
+        self.symbol = symbol
+        self.standingActions = standingActions
+        self.hoverActions = hoverActions
+        self.status = status
+        self.surfaceName = surfaceName
+    }
 
     /// The actions on the row right now.
     func actions(hovered: Bool) -> [Action] {
@@ -149,6 +138,9 @@ extension WordLearningPrompt {
             case .formatHabit:
                 signal = .formatHabit
                 symbol = nil
+            case .editLearned:
+                signal = .editLearned
+                symbol = nil
             case .recipientMatch:
                 signal = .recipientMatch
                 symbol = "bubble.left"
@@ -164,7 +156,8 @@ extension WordLearningPrompt {
                 symbol: note.pair == nil ? symbol : nil,
                 standingActions: [],
                 hoverActions: note.isReversible ? [.undo] : [],
-                status: status
+                status: status,
+                surfaceName: note.surfaceName
             )
         }
     }
@@ -181,15 +174,15 @@ struct MemoryWhisperNoveltyLedger {
     static let habitSpacing: TimeInterval = 60 * 2
     static let maximumEntries = 240
 
-    private let defaults: UserDefaults
-    private let storageKey: String
+    let defaults: UserDefaults
+    let storageKey: String
 
     init(defaults: UserDefaults = AppDefaults.suite, storageKey: String = MemoryWhisperNoveltyLedger.storageKey) {
         self.defaults = defaults
         self.storageKey = storageKey
     }
 
-    private var shownAt: [String: TimeInterval] {
+    var shownAt: [String: TimeInterval] {
         (defaults.dictionary(forKey: storageKey) as? [String: TimeInterval]) ?? [:]
     }
 
@@ -206,7 +199,7 @@ struct MemoryWhisperNoveltyLedger {
         // each name, each habit.
         guard entries[note.noveltyKey] == nil else { return false }
         let spacing: TimeInterval = switch note.signal {
-        case .voiceprint: 0
+        case .voiceprint, .editLearned: 0
         case .recipientMatch: Self.recipientSpacing
         case .formatHabit: Self.habitSpacing
         }

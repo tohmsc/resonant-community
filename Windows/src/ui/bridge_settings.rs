@@ -12,7 +12,7 @@ use crate::app_state::{
 };
 use crate::db::MAX_BACKUP_BYTES;
 use crate::progression::{build_insights_from_store, InsightsTimeRange};
-use crate::settings::set_launch_at_login;
+use crate::settings::{set_launch_at_login, PersistedSettings};
 use crate::ui::bridge::{opt_bool, opt_str, req_str, BridgeError};
 use crate::win32::context::list_running_apps;
 use crate::win32::paste::{copy_to_clipboard, deliver_text, PasteDeliveryMode};
@@ -23,6 +23,7 @@ pub async fn handle(
     surface: Surface,
     method: &str,
     params: &Map<String, Value>,
+    mic_test_epoch: Option<u64>,
 ) -> Result<Value, BridgeError> {
     match method {
         "settings.get" => Ok(serde_json::to_value(state.settings.quick_settings())?),
@@ -65,93 +66,7 @@ pub async fn handle(
                 .get("patch")
                 .filter(|v| v.is_object())
                 .ok_or_else(|| BridgeError::new("Malformed parameters"))?;
-            let prev = state.settings.snapshot();
-            state.settings.apply_settings_patch(patch)?;
-            let next = state.settings.snapshot();
-            if prev.hipaa_mode != next.hipaa_mode {
-                state.analytics.sync_hipaa_mode(next.hipaa_mode);
-            }
-            if prev.analytics_enabled != next.analytics_enabled {
-                state.analytics.set_analytics_enabled(next.analytics_enabled);
-            }
-            let labs_flags = [
-                ("all_indicators", prev.labs_all_indicators_enabled, next.labs_all_indicators_enabled),
-                ("smart_auto_stop", prev.labs_smart_auto_stop_enabled, next.labs_smart_auto_stop_enabled),
-                ("glass_circle", prev.glass_circle_enabled, next.glass_circle_enabled),
-                ("meeting_tags", prev.labs_meeting_tags_enabled, next.labs_meeting_tags_enabled),
-            ];
-            let labs_enabled_telemetry = !prev.extended_telemetry_enabled
-                && next.extended_telemetry_enabled
-                && labs_flags.iter().any(|(_, was, is)| !was && *is)
-                && !patch.get("extendedTelemetryEnabled").is_some_and(Value::is_boolean);
-            if prev.extended_telemetry_enabled != next.extended_telemetry_enabled {
-                let source = if labs_enabled_telemetry {
-                    "labs_auto_enable"
-                } else {
-                    "privacy_settings"
-                };
-                state.analytics.set_extended_telemetry_enabled(
-                    next.extended_telemetry_enabled,
-                    source,
-                );
-            }
-            for (flag, was, is) in labs_flags {
-                if was == is {
-                    continue;
-                }
-                state.analytics.capture(
-                    "labs_feature_flag_changed",
-                    build_props([
-                        ("flag", json!(flag)),
-                        ("enabled", json!(is)),
-                        (
-                            "extended_telemetry_enabled",
-                            json!(next.effective_extended_telemetry_enabled()),
-                        ),
-                        ("auto_enabled_extended_telemetry", json!(labs_enabled_telemetry && is)),
-                    ]),
-                );
-            }
-            if prev.beta_updates != next.beta_updates {
-                state.analytics.set_beta_tester(next.beta_updates);
-            }
-            if prev.launch_at_login != next.launch_at_login {
-                let exe = std::env::current_exe().ok();
-                let _ = set_launch_at_login(next.launch_at_login, exe.as_deref());
-            }
-            if prev.show_in_dock != next.show_in_dock {
-                state.emit_host(HostEvent::SetSkipTaskbar(!next.show_in_dock));
-            }
-            if prev.labs_all_indicators_enabled != next.labs_all_indicators_enabled
-                || prev.dictation_indicator_style != next.dictation_indicator_style
-                || prev.bottom_pill_layout != next.bottom_pill_layout
-                || prev.bottom_pill_position_x != next.bottom_pill_position_x
-                || prev.bottom_pill_position_y != next.bottom_pill_position_y
-                || prev.glass_circle_enabled != next.glass_circle_enabled
-                || prev.glass_circle_hide_when_idle != next.glass_circle_hide_when_idle
-                || prev.glass_circle_position_x != next.glass_circle_position_x
-                || prev.glass_circle_position_y != next.glass_circle_position_y
-                || prev.glass_orb_size != next.glass_orb_size
-                || prev.glass_orb_tint != next.glass_orb_tint
-                || (prev.glass_orb_opacity - next.glass_orb_opacity).abs() > 1e-6
-                || (prev.glass_orb_position_x - next.glass_orb_position_x).abs() > 1e-6
-                || (prev.glass_orb_position_y - next.glass_orb_position_y).abs() > 1e-6
-                || prev.notch_hidden != next.notch_hidden
-                || prev.notch_idle_visible != next.notch_idle_visible
-                || (prev.dictation_orb_hue - next.dictation_orb_hue).abs() > 1e-6
-                || prev.meeting_indicator_style != next.meeting_indicator_style
-                || prev.pinned_display_id != next.pinned_display_id
-                || prev.microphone_selection != next.microphone_selection
-                || prev.input_device_uid != next.input_device_uid
-                || prev.follow_system_microphone != next.follow_system_microphone
-                || prev.transcription_language != next.transcription_language
-                || prev.primed_languages != next.primed_languages
-            {
-                state.emit_host(HostEvent::RefreshIndicator);
-                state.emit_host(HostEvent::RefreshTrayMenu);
-            }
-            state.sync_hotkey_config();
-            state.sync_local_api_server();
+            let (prev, next) = apply_settings_patch_sync(&state, patch)?;
             if prev.hipaa_mode != next.hipaa_mode {
                 state.sync_remote_mcp();
                 let val = state.remote_mcp_status_value_async().await;
@@ -236,6 +151,7 @@ pub async fn handle(
             if !matches!(
                 mode.as_str(),
                 "local"
+                    | "lan"
                     | "cloudflare_quick"
                     | "cloudflare_named"
                     | "tailscale_funnel"
@@ -658,13 +574,20 @@ pub async fn handle(
             Ok(serde_json::to_value(state.full_settings_dto())?)
         }
         "mic.testStart" => {
-            state
-                .start_mic_test()
-                .map_err(|e| BridgeError::new(e.to_string()))?;
+            if let Some(ep) = mic_test_epoch {
+                state.start_mic_test_with_epoch(ep)
+            } else {
+                state.start_mic_test()
+            }
+            .map_err(|e| BridgeError::new(e.to_string()))?;
             Ok(json!({ "ok": true }))
         }
         "mic.testStop" => {
-            state.stop_mic_test();
+            if let Some(ep) = mic_test_epoch {
+                state.stop_mic_test_with_epoch(ep);
+            } else {
+                state.stop_mic_test();
+            }
             Ok(json!({ "ok": true }))
         }
 
@@ -739,11 +662,7 @@ pub async fn handle(
         "privacy.excludedApps" => Ok(privacy_excluded_apps_json(&state)),
         "privacy.addExcludedApp" => {
             let bid = req_str(params, "bundleId")?;
-            state.settings.update(|s| {
-                if !s.ambient_excluded_bundle_ids.iter().any(|x| x.eq_ignore_ascii_case(&bid)) {
-                    s.ambient_excluded_bundle_ids.push(bid);
-                }
-            })?;
+            state.add_excluded_app_serialized(bid)?;
             Ok(privacy_excluded_apps_json(&state))
         }
         "privacy.removeExcludedApp" => {
@@ -1122,7 +1041,8 @@ fn mcp_status_json(state: &AppState) -> Value {
         "[mcp_servers.resonant]\ncommand = \"{}\"\nargs = [\"--mcp\"]\n",
         exe_path.replace('\\', "\\\\")
     );
-    let claude_cli_command = format!("claude mcp add resonant -- \"{exe_path}\" --mcp");
+    // Quoted because npm's PowerShell shims swallow a bare `--`.
+    let claude_cli_command = format!("claude mcp add resonant \"--\" \"{exe_path}\" --mcp");
 
     json!({
         "enabled": enabled,
@@ -1198,6 +1118,201 @@ async fn run_memory_rpc(state: Arc<AppState>, method: &str) -> Result<Value, Bri
     .map_err(|e| BridgeError::new(e.to_string()))?
     .map_err(|e| BridgeError::new(e.to_string()))?;
     Ok(serde_json::to_value(dto)?)
+}
+
+/// Applies a JSON settings patch and runs synchronous side-effects (telemetry,
+/// Labs auto-enable analytics, audio cues, tray/indicator refresh, hotkey/API sync).
+pub fn apply_settings_patch_sync(
+    state: &Arc<AppState>,
+    patch: &Value,
+) -> Result<(PersistedSettings, PersistedSettings), BridgeError> {
+    let (prev, next) = state.apply_settings_patch_serialized(patch)?;
+    if prev.hipaa_mode != next.hipaa_mode {
+        state.analytics.sync_hipaa_mode(next.hipaa_mode);
+    }
+    if prev.analytics_enabled != next.analytics_enabled {
+        state.analytics.set_analytics_enabled(next.analytics_enabled);
+    }
+    let labs_flags = [
+        ("all_indicators", prev.labs_all_indicators_enabled, next.labs_all_indicators_enabled),
+        ("smart_auto_stop", prev.labs_smart_auto_stop_enabled, next.labs_smart_auto_stop_enabled),
+        ("glass_circle", prev.glass_circle_enabled, next.glass_circle_enabled),
+        ("meeting_tags", prev.labs_meeting_tags_enabled, next.labs_meeting_tags_enabled),
+    ];
+    let labs_enabled_telemetry = !prev.extended_telemetry_enabled
+        && next.extended_telemetry_enabled
+        && labs_flags.iter().any(|(_, was, is)| !was && *is)
+        && !patch
+            .get("extendedTelemetryEnabled")
+            .is_some_and(Value::is_boolean);
+    if prev.extended_telemetry_enabled != next.extended_telemetry_enabled {
+        let source = if labs_enabled_telemetry {
+            "labs_auto_enable"
+        } else {
+            "privacy_settings"
+        };
+        state
+            .analytics
+            .set_extended_telemetry_enabled(next.extended_telemetry_enabled, source);
+    }
+    for (flag, was, is) in labs_flags {
+        if was == is {
+            continue;
+        }
+        state.analytics.capture(
+            "labs_feature_flag_changed",
+            build_props([
+                ("flag", json!(flag)),
+                ("enabled", json!(is)),
+                (
+                    "extended_telemetry_enabled",
+                    json!(next.effective_extended_telemetry_enabled()),
+                ),
+                (
+                    "auto_enabled_extended_telemetry",
+                    json!(labs_enabled_telemetry && is),
+                ),
+            ]),
+        );
+    }
+    if prev.beta_updates != next.beta_updates {
+        state.analytics.set_beta_tester(next.beta_updates);
+    }
+    if prev.sounds_enabled != next.sounds_enabled
+        || (prev.sounds_volume - next.sounds_volume).abs() > 1e-6
+    {
+        state
+            .audio_cues
+            .set_enabled_and_volume(next.sounds_enabled, next.sounds_volume as f32);
+        if next.sounds_enabled
+            && next.sounds_volume > 0.001
+            && (!prev.sounds_enabled || prev.sounds_volume <= 0.001)
+        {
+            state.audio_cues.prewarm();
+        }
+    }
+    if prev.launch_at_login != next.launch_at_login {
+        let exe = std::env::current_exe().ok();
+        let _ = set_launch_at_login(next.launch_at_login, exe.as_deref());
+    }
+    if prev.show_in_dock != next.show_in_dock {
+        state.emit_host(HostEvent::SetSkipTaskbar(!next.show_in_dock));
+    }
+    if prev.labs_all_indicators_enabled != next.labs_all_indicators_enabled
+        || prev.dictation_indicator_style != next.dictation_indicator_style
+        || prev.bottom_pill_layout != next.bottom_pill_layout
+        || prev.bottom_pill_position_x != next.bottom_pill_position_x
+        || prev.bottom_pill_position_y != next.bottom_pill_position_y
+        || prev.glass_circle_enabled != next.glass_circle_enabled
+        || prev.glass_circle_hide_when_idle != next.glass_circle_hide_when_idle
+        || prev.glass_circle_position_pinned != next.glass_circle_position_pinned
+        || prev.glass_circle_position_x != next.glass_circle_position_x
+        || prev.glass_circle_position_y != next.glass_circle_position_y
+        || prev.glass_orb_size != next.glass_orb_size
+        || prev.glass_orb_tint != next.glass_orb_tint
+        || (prev.glass_orb_opacity - next.glass_orb_opacity).abs() > 1e-6
+        || (prev.glass_orb_position_x - next.glass_orb_position_x).abs() > 1e-6
+        || (prev.glass_orb_position_y - next.glass_orb_position_y).abs() > 1e-6
+        || prev.notch_hidden != next.notch_hidden
+        || prev.notch_idle_visible != next.notch_idle_visible
+        || (prev.dictation_orb_hue - next.dictation_orb_hue).abs() > 1e-6
+        || prev.meeting_indicator_style != next.meeting_indicator_style
+        || prev.pinned_display_id != next.pinned_display_id
+        || prev.microphone_selection != next.microphone_selection
+        || prev.input_device_uid != next.input_device_uid
+        || prev.follow_system_microphone != next.follow_system_microphone
+        || prev.transcription_language != next.transcription_language
+        || prev.primed_languages != next.primed_languages
+    {
+        state.emit_host(HostEvent::RefreshIndicator);
+        state.emit_host(HostEvent::RefreshTrayMenu);
+    }
+    if (prev.meeting_recording_enabled && !next.meeting_recording_enabled)
+        || (prev.meeting_auto_start_enabled && !next.meeting_auto_start_enabled)
+    {
+        state.cancel_in_flight_auto_start_for_disabled_settings();
+    }
+    if (prev.meeting_recording_enabled && !next.meeting_recording_enabled)
+        || (prev.meeting_join_prompt_enabled && !next.meeting_join_prompt_enabled)
+    {
+        state.teardown_detect_prompt_if_open();
+    }
+    state.sync_hotkey_config();
+    state.sync_local_api_server();
+    Ok((prev, next))
+}
+
+fn push_settings_changed_and_refresh_indicator(state: &Arc<AppState>) {
+    if let Ok(dto) = serde_json::to_value(state.full_settings_dto()) {
+        state.push("settings.changed", dto);
+    }
+    state.refresh_active_indicator();
+}
+
+/// Switches dictation indicator to Glass Circle from the tray menu, matching Mac `AppDelegate`:
+/// sets `bottomPill` + `glass` layout + `glassCircleEnabled`, or opens Settings > Indicator at
+/// `#sec-glass-form` without mutating settings when enabling it would auto-enable Extended telemetry.
+pub fn select_glass_circle_from_tray(state: &Arc<AppState>) -> bool {
+    let s = state.settings.snapshot();
+    if s.is_glass_circle_active() {
+        return false;
+    }
+    if s.glass_circle_activation_requires_telemetry_disclosure() {
+        state.emit_host(HostEvent::ShowMain {
+            route: Some(json!({
+                "screen": "settings",
+                "section": "indicators",
+                "anchor": "sec-glass-form",
+            })),
+        });
+        return false;
+    }
+    let patch = json!({
+        "dictationIndicatorStyle": "bottomPill",
+        "bottomPillLayout": "glass",
+        "glassCircleEnabled": true,
+    });
+    if apply_settings_patch_sync(state, &patch).is_ok() {
+        push_settings_changed_and_refresh_indicator(state);
+        true
+    } else {
+        false
+    }
+}
+
+/// Switches from Glass Circle back to Glass Pill from the tray menu.
+pub fn select_glass_pill_from_tray(state: &Arc<AppState>) {
+    if !state.settings.snapshot().glass_circle_enabled {
+        return;
+    }
+    if apply_settings_patch_sync(state, &json!({ "glassCircleEnabled": false })).is_ok() {
+        push_settings_changed_and_refresh_indicator(state);
+    }
+}
+
+/// Selects a dictation indicator style from the tray menu, disabling Glass Circle when
+/// `bottomPill` is picked so the pill form takes precedence cleanly.
+pub fn select_indicator_style_from_tray(state: &Arc<AppState>, style: &str) {
+    let s = state.settings.snapshot();
+    let patch = if style == "bottomPill" && s.glass_circle_enabled {
+        json!({
+            "dictationIndicatorStyle": style,
+            "glassCircleEnabled": false,
+        })
+    } else {
+        json!({ "dictationIndicatorStyle": style })
+    };
+    if apply_settings_patch_sync(state, &patch).is_ok() {
+        push_settings_changed_and_refresh_indicator(state);
+    }
+}
+
+/// Toggles `glassCirclePositionPinned` from the tray menu.
+pub fn toggle_glass_circle_position_pinned_from_tray(state: &Arc<AppState>) {
+    let next_pinned = !state.settings.snapshot().glass_circle_position_pinned;
+    if apply_settings_patch_sync(state, &json!({ "glassCirclePositionPinned": next_pinned })).is_ok() {
+        push_settings_changed_and_refresh_indicator(state);
+    }
 }
 
 #[cfg(test)]
@@ -1324,9 +1439,9 @@ mod tests {
         let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
         let epoch = state.begin_auth_attempt(Some(tx));
 
-        let pw_res = handle(Arc::clone(&state), Surface::Auth, "auth.password", &Map::new()).await;
+        let pw_res = handle(Arc::clone(&state), Surface::Auth, "auth.password", &Map::new(), None).await;
         assert!(pw_res.is_err());
-        let vc_res = handle(Arc::clone(&state), Surface::Auth, "auth.verifyCode", &Map::new()).await;
+        let vc_res = handle(Arc::clone(&state), Surface::Auth, "auth.verifyCode", &Map::new(), None).await;
         assert!(vc_res.is_err());
 
         let lc = state.auth_lifecycle.lock().unwrap();
@@ -1356,8 +1471,8 @@ mod tests {
                 Arc::clone(&state),
                 Surface::Onboarding,
                 "onboarding.selectMic",
-                &params(json!({ "selection": selection })),
-            )
+                &params(json!({ "selection": selection })), None,
+)
             .await
             .unwrap();
             assert_eq!(snap["selectedMic"], selection, "selection {selection} must round-trip");
@@ -1371,8 +1486,8 @@ mod tests {
             Arc::clone(&state),
             Surface::Onboarding,
             "onboarding.setStep",
-            &params(json!({ "step": "practice" })),
-        )
+            &params(json!({ "step": "practice" })), None,
+)
         .await
         .unwrap();
         assert_eq!(snap["step"], "practice");
@@ -1392,7 +1507,7 @@ mod tests {
         assert_eq!(snap.skip_reason.as_deref(), Some("attempt_failed"));
         assert!(!snap.last_failure_was_microphone_start);
 
-        let snap = handle(Arc::clone(&state), Surface::Onboarding, "onboarding.skipPractice", &Map::new())
+        let snap = handle(Arc::clone(&state), Surface::Onboarding, "onboarding.skipPractice", &Map::new(), None)
             .await
             .unwrap();
         assert_eq!(snap["practiceOutcome"], "skipped");
@@ -1409,8 +1524,8 @@ mod tests {
             Arc::clone(&state),
             Surface::Onboarding,
             "onboarding.setStep",
-            &params(json!({ "step": "bogus" })),
-        )
+            &params(json!({ "step": "bogus" })), None,
+)
         .await;
         assert!(res.is_err());
     }
@@ -1429,7 +1544,7 @@ mod tests {
             onb.skip_delay_elapsed = true;
         }
         let gen_before = state.onboarding.lock().unwrap().practice_timer_generation;
-        handle(Arc::clone(&state), Surface::Main, "onboarding.reopen", &params(json!({ "step": "welcome" })))
+        handle(Arc::clone(&state), Surface::Main, "onboarding.reopen", &params(json!({ "step": "welcome" })), None)
             .await
             .unwrap();
         let onb = state.onboarding.lock().unwrap().clone();
@@ -1517,8 +1632,8 @@ mod tests {
             Arc::clone(&state),
             Surface::Onboarding,
             "onboarding.setStep",
-            &params(json!({ "step": "practice" })),
-        )
+            &params(json!({ "step": "practice" })), None,
+)
         .await
         .unwrap();
         assert_eq!(snap["practiceOutcome"], "already_activated");
@@ -1530,7 +1645,7 @@ mod tests {
     async fn onboarding_finish_defaults_agent_access_and_completes() {
         let (_tmp, state) = onboarding_state().await;
         assert!(state.onboarding_snapshot_dto().agent_access_enabled, "first run starts with the switch on");
-        let res = handle(Arc::clone(&state), Surface::Onboarding, "onboarding.finish", &params(json!({ "enableAgentAccess": false })))
+        let res = handle(Arc::clone(&state), Surface::Onboarding, "onboarding.finish", &params(json!({ "enableAgentAccess": false })), None)
             .await
             .unwrap();
         assert_eq!(res["ok"], true);
@@ -1538,9 +1653,73 @@ mod tests {
         assert!(s.onboarding_completed);
         assert_eq!(s.onboarding_resume_step, "done");
         // Reopening starts the switch from what the user chose.
-        handle(Arc::clone(&state), Surface::Main, "onboarding.reopen", &Map::new()).await.unwrap();
+        handle(Arc::clone(&state), Surface::Main, "onboarding.reopen", &Map::new(), None).await.unwrap();
         let s = state.settings.snapshot();
         let expected = s.agent_access_enabled || s.mcp_server_enabled || s.local_api_enabled;
         assert_eq!(state.onboarding_snapshot_dto().agent_access_enabled, expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tray_circle_selection_discloses_telemetry_or_enables_and_resets_via_shared_pipeline() {
+        let (_tmp, state) = onboarding_state().await;
+        let host_events = Arc::new(std::sync::Mutex::new(Vec::<HostEvent>::new()));
+        let host_log = Arc::clone(&host_events);
+        state.set_host_sink(Some(Arc::new(move |ev| {
+            host_log.lock().unwrap().push(ev);
+        })));
+
+        // Analytics enabled, extended telemetry off -> disclosure required: no mutation, opens #sec-glass-form.
+        state
+            .settings
+            .update(|s| {
+                s.analytics_enabled = true;
+                s.hipaa_mode = false;
+                s.extended_telemetry_enabled = false;
+                s.glass_circle_enabled = false;
+            })
+            .unwrap();
+        assert!(!select_glass_circle_from_tray(&state));
+        assert!(!state.settings.snapshot().glass_circle_enabled);
+        let opened_anchor = host_events.lock().unwrap().iter().any(|ev| match ev {
+            HostEvent::ShowMain { route: Some(r) } => {
+                r["section"] == "indicators" && r["anchor"] == "sec-glass-form"
+            }
+            _ => false,
+        });
+        assert!(opened_anchor, "expected ShowMain to sec-glass-form");
+
+        // When extended telemetry is already on, tray activates Circle -> bottomPill + glass + circle.
+        state
+            .settings
+            .update(|s| {
+                s.extended_telemetry_enabled = true;
+                s.labs_all_indicators_enabled = true;
+                s.dictation_indicator_style = "glassOrb".to_string();
+            })
+            .unwrap();
+        assert!(select_glass_circle_from_tray(&state));
+        let s = state.settings.snapshot();
+        assert!(s.is_glass_circle_active());
+        assert_eq!(s.dictation_indicator_style, "bottomPill");
+        assert_eq!(s.bottom_pill_layout, "glass");
+
+        // Pin position toggle & Selecting Bottom Pill disables Glass Circle.
+        toggle_glass_circle_position_pinned_from_tray(&state);
+        assert!(state.settings.snapshot().glass_circle_position_pinned);
+        select_indicator_style_from_tray(&state, "bottomPill");
+        let after_pill = state.settings.snapshot();
+        assert!(!after_pill.glass_circle_enabled);
+        assert_eq!(after_pill.dictation_indicator_style, "bottomPill");
+
+        // Glass pill toggle turns off circle when enabled via glass-only mode.
+        state
+            .settings
+            .update(|s| {
+                s.labs_all_indicators_enabled = false;
+                s.glass_circle_enabled = true;
+            })
+            .unwrap();
+        select_glass_pill_from_tray(&state);
+        assert!(!state.settings.snapshot().glass_circle_enabled);
     }
 }

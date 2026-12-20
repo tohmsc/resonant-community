@@ -25,6 +25,10 @@ final class SystemOutputAudioController {
     private var duckingGeneration = 0
     private var duckingInFlight = false
     private var duckingRequested = false
+    private var pendingDuckTask: Task<Void, Never>?
+    private var activeDuckWorkCount = 0
+    private var pendingRestoreWorkCount = 0
+    private var pendingRestoreCallbacks: [@MainActor @Sendable () -> Void] = []
 
     init() {
         self.defaultOutputDeviceIDProvider = Self.defaultOutputDeviceID
@@ -42,13 +46,38 @@ final class SystemOutputAudioController {
         self.setVolume = setVolume
     }
 
-    func beginDuckingIfNeeded(enabled: Bool) {
+    func beginDuckingIfNeeded(enabled: Bool, delay: Duration = .zero) {
         guard enabled else { return }
         duckingRequested = true
+        flushPendingRestoreCallbacks()
         guard attenuatedState == nil, !duckingInFlight else { return }
+        pendingDuckTask?.cancel()
+        pendingDuckTask = nil
         duckingGeneration += 1
-        duckingInFlight = true
         let generation = duckingGeneration
+        if delay > .zero {
+            pendingDuckTask = Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(for: delay)
+                } catch {
+                    return
+                }
+                guard let self,
+                      self.duckingRequested,
+                      self.duckingGeneration == generation,
+                      self.attenuatedState == nil,
+                      !self.duckingInFlight else { return }
+                self.pendingDuckTask = nil
+                self.startDuckingWork(generation: generation)
+            }
+            return
+        }
+        startDuckingWork(generation: generation)
+    }
+
+    private func startDuckingWork(generation: Int) {
+        duckingInFlight = true
+        activeDuckWorkCount += 1
         let defaultOutputDeviceIDProvider = self.defaultOutputDeviceIDProvider
         let getVolume = self.getVolume
         let setVolume = self.setVolume
@@ -88,16 +117,27 @@ final class SystemOutputAudioController {
         }
     }
 
-    func endDuckingIfNeeded() {
+    func endDuckingIfNeeded(onRestored: (@MainActor @Sendable () -> Void)? = nil) {
         duckingRequested = false
         duckingGeneration += 1
         duckingInFlight = false
-        guard let attenuatedState else { return }
-        self.attenuatedState = nil
-        let setVolume = self.setVolume
-        workQueue.async {
-            _ = setVolume(attenuatedState.deviceID, attenuatedState.originalVolume)
+        pendingDuckTask?.cancel()
+        pendingDuckTask = nil
+        if let onRestored {
+            pendingRestoreCallbacks.append(onRestored)
         }
+        guard let attenuatedState else {
+            if activeDuckWorkCount == 0 && pendingRestoreWorkCount == 0 {
+                flushPendingRestoreCallbacks()
+            }
+            return
+        }
+        self.attenuatedState = nil
+        restoreVolume(
+            deviceID: attenuatedState.deviceID,
+            volume: attenuatedState.originalVolume,
+            setVolume: self.setVolume
+        )
     }
 
     private func finishAppliedDuckingAttempt(
@@ -106,7 +146,10 @@ final class SystemOutputAudioController {
         originalVolume: Float32,
         setVolume: @escaping (AudioDeviceID, Float32) -> Bool
     ) {
-        finishDuckingAttempt(generation: generation)
+        activeDuckWorkCount = max(0, activeDuckWorkCount - 1)
+        if duckingGeneration == generation {
+            duckingInFlight = false
+        }
 
         guard duckingRequested else {
             restoreVolume(deviceID: deviceID, volume: originalVolume, setVolume: setVolume)
@@ -141,8 +184,12 @@ final class SystemOutputAudioController {
     }
 
     private func finishDuckingAttempt(generation: Int) {
+        activeDuckWorkCount = max(0, activeDuckWorkCount - 1)
         if duckingGeneration == generation {
             duckingInFlight = false
+        }
+        if activeDuckWorkCount == 0 && pendingRestoreWorkCount == 0 && !duckingRequested {
+            flushPendingRestoreCallbacks()
         }
     }
 
@@ -151,8 +198,28 @@ final class SystemOutputAudioController {
         volume: Float32,
         setVolume: @escaping (AudioDeviceID, Float32) -> Bool
     ) {
+        pendingRestoreWorkCount += 1
         workQueue.async {
             _ = setVolume(deviceID, volume)
+            Task { @MainActor in
+                self.finishRestoreWork()
+            }
+        }
+    }
+
+    private func finishRestoreWork() {
+        pendingRestoreWorkCount = max(0, pendingRestoreWorkCount - 1)
+        if activeDuckWorkCount == 0 && pendingRestoreWorkCount == 0 && !duckingRequested {
+            flushPendingRestoreCallbacks()
+        }
+    }
+
+    private func flushPendingRestoreCallbacks() {
+        guard !pendingRestoreCallbacks.isEmpty else { return }
+        let callbacks = pendingRestoreCallbacks
+        pendingRestoreCallbacks.removeAll()
+        for callback in callbacks {
+            callback()
         }
     }
 

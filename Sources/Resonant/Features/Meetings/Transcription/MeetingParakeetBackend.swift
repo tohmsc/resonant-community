@@ -17,6 +17,7 @@ final class MeetingParakeetBackend: MeetingTranscriptionBackend, @unchecked Send
     }
     private let store: MeetingSharedModelStore
     private var asrManager: AsrManager?
+    private var cachedDecoderLayerCount = 2
     private var holding = false
 
     init(
@@ -38,6 +39,7 @@ final class MeetingParakeetBackend: MeetingTranscriptionBackend, @unchecked Send
         do {
             let asr = AsrManager(config: .default)
             try await asr.loadModels(models)
+            self.cachedDecoderLayerCount = await asr.decoderLayerCount
             self.asrManager = asr
             self.holding = true
         } catch {
@@ -63,7 +65,7 @@ final class MeetingParakeetBackend: MeetingTranscriptionBackend, @unchecked Send
             throw MeetingTranscriptionBackendError.notPrepared
         }
         let prepared = try TranscriberAudioSupport.preparedInput(samples)
-        var decoderState = TdtDecoderState.make(decoderLayers: await asrManager.decoderLayerCount)
+        var decoderState = TdtDecoderState.make(decoderLayers: cachedDecoderLayerCount)
         let language = FluidAudioLanguageHint.map(locale.language.languageCode?.identifier)
         let result = try await asrManager.transcribe(
             prepared.preparedSamples,

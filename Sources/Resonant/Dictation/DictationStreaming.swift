@@ -7,11 +7,35 @@ import os
 protocol DictationStreamingDecoder: Sendable {
     func append(_ samples: [Float]) async throws -> String
     func finish() async throws -> DetailedTranscription
+    func finish(remainingSamples: [Float]) async throws -> DetailedTranscription
     func cancel() async
+    func prepareForFinish() async
+    func setRollingPreviewEnabled(_ enabled: Bool)
+}
+
+extension DictationStreamingDecoder {
+    func prepareForFinish() async {}
+    func setRollingPreviewEnabled(_ enabled: Bool) {}
+
+    func finish(remainingSamples: [Float]) async throws -> DetailedTranscription {
+        var offset = 0
+        while offset < remainingSamples.count {
+            try Task.checkCancellation()
+            let end = min(offset + 8_960, remainingSamples.count)
+            _ = try await append(Array(remainingSamples[offset..<end]))
+            offset = end
+        }
+        return try await finish()
+    }
 }
 
 protocol StreamingDictationTranscriber: Transcriber {
+    var supportsSpeculativeStreaming: Bool { get }
     func makeDictationStream(language: String?) async throws -> any DictationStreamingDecoder
+}
+
+extension StreamingDictationTranscriber {
+    var supportsSpeculativeStreaming: Bool { true }
 }
 
 /// The recorder's canonical PCM tap feeds this bounded queue. A slow decoder
@@ -23,33 +47,75 @@ final class DictationStreamingAudioBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private let capacity: Int
     private var samples: [Float] = []
+    private var readOffset = 0
     private var enabled = false
     private var sealed = false
     private var overflow = false
     private var firstUptime: TimeInterval?
+    private var waiters: [UUID: (keepingTail: Int, continuation: CheckedContinuation<Void, Never>)] = [:]
     init(capacity: Int = DictationStreamingAudioBuffer.defaultCapacity) { self.capacity = capacity }
 
     var isEnabled: Bool { lock.withLock { enabled && !sealed && !overflow } }
     var firstAudioUptime: TimeInterval? { lock.withLock { firstUptime } }
     var isValid: Bool { lock.withLock { enabled && !overflow } }
     var isSealed: Bool { lock.withLock { sealed } }
+    var unreadSampleCount: Int { lock.withLock { samples.count - readOffset } }
 
-    func begin() {
-        lock.withLock {
-            guard !enabled else { return }
-            samples = []; samples.reserveCapacity(capacity)
-            enabled = true; sealed = false; overflow = false; firstUptime = nil
+    private static func drainAllWaiters(
+        _ waiters: inout [UUID: (keepingTail: Int, continuation: CheckedContinuation<Void, Never>)]
+    ) -> [CheckedContinuation<Void, Never>] {
+        guard !waiters.isEmpty else { return [] }
+        let continuations = waiters.values.map(\.continuation)
+        waiters.removeAll()
+        return continuations
+    }
+
+    private static func drainReadyWaiters(
+        _ waiters: inout [UUID: (keepingTail: Int, continuation: CheckedContinuation<Void, Never>)],
+        availableSamples: Int
+    ) -> [CheckedContinuation<Void, Never>] {
+        guard !waiters.isEmpty else { return [] }
+        var continuations: [CheckedContinuation<Void, Never>] = []
+        for (id, entry) in waiters where availableSamples > entry.keepingTail {
+            waiters.removeValue(forKey: id)
+            continuations.append(entry.continuation)
+        }
+        return continuations
+    }
+
+    private static func resumeWaiters(_ continuations: [CheckedContinuation<Void, Never>]) {
+        for continuation in continuations {
+            continuation.resume()
         }
     }
+
+    func begin() {
+        let pending = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            guard !enabled else { return [] }
+            samples = []; samples.reserveCapacity(capacity)
+            readOffset = 0
+            enabled = true; sealed = false; overflow = false; firstUptime = nil
+            return Self.drainAllWaiters(&waiters)
+        }
+        Self.resumeWaiters(pending)
+    }
     func append(_ chunk: [Float], uptime: TimeInterval) {
-        lock.withLock {
-            guard enabled, !sealed, !overflow else { return }
-            guard samples.count + chunk.count <= capacity else {
-                overflow = true; samples = []; return
+        let readyWaiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            guard enabled, !sealed, !overflow else { return [] }
+            let unreadCount = samples.count - readOffset
+            guard unreadCount + chunk.count <= capacity else {
+                overflow = true; samples = []; readOffset = 0
+                return Self.drainAllWaiters(&waiters)
+            }
+            if readOffset > 0 && samples.count + chunk.count > capacity {
+                samples.removeFirst(readOffset)
+                readOffset = 0
             }
             if !chunk.isEmpty { firstUptime = firstUptime ?? uptime }
             samples.append(contentsOf: chunk)
+            return Self.drainReadyWaiters(&waiters, availableSamples: samples.count - readOffset)
         }
+        Self.resumeWaiters(readyWaiters)
     }
     /// Converts 16-bit little-endian PCM to canonical Float32 (`Float(s) / 32_768`,
     /// exact power-of-two scaling).
@@ -64,27 +130,75 @@ final class DictationStreamingAudioBuffer: @unchecked Sendable {
 
     /// Converts 16-bit little-endian PCM to canonical Float32 and appends to the bounded streaming queue.
     func appendInt16(_ chunk: UnsafeBufferPointer<Int16>, uptime: TimeInterval) {
-        guard !chunk.isEmpty else { return }
+        guard !chunk.isEmpty, isEnabled else { return }
         append(Self.convertInt16ToCanonicalFloat(chunk), uptime: uptime)
     }
     func invalidate() {
-        lock.withLock {
+        let pending = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
             overflow = true
             samples = []
+            readOffset = 0
+            return Self.drainAllWaiters(&waiters)
+        }
+        Self.resumeWaiters(pending)
+    }
+    func waitForReadableOrEnd(keepingTail: Int = 8_000) async {
+        if Task.isCancelled { return }
+        let alreadyReady = lock.withLock {
+            !enabled || overflow || sealed || (samples.count - readOffset) > keepingTail
+        }
+        if alreadyReady { return }
+
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let shouldResumeNow: Bool = lock.withLock {
+                    if Task.isCancelled || !enabled || overflow || sealed || (samples.count - readOffset) > keepingTail {
+                        return true
+                    }
+                    waiters[id] = (keepingTail: keepingTail, continuation: continuation)
+                    return false
+                }
+                if shouldResumeNow {
+                    continuation.resume()
+                }
+            }
+        } onCancel: {
+            let removed = lock.withLock {
+                waiters.removeValue(forKey: id)?.continuation
+            }
+            removed?.resume()
         }
     }
     func take(maximum: Int = 8_960, keepingTail: Int = 8_000) -> [Float]? {
         lock.withLock {
             guard enabled, !overflow, !sealed else { return nil }
-            let count = min(maximum, samples.count - keepingTail)
+            let available = samples.count - readOffset
+            let count = min(maximum, available - keepingTail)
             guard count > 0 else { return nil }
-            let result = Array(samples.prefix(count))
-            samples.removeFirst(count)
+            let result = Array(samples[readOffset..<(readOffset + count)])
+            readOffset += count
+            if readOffset >= 8_192 && readOffset * 2 >= samples.count {
+                samples.removeFirst(readOffset)
+                readOffset = 0
+            }
             return result
         }
     }
-    func seal() { lock.withLock { sealed = true } }
-    func reset() { lock.withLock { samples = []; enabled = false; sealed = false; overflow = false; firstUptime = nil } }
+    func seal() {
+        let pending = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            sealed = true
+            return Self.drainAllWaiters(&waiters)
+        }
+        Self.resumeWaiters(pending)
+    }
+    func reset() {
+        let pending = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            samples = []; readOffset = 0; enabled = false; sealed = false; overflow = false; firstUptime = nil
+            return Self.drainAllWaiters(&waiters)
+        }
+        Self.resumeWaiters(pending)
+    }
 }
 
 /// Streaming is speculative until the decoded prefix exactly matches the
@@ -103,15 +217,30 @@ final class DictationStreamingController {
     private var task: Task<Progress?, Never>?
     private var retirement: Task<Void, Never>?
     private var buffer: DictationStreamingAudioBuffer?
+    private var activeDecoder: (any DictationStreamingDecoder)?
+    private var rollingPreviewEnabled = true
     private var generation = UUID()
     var onPartial: ((String) -> Void)?
+    var onUnavailable: (() -> Void)?
     private(set) var lastOutcome = "not_started"
+    var isActive: Bool { task != nil }
 
-    func begin(buffer: DictationStreamingAudioBuffer, transcriber: any StreamingDictationTranscriber, language: String?) {
+    func setRollingPreviewEnabled(_ enabled: Bool) {
+        rollingPreviewEnabled = enabled
+        activeDecoder?.setRollingPreviewEnabled(enabled)
+    }
+
+    func begin(
+        buffer: DictationStreamingAudioBuffer,
+        transcriber: any StreamingDictationTranscriber,
+        language: String?,
+        rollingPreviewEnabled: Bool = true
+    ) {
         let retired = cancel()
         let id = UUID()
         generation = id
         self.buffer = buffer
+        self.rollingPreviewEnabled = rollingPreviewEnabled
         buffer.begin()
         lastOutcome = "streaming"
         task = Task { [weak self] in
@@ -121,6 +250,10 @@ final class DictationStreamingController {
             do {
                 let stream = try await transcriber.makeDictationStream(language: language)
                 decoder = stream
+                if !Task.isCancelled, let self, self.generation == id {
+                    stream.setRollingPreviewEnabled(self.rollingPreviewEnabled)
+                    self.activeDecoder = stream
+                }
                 var count = 0
                 var hash = SHA256()
                 var loggedFirstPartial = false
@@ -139,7 +272,7 @@ final class DictationStreamingController {
                             self?.onPartial?(partial)
                         }
                     } else {
-                        try await Task.sleep(for: .milliseconds(20))
+                        await buffer.waitForReadableOrEnd(keepingTail: 8_000)
                     }
                 }
                 try Task.checkCancellation()
@@ -147,9 +280,14 @@ final class DictationStreamingController {
                 return Progress(decoder: stream, count: count, digest: Data(hash.finalize()))
             } catch {
                 await decoder?.cancel()
-                if self?.generation == id {
-                    self?.lastOutcome = "fallback_stream_error"
+                if let self, self.generation == id {
+                    buffer.reset()
+                    self.activeDecoder = nil
+                    self.task = nil
+                    self.buffer = nil
+                    self.lastOutcome = "fallback_stream_error"
                     Self.log.info("Streaming fallback_stream_error")
+                    self.onUnavailable?()
                 }
                 return nil
             }
@@ -157,37 +295,58 @@ final class DictationStreamingController {
     }
 
     func finish(canonicalSamples: [Float]?, audioURL: URL? = nil) async -> DetailedTranscription? {
-        guard let task, let buffer else { return nil }
+        guard let task, let buffer else {
+            await retirement?.value
+            return nil
+        }
+        let decoderToPrepare = activeDecoder
+        activeDecoder = nil
         buffer.seal()
+        await decoderToPrepare?.prepareForFinish()
         let id = generation
         let completedProgress = await task.value
         guard generation == id else {
             await completedProgress?.decoder.cancel()
+            await retirement?.value
             return nil
         }
         self.task = nil
         defer {
             if generation == id { buffer.reset(); self.buffer = nil }
         }
-        guard let progress = completedProgress else { return nil }
+        guard let progress = completedProgress else {
+            await retirement?.value
+            return nil
+        }
         do {
             try Task.checkCancellation()
             guard generation == id, buffer.isValid else { throw StreamingFailure.discontinuousAudio }
             if let canonicalSamples {
-                guard canonicalSamples.count >= max(progress.count, 16_000),
-                      canonicalSamples.allSatisfy({ $0.isFinite && abs($0) <= TranscriberAudioSupport.normalizationPeakCeiling }),
-                      Array(canonicalSamples.prefix(progress.count)).withUnsafeBytes({ Data(SHA256.hash(data: $0)) }) == progress.digest else {
+                guard canonicalSamples.count >= max(progress.count, 16_000) else {
+                    throw StreamingFailure.discontinuousAudio
+                }
+                let samplesValid: Bool = canonicalSamples.withUnsafeBufferPointer { buf in
+                    guard let base = buf.baseAddress, !buf.isEmpty else { return true }
+                    var maxMag: Float = 0
+                    vDSP_maxmgv(base, 1, &maxMag, vDSP_Length(buf.count))
+                    return maxMag.isFinite && maxMag <= TranscriberAudioSupport.normalizationPeakCeiling
+                }
+                let prefixDigest: Data = canonicalSamples.withUnsafeBytes { raw in
+                    let byteCount = progress.count * MemoryLayout<Float>.stride
+                    return Data(SHA256.hash(data: UnsafeRawBufferPointer(rebasing: raw.prefix(byteCount))))
+                }
+                guard samplesValid, prefixDigest == progress.digest else {
                     throw StreamingFailure.discontinuousAudio
                 }
                 // Only the finalized file's suffix is authoritative. Never
                 // append both the tap's tail and the file's tail.
-                var offset = progress.count
-                while offset < canonicalSamples.count {
-                    try Task.checkCancellation()
-                    let end = min(offset + 8_960, canonicalSamples.count)
-                    _ = try await progress.decoder.append(Array(canonicalSamples[offset..<end]))
-                    offset = end
-                }
+                let remaining = progress.count < canonicalSamples.count
+                    ? Array(canonicalSamples[progress.count..<canonicalSamples.count])
+                    : []
+                let result = try await progress.decoder.finish(remainingSamples: remaining)
+                guard !Task.isCancelled, generation == id else { return nil }
+                lastOutcome = "reused_stream"
+                return result
             } else if let audioURL {
                 let reader = CanonicalRecordingReader(url: audioURL)
                 var hash = SHA256()
@@ -206,11 +365,11 @@ final class DictationStreamingController {
                     if chunk.isEmpty { break }
                     _ = try await progress.decoder.append(chunk)
                 }
+                let result = try await progress.decoder.finish()
+                guard !Task.isCancelled, generation == id else { return nil }
+                lastOutcome = "reused_stream"
+                return result
             } else { throw StreamingFailure.discontinuousAudio }
-            let result = try await progress.decoder.finish()
-            guard !Task.isCancelled, generation == id else { return nil }
-            lastOutcome = "reused_stream"
-            return result
         } catch {
             await progress.decoder.cancel()
             if generation == id {
@@ -232,6 +391,8 @@ final class DictationStreamingController {
     @discardableResult
     func cancel() -> Task<Void, Never>? {
         generation = UUID()
+        let decoderToAbort = activeDecoder
+        activeDecoder = nil
         buffer?.seal()
         buffer = nil
         let retired = task
@@ -240,6 +401,7 @@ final class DictationStreamingController {
         let prior = retirement
         guard retired != nil else { return prior }
         let joined = Task {
+            await decoderToAbort?.prepareForFinish()
             await prior?.value
             let progress = await retired?.value
             await progress?.decoder.cancel()

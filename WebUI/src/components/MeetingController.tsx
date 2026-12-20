@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Popover } from "@base-ui/react/popover";
 import { Tooltip } from "@base-ui/react/tooltip";
 import { call, type AudioSource } from "../bridge";
-import { autoStopHeadline, autoStopLeft, clock, elapsed, eventStatus, liveElapsed, relative, useMeetings } from "../meetings";
+import { autoStopHeadline, autoStopLeft, clock, elapsed, eventStatus, liveElapsed, relative, useMeetings, useMeetingsNow } from "../meetings";
 import { isWindowsPlatform } from "../platform";
 import { BrandMark } from "./AppLogo";
 import { Icons } from "./Icons";
@@ -31,25 +31,48 @@ function Tip({ label, children }: { label: string; children: React.ReactElement 
   );
 }
 
+/** The pill's main area: opens the live call's notes when there is one to open, else the popover. */
+function PillMain({ onOpenNotes, recording, children }: { onOpenNotes?: () => void; recording: boolean; children: React.ReactNode }) {
+  if (onOpenNotes) {
+    return (
+      <button className="mc-main" type="button" onClick={onOpenNotes} aria-describedby="mc-hint" data-tip="Open recording notes">
+        {children}
+        <span id="mc-hint" hidden>Opens the recording notes</span>
+      </button>
+    );
+  }
+  return (
+    <Popover.Trigger className="mc-main" aria-haspopup="dialog" aria-describedby="mc-hint">
+      {children}
+      <span id="mc-hint" hidden>{recording ? "Opens live meeting controls" : "Opens today’s meetings"}</span>
+    </Popover.Trigger>
+  );
+}
+
 export function MeetingController({
   onOpenMeetings,
+  onOpenLiveMeeting,
   audioRecording = false,
   audioSource = null,
   audioStartedAt = null, onError,
 }: {
   onOpenMeetings?: () => void;
+  /** Opens the notes of the meeting being recorded. */
+  onOpenLiveMeeting?: () => void;
   /** Dictation/memo/command capture state from home.snapshot + recording.changed. */
   audioRecording?: boolean;
   audioSource?: AudioSource | null;
   audioStartedAt?: string | null; onError?: (message: string) => void;
 }) {
-  const { data, busy, actionError, now, recording, focus, focusStatus, record, continueMeeting, stop, join, dismiss, startRoom, togglePause, bookmark, keepRecording } = useMeetings();
+  const { data, busy, actionError, statusNow, recording, focus, focusStatus, record, continueMeeting, stop, join, dismiss, startRoom, togglePause, bookmark, keepRecording } = useMeetings();
+  const now = useMeetingsNow();
   const [open, setOpen] = useState(() => new URLSearchParams(location.search).get("meetings") === "open");
   const [memoBusy, setMemoBusy] = useState(false);
   const [memoError, setMemoError] = useState<string | null>(null);
   const [marked, setMarked] = useState(false);
   const [tick, setTick] = useState(() => Date.now());
   const popRef = useRef<HTMLDivElement>(null);
+  const pillRef = useRef<HTMLDivElement>(null);
 
   const memoOn = audioRecording && audioSource === "memo";
   useEffect(() => {
@@ -156,7 +179,7 @@ export function MeetingController({
       <>
         <BrandMark source={{ url: focus.url }} size={14} fallback={<Icons.meeting />} />
         <span className="mc-title">{focus.title}</span>
-        <span className="mc-meta">{relative(focus, now)}</span>
+        <span className="mc-meta">{relative(focus, statusNow)}</span>
       </>
     );
     action = (
@@ -173,22 +196,29 @@ export function MeetingController({
     action = recordPair();
   }
 
+  const openNotes = recording ? (onOpenLiveMeeting ?? onOpenMeetings) : undefined;
   const stopIn = recording ? autoStopLeft(live, now) : null;
 
   return (
     <div className="mc-slot" data-drag>
       <Popover.Root open={open} onOpenChange={setOpen}>
-        <div className={"mc" + (recording || memoOn ? " is-rec" : "")}>
-          <Popover.Trigger className="mc-main" aria-haspopup="dialog" aria-describedby="mc-hint">
-            {body}
-            <span id="mc-hint" hidden>{recording ? "Opens live meeting controls" : "Opens today’s meetings"}</span>
-          </Popover.Trigger>
-          {action && <span className="mc-actions">{action}</span>}
+        <div ref={pillRef} className={"mc" + (recording || memoOn ? " is-rec" : "")}>
+          <PillMain onOpenNotes={openNotes} recording={recording}>{body}</PillMain>
+          {action && (
+            <span className="mc-actions">
+              {openNotes && (
+                <Popover.Trigger className="mc-btn icon" aria-label="Live meeting controls" data-tip="Live controls and today’s meetings">
+                  <Icons.chevDown />
+                </Popover.Trigger>
+              )}
+              {action}
+            </span>
+          )}
         </div>
         {memoError && <span className="sr-only" role="alert">{memoError}</span>}
         {!open && actionError && <span className="sr-only" role="alert">{actionError}</span>}
         <Popover.Portal>
-          <Popover.Positioner side="bottom" align="center" sideOffset={8}>
+          <Popover.Positioner anchor={pillRef} side="bottom" align="center" sideOffset={8}>
             <Popover.Popup className="mc-pop" ref={popRef} initialFocus={(type) => (type === "keyboard" ? true : popRef.current)}>
               {recording && live && (
                 <section className="mc-live" aria-label="Live meeting">
@@ -214,7 +244,7 @@ export function MeetingController({
                   {(live.audioHealth || live.error) && <p className="mp-alert">{live.error ?? live.audioHealth}</p>}
                   <div className="mc-live-notes">
                     <div className="mc-live-nh"><span className="eyebrow">Notes</span><MicPicker /></div>
-                    <Notes key={live.startedAt ?? "idle"} initial={live.notes ?? ""} disabled={false} session={live.startedAt ?? null} />
+                    <Notes key={live.startedAt ?? "idle"} initial={live.notes ?? ""} disabled={busy} session={live.startedAt ?? null} />
                   </div>
                 </section>
               )}
@@ -279,15 +309,15 @@ export function MeetingController({
               {data.calendarAccess && events.length === 0 && <p className="mc-empty">Nothing on your calendar today.</p>}
               <div className="mc-list">
                 {events.map((ev) => {
-                  const st = eventStatus(ev, now);
+                  const st = eventStatus(ev, statusNow);
                   const canContinueEvent = Boolean(ev.recordedMeetingId);
                   return (
-                    <div key={ev.id} className={"mc-ev " + st}>
+                    <div key={ev.id} className={"mc-ev " + st} data-ctx="calendar-event" data-ctx-id={ev.id}>
                       <span className="mc-ev-t">{clock(ev.start)}<br /><span>{clock(ev.end)}</span></span>
                       <span className="mc-ev-k"><BrandMark source={{ url: ev.url }} size={16} fallback={<Icons.meeting />} /></span>
                       <span className="mc-ev-w">
                         <span className="ttl">{ev.title}</span>
-                        <span className="sub">{st === "now" ? "Now" : st === "past" ? "Ended" : relative(ev, now)}{ev.attendees > 1 ? ` · ${ev.attendees} people` : ""}</span>
+                        <span className="sub">{st === "now" ? "Now" : st === "past" ? "Ended" : relative(ev, statusNow)}{ev.attendees > 1 ? ` · ${ev.attendees} people` : ""}</span>
                       </span>
                       {(st !== "past" || canContinueEvent) && !winError && (
                         <span className={"mc-ev-a" + (st === "now" || st === "soon" ? " show" : "")}>

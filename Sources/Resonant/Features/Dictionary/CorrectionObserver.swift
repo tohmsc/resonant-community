@@ -1467,7 +1467,7 @@ final class CorrectionObserver {
             edited: pastedRegion,
             language: observation.transcriptionLanguage
         )
-        let corrections = extraction.corrections
+        let corrections = DictationEditExemplarSanitizer.filterSafeCandidates(extraction.corrections)
         let finalizationResult = await recordObservation(
             observation,
             status: wasEdited ? .corrected : .accepted,
@@ -1514,7 +1514,7 @@ final class CorrectionObserver {
             formatCorrectionSink?(original, pastedRegion, correctionContext)
         }
 
-        dispatchLearnSuggestions(extraction.suggestions)
+        let didDispatchSuggestion = dispatchLearnSuggestions(DictationEditExemplarSanitizer.filterSafeCandidates(extraction.suggestions))
 
         guard !corrections.isEmpty else {
             // An edit with no word fix (e.g. only "iphone" -> "iPhone") must
@@ -1532,7 +1532,8 @@ final class CorrectionObserver {
                 capabilities: observation.capabilities,
                 appliedStylePolicy: observation.appliedStylePolicy,
                 wasEdited: wasEdited,
-                ctcAppliedTerms: observation.boostAudit?.appliedTerms ?? []
+                ctcAppliedTerms: observation.boostAudit?.appliedTerms ?? [],
+                didEmitWordLearnNotification: didDispatchSuggestion
             ))
             await dictionaryStore.saveChanges()
             return
@@ -1556,34 +1557,25 @@ final class CorrectionObserver {
             uniqueCorrections.append(candidate)
         }
         let storedCorrectionPairs = uniqueCorrections.map {
-            StoredCorrectionPair(
-                spoken: $0.spoken,
-                written: $0.written,
-                spokenIsRealWord: $0.spokenIsRealWord
-            )
+            StoredCorrectionPair(spoken: $0.spoken, written: $0.written, spokenIsRealWord: $0.spokenIsRealWord)
         }
 
-        guard learnsFromEdits else {
-            return
-        }
-        for candidate in uniqueCorrections {
-            dictionaryStore.recordAutoCorrection(
+        guard learnsFromEdits else { return }
+        let didAutoLearnWord = uniqueCorrections.reduce(false) { didNotify, candidate in
+            let notified = dictionaryStore.recordAutoCorrection(
                 spoken: candidate.spoken,
                 written: candidate.written,
                 spokenIsRealWord: candidate.spokenIsRealWord,
                 writtenIsProperNoun: candidate.writtenIsProperNoun
             )
+            return notified || didNotify
         }
         await personalizationLearningEngine?.recordFeedback(DictationFeedbackEvent(
-            pastedText: original,
-            editedText: pastedRegion,
-            rawTranscript: observation.rawTranscript,
-            corrections: storedCorrectionPairs,
-            context: correctionContext,
-            capabilities: observation.capabilities,
-            appliedStylePolicy: observation.appliedStylePolicy,
-            wasEdited: true,
-            ctcAppliedTerms: observation.boostAudit?.appliedTerms ?? []
+            pastedText: original, editedText: pastedRegion, rawTranscript: observation.rawTranscript,
+            corrections: storedCorrectionPairs, context: correctionContext, capabilities: observation.capabilities,
+            appliedStylePolicy: observation.appliedStylePolicy, wasEdited: true,
+            ctcAppliedTerms: observation.boostAudit?.appliedTerms ?? [],
+            didEmitWordLearnNotification: didAutoLearnWord || didDispatchSuggestion
         ))
 
         // Words left untouched get an uncorrected bump — batch save after the loop.
@@ -1599,13 +1591,21 @@ final class CorrectionObserver {
 
     /// Forwards near-miss candidates to the prompt seam, skipping pairs the
     /// dictionary already tracks (learning, applied, or declined).
-    private func dispatchLearnSuggestions(_ suggestions: [CorrectionDiffEngine.Candidate]) {
-        guard SettingsManager.shared.autoLearnVocabularyEnabled else { return }
-        guard let learnSuggestionSink, !suggestions.isEmpty else { return }
+    @discardableResult
+    private func dispatchLearnSuggestions(_ suggestions: [CorrectionDiffEngine.Candidate]) -> Bool {
+        guard SettingsManager.shared.autoLearnVocabularyEnabled,
+              !dictionaryStore.isAutoLearningBlocked,
+              let learnSuggestionSink,
+              !suggestions.isEmpty else {
+            return false
+        }
+        var didDispatch = false
         for suggestion in suggestions
         where !dictionaryStore.hasEntry(spoken: suggestion.spoken) {
             learnSuggestionSink(suggestion)
+            didDispatch = true
         }
+        return didDispatch
     }
 
     /// Anchored changes are evaluable only when both surrounding boundaries

@@ -258,6 +258,57 @@ final class TranscriberAudioSupportTests: XCTestCase {
         XCTAssertEqual(preparedSamples.last, 0)
     }
 
+    func testPreparedInputVectorFastPathPreservesLongInRangeAndHandlesNaNInfinityAndClipping() throws {
+        let baseLong = (0..<24_000).map { Float(sin(Double($0) * 0.01) * 0.5) }
+        let preparedLong = try TranscriberAudioSupport.preparedInput(baseLong)
+        XCTAssertEqual(preparedLong.originalSampleCount, 24_000)
+        XCTAssertEqual(preparedLong.leadingPaddingSampleCount, 0)
+        XCTAssertEqual(preparedLong.trailingPaddingSampleCount, 0)
+        XCTAssertEqual(preparedLong.preparedSamples, baseLong)
+
+        // Exact ceiling boundary must not attenuate.
+        var atCeiling = [Float](repeating: 0.1, count: 16_000)
+        atCeiling[123] = -TranscriberAudioSupport.normalizationPeakCeiling
+        let preparedCeiling = try TranscriberAudioSupport.preparedInput(atCeiling)
+        XCTAssertEqual(preparedCeiling.preparedSamples[123], -TranscriberAudioSupport.normalizationPeakCeiling, accuracy: 1e-6)
+
+        // Over-driven long audio must attenuate peak down to normalizationTargetPeak.
+        var overdriven = [Float](repeating: 0.25, count: 20_000)
+        overdriven[9_999] = -2.0
+        let preparedOverdriven = try TranscriberAudioSupport.preparedInput(overdriven)
+        XCTAssertEqual(
+            preparedOverdriven.preparedSamples[9_999],
+            -TranscriberAudioSupport.normalizationTargetPeak,
+            accuracy: 1e-5
+        )
+        XCTAssertEqual(
+            preparedOverdriven.preparedSamples[0],
+            0.25 * (TranscriberAudioSupport.normalizationTargetPeak / 2.0),
+            accuracy: 1e-5
+        )
+
+        // Leading, middle, and trailing non-finite samples must fall back to scalar sanitization.
+        for nanIndex in [0, 8_000, 15_999] {
+            var withNaN = [Float](repeating: 0.2, count: 16_000)
+            withNaN[nanIndex] = .nan
+            let cleaned = try TranscriberAudioSupport.preparedInput(withNaN)
+            XCTAssertEqual(cleaned.preparedSamples[nanIndex], 0, "Failed NaN sanitization at index \(nanIndex)")
+            XCTAssertEqual(cleaned.preparedSamples[nanIndex == 0 ? 1 : 0], 0.2, accuracy: 1e-6)
+        }
+
+        var withInfs = [Float](repeating: 0.4, count: 16_000)
+        withInfs[0] = .infinity
+        withInfs[15_999] = -.infinity
+        let cleanedInf = try TranscriberAudioSupport.preparedInput(withInfs)
+        XCTAssertEqual(cleanedInf.preparedSamples[0], 0)
+        XCTAssertEqual(cleanedInf.preparedSamples[15_999], 0)
+        XCTAssertEqual(cleanedInf.preparedSamples[1], 0.4, accuracy: 1e-6)
+
+        // All-NaN or all-zero must still fail as unusable audio.
+        XCTAssertThrowsError(try TranscriberAudioSupport.preparedInput([Float](repeating: .nan, count: 16_000)))
+        XCTAssertThrowsError(try TranscriberAudioSupport.preparedInput([Float](repeating: 0, count: 16_000)))
+    }
+
     func testPreparedSamplesAttenuateClippedCaptureToTargetPeak() throws {
         // Long enough to skip padding so the returned buffer is the scaled signal.
         var samples = [Float](repeating: 0.3, count: TranscriberAudioSupport.minimumSampleCount)

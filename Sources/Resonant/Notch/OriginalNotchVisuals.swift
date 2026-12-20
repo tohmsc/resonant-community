@@ -119,7 +119,7 @@ struct OriginalOrbView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            TimelineView(.animation(minimumInterval: SystemLoadMonitor.shared.level.animationInterval(1.0 / 15.0))) { timeline in
+            TimelineView(.animation(minimumInterval: SystemLoadMonitor.shared.level.animationInterval(1.0 / 15.0), paused: reduceMotion)) { timeline in
                 let time = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate
                 let size = max(1, min(geometry.size.width, geometry.size.height))
                 let theme = orbTheme
@@ -390,33 +390,43 @@ struct OriginalWaveformView: View {
     let reactiveLevel: CGFloat?
     let accentColor: NSColor
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let barCount = 32
 
     var body: some View {
-        GeometryReader { geometry in
-            TimelineView(.animation(minimumInterval: SystemLoadMonitor.shared.level.animationInterval(1.0 / 24.0))) { timeline in
-                let width = geometry.size.width
-                let height = geometry.size.height
+        let level = max(0, reactiveLevel ?? 0)
+        let isSilent = level <= 0.005
+        let baseColor = Color(nsColor: accentColor).opacity(isSilent ? 0.35 : 1.0)
+        let interval = SystemLoadMonitor.shared.level.animationInterval(1.0 / 24.0)
+
+        TimelineView(.animation(minimumInterval: interval, paused: isSilent || reduceMotion)) { timeline in
+            let time = timeline.date.timeIntervalSinceReferenceDate
+            Canvas { graphics, size in
+                let width = size.width
+                let height = size.height
+                guard width > 0, height > 0 else { return }
                 let spacing = width / CGFloat(barCount * 2)
                 let barWidth = spacing
                 let baseline = max(height * 0.14, 4)
-                let level = max(0, reactiveLevel ?? 0)
-                let isSilent = level <= 0.005
-                let time = timeline.date.timeIntervalSinceReferenceDate
 
-                HStack(alignment: .center, spacing: spacing) {
-                    ForEach(0..<barCount, id: \.self) { index in
+                for index in 0..<barCount {
+                    let amplitude: CGFloat
+                    if isSilent {
+                        amplitude = 0
+                    } else if reduceMotion {
+                        amplitude = max(level, 0.12) * 0.9
+                    } else {
                         let phase = sin(time * 5.4 + Double(index) * 0.41)
                         let organic = CGFloat((phase + 1) * 0.5)
-                        let amplitude: CGFloat = isSilent ? 0 : max(level, 0.12) * (0.55 + organic * 0.9)
-                        let barHeight = min(height, baseline + amplitude * height * 0.72)
-
-                        RoundedRectangle(cornerRadius: barWidth * 0.5, style: .continuous)
-                            .fill(Color(nsColor: accentColor).opacity(isSilent ? 0.35 : 1.0))
-                            .frame(width: barWidth, height: barHeight)
+                        amplitude = max(level, 0.12) * (0.55 + organic * 0.9)
                     }
+                    let barHeight = min(height, baseline + amplitude * height * 0.72)
+                    let x = CGFloat(index) * (barWidth + spacing)
+                    let y = (height - barHeight) * 0.5
+                    let rect = CGRect(x: x, y: y, width: barWidth, height: barHeight)
+                    let path = Path(roundedRect: rect, cornerRadius: barWidth * 0.5, style: .continuous)
+                    graphics.fill(path, with: .color(baseColor))
                 }
-                .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
             }
         }
     }
@@ -1276,6 +1286,9 @@ struct RecordingMicChip: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    /// Set by the pill and the notch around their chips.
+    @Environment(RecordingNoiseWarning.self) private var noiseWarning: RecordingNoiseWarning?
+
     @State private var isHovered = false
     @State private var anchorScreenRect: CGRect = .zero
     @State private var isTooltipVisible = false
@@ -1305,6 +1318,8 @@ struct RecordingMicChip: View {
         display.showsName(isRevealed: isRevealed, isFallback: info.isFallback, hasProblem: hasProblem)
     }
 
+    private var isNoisy: Bool { noiseWarning?.isActive == true }
+
     private var micGlyphStyle: Color {
         if MicSwitcherPolicy.glyphIsWarning(info) {
             return Color.orange.opacity(isAudioSilent ? 0.55 : 1)
@@ -1332,9 +1347,13 @@ struct RecordingMicChip: View {
 
         HStack(spacing: 4) {
             // A fallback mic gets one quiet cue: an orange glyph (no dot).
-            Image(systemName: "mic.fill")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(micGlyphStyle)
+            RecordingNoiseGlyph(
+                symbolName: "mic.fill",
+                ink: micGlyphStyle,
+                tint: .orange,
+                isNoisy: isNoisy && !MicSwitcherPolicy.glyphIsWarning(info)
+            )
+            .font(.system(size: 10, weight: .semibold))
 
             if showsName {
                 ZStack(alignment: .leading) {
@@ -1377,7 +1396,7 @@ struct RecordingMicChip: View {
             }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(info.tooltip)
+        .accessibilityLabel(isNoisy ? "\(info.tooltip). \(RecordingNoiseCopy.title)" : info.tooltip)
         .accessibilityAction(named: "Change microphone") {
             MicSwitcherPopoverController.shared.openPicker(
                 info,
@@ -1933,6 +1952,7 @@ private struct DotGridSpectrumView: View {
     let isProcessing: Bool
     let progress: Double
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let gridSize = 3
 
     /// Unique phase offset per dot — seeded so the pattern is deterministic
@@ -1954,9 +1974,11 @@ private struct DotGridSpectrumView: View {
     var body: some View {
         GeometryReader { geometry in
             let diameter = min(geometry.size.width, geometry.size.height)
+            let isSilentIdle = !isProcessing && (reactiveLevel ?? 0) <= 0.005
+            let interval = SystemLoadMonitor.shared.level.animationInterval(1.0 / 15.0)
 
-            TimelineView(.animation(minimumInterval: SystemLoadMonitor.shared.level.animationInterval(1.0 / 15.0))) { timeline in
-                let time = timeline.date.timeIntervalSinceReferenceDate
+            TimelineView(.animation(minimumInterval: interval, paused: reduceMotion || isSilentIdle)) { timeline in
+                let time = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate
                 let level = spectrumDisplayLevel(
                     reactiveLevel: reactiveLevel,
                     isProcessing: isProcessing,
@@ -2809,19 +2831,27 @@ struct HotMicPanelContent: View {
 private struct HotMicRecordingDot: View {
     var size: CGFloat = 11
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isPulsing = false
 
     var body: some View {
-        Circle()
-            .fill(Color.red)
-            .frame(width: size, height: size)
-            .shadow(color: .red.opacity(0.6), radius: isPulsing ? 4 : 2)
-            .scaleEffect(isPulsing ? 1.15 : 1.0)
-            .onAppear {
-                withAnimation(.spring(duration: 1.0, bounce: 0.3).repeatForever(autoreverses: true)) {
-                    isPulsing = true
-                }
+        ZStack {
+            Circle()
+                .fill(Color.red.opacity(0.45))
+                .frame(width: size * 1.45, height: size * 1.45)
+                .blur(radius: 3)
+                .opacity(isPulsing ? 0.85 : 0.4)
+            Circle()
+                .fill(Color.red)
+                .frame(width: size, height: size)
+        }
+        .scaleEffect(isPulsing ? 1.12 : 1.0)
+        .onAppear {
+            guard !reduceMotion else { return }
+            withAnimation(.spring(duration: 1.0, bounce: 0.3).repeatForever(autoreverses: true)) {
+                isPulsing = true
             }
+        }
     }
 }
 

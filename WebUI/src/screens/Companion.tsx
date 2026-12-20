@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { call, isNative, onPush } from "../bridge";
+import { call, isNative, onPush, type LiveMeeting, type MeetingsToday } from "../bridge";
 import { MicPicker } from "../components/MeetingPanel";
 import { Icons } from "../components/Icons";
-import { autoStopHeadline, autoStopLeft, liveElapsed, notesDraft, useMeetings } from "../meetings";
+import { autoStopHeadline, autoStopLeft, liveElapsed, notesDraft, useMeetings, useMeetingsNow } from "../meetings";
+import { isWindowsPlatform } from "../platform";
 
 // Compact floating meeting companion:
 // - detect: non-focus-stealing prompt card when a call starts
@@ -18,6 +19,42 @@ function normalizeMode(raw: string | null | undefined): ActiveCompanionMode {
   if (raw === "detect") return "detect";
   if (raw === "panel") return "panel";
   return "dock";
+}
+
+const isActiveOrErrorPhase = (phase: string | undefined) =>
+  phase === "recording" || phase === "starting" || phase === "processing" || phase === "error";
+
+const detectPromptKey = (live: Pick<LiveMeeting, "eventId" | "title" | "appName">) =>
+  `detect:${live.eventId ?? live.title ?? live.appName ?? ""}`;
+
+function isSameOrIdlePrompt(
+  updatedLive: LiveMeeting | null | undefined,
+  targetKey: string,
+): boolean {
+  if (isActiveOrErrorPhase(updatedLive?.phase)) return false;
+  if (updatedLive?.phase !== "detecting") return true;
+  return detectPromptKey(updatedLive) === targetKey;
+}
+
+function canCloseAfterDismiss(
+  updatedLive: LiveMeeting | null | undefined,
+  targetKey: string,
+  latest: { promptKey: string; live: LiveMeeting | null | undefined; recording: boolean; processing: boolean },
+): boolean {
+  if (!isSameOrIdlePrompt(updatedLive, targetKey)) return false;
+  if (latest.recording || latest.processing) return false;
+  return isSameOrIdlePrompt(latest.live, targetKey) && !(latest.live?.phase === "detecting" && latest.promptKey !== targetKey);
+}
+
+function performPromptDismiss(
+  phase: LiveMeeting["phase"] | undefined,
+  eventId: string | undefined,
+  dismiss: () => Promise<MeetingsToday | undefined>,
+  dismissEvent: (eventId: string) => Promise<MeetingsToday | undefined>,
+): Promise<MeetingsToday | undefined> {
+  if (phase === "detecting" || phase === "error") return dismiss();
+  if (eventId) return dismissEvent(eventId);
+  return Promise.resolve(undefined);
 }
 
 function useMeetingLevel(active: boolean): { me: number; them: number } {
@@ -137,12 +174,23 @@ const GLASS_BAR_REACH = Array.from({ length: 15 }, (_, i) => glassBarReach(i).to
 
 /** The glass tab's waveform. The tips pick up who is talking: orange for
  *  you, lilac for the other side of the call. */
-function GlassBars({ me, them, paused }: { me: number; them: number; paused: boolean }) {
+function GlassBars({
+  me,
+  them,
+  paused,
+  hasWarning = false,
+}: {
+  me: number;
+  them: number;
+  paused: boolean;
+  hasWarning?: boolean;
+}) {
   const level = paused ? 0 : Math.max(0, Math.min(1, Math.max(me, them)));
   return (
     <span
-      className={"comp-g-bars" + (paused ? " paused" : "")}
+      className={"comp-g-bars" + (paused ? " paused" : "") + (hasWarning ? " has-warning" : "")}
       data-voice={level < 0.06 ? undefined : me >= them ? "me" : "them"}
+      data-warning={hasWarning ? "true" : undefined}
       style={{ "--lvl": level.toFixed(3) } as React.CSSProperties}
       aria-hidden="true"
     >
@@ -156,10 +204,12 @@ function GlassBars({ me, them, paused }: { me: number; them: number; paused: boo
  *  middle, the live sound; right, the one thing you can always do (stop).
  *  Pause and the notes panel come out on hover or keyboard focus. */
 function GlassDockPill({ setMode }: { setMode: (m: ActiveCompanionMode | "open-main") => void }) {
-  const { data, busy, now, recording, stop, togglePause, keepRecording } = useMeetings();
+  const { data, busy, recording, stop, togglePause, keepRecording } = useMeetings();
+  const now = useMeetingsNow();
   const live = data?.live;
   const paused = Boolean(live?.paused);
   const stopIn = recording ? autoStopLeft(live, now) : null;
+  const healthWarning = isWindowsPlatform() && recording && !paused ? (live?.audioHealth?.trim() || null) : null;
   const level = useMeetingLevel(recording && !paused);
   const down = useRef<{ x: number; y: number; dragging: boolean } | null>(null);
 
@@ -182,8 +232,22 @@ function GlassDockPill({ setMode }: { setMode: (m: ActiveCompanionMode | "open-m
   };
   const onPointerCancel = () => { down.current = null; };
 
-    // No tooltips here: the window is 44 pt tall, so a tip would cover the pill it describes.
+  // No tooltips here: the window is 44 pt tall, so a tip would cover the pill it describes.
   const title = live?.title ?? "Meeting";
+  const warningButton = healthWarning ? (
+    <button
+      type="button"
+      className="comp-g-btn comp-g-warn"
+      onClick={() => setMode("panel")}
+      aria-label={healthWarning}
+    >
+      <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="M8 2.4 14 13.2H2L8 2.4Z" />
+        <path d="M8 6.4v3" />
+        <circle cx="8" cy="11.3" r=".6" fill="currentColor" stroke="none" />
+      </svg>
+    </button>
+  ) : null;
   const stopButton = (
     <button
       type="button"
@@ -198,7 +262,7 @@ function GlassDockPill({ setMode }: { setMode: (m: ActiveCompanionMode | "open-m
 
   return (
     <div
-      className={"comp-pill comp-glass" + (recording ? " is-rec" : "") + (paused ? " is-paused" : "")}
+      className={"comp-pill comp-glass" + (recording ? " is-rec" : "") + (paused ? " is-paused" : "") + (healthWarning ? " has-warning" : "")}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
@@ -209,6 +273,7 @@ function GlassDockPill({ setMode }: { setMode: (m: ActiveCompanionMode | "open-m
       {stopIn != null ? (
         <>
           <span className="comp-g-time comp-countdown" role="timer" aria-live="off">Stops in {stopIn}s</span>
+          {warningButton}
           <button
             type="button"
             className="comp-g-keep"
@@ -222,8 +287,9 @@ function GlassDockPill({ setMode }: { setMode: (m: ActiveCompanionMode | "open-m
         </>
       ) : (
         <>
-          <GlassBars me={level.me} them={level.them} paused={paused} />
+          <GlassBars me={level.me} them={level.them} paused={paused} hasWarning={Boolean(healthWarning)} />
           <span className="comp-g-time">{live ? liveElapsed(live, now) : "0:00"}</span>
+          {warningButton}
           <span className="comp-g-more">
             <button
               type="button"
@@ -251,7 +317,8 @@ function GlassDockPill({ setMode }: { setMode: (m: ActiveCompanionMode | "open-m
 }
 
 function ControlPopover({ setMode }: { setMode: (m: ActiveCompanionMode | "open-main") => void }) {
-  const { data, busy, now, recording, stop, togglePause, bookmark, keepRecording } = useMeetings();
+  const { data, busy, recording, stop, togglePause, bookmark, keepRecording } = useMeetings();
+  const now = useMeetingsNow();
   const [marked, setMarked] = useState(false);
   useEffect(() => {
     if (!marked) return;
@@ -359,10 +426,16 @@ export function Companion() {
   const [mode, setModeState] = useState<ActiveCompanionMode>(() => normalizeMode(initialParam));
   const [dismissedKeys, setDismissedKeys] = useState<Set<string>>(() => new Set());
   const [recordedEventIds, setRecordedEventIds] = useState<Set<string>>(() => new Set());
-  const pageOpenedDetect = useRef(false);
-  const { data, recording, focus, focusStatus, dismiss } = useMeetings();
+  const autoClosedIdleRef = useRef(false);
+  const { data, snapshotSeq, requestRefresh, recording, focus, focusStatus, dismiss, dismissEvent } = useMeetings();
+  const [minSeqForAutoClose, setMinSeqForAutoClose] = useState(0);
+  const requestRefreshRef = useRef(requestRefresh);
   const live = data?.live;
   const processing = live?.phase === "processing" || live?.phase === "saved";
+
+  useEffect(() => {
+    requestRefreshRef.current = requestRefresh;
+  }, [requestRefresh]);
 
   useEffect(() => {
     if (!recording) return;
@@ -381,18 +454,25 @@ export function Companion() {
   const calendarNowAvailable = focusStatus === "now" && Boolean(focus?.id) && !recordedEventIds.has(focus!.id);
   const meetingAvailable = !recording && !processing && (live?.phase === "detecting" || live?.phase === "error" || calendarNowAvailable);
   const promptKey = live?.phase === "detecting" || live?.phase === "error"
-    ? `detect:${live.eventId ?? live.title ?? live.appName ?? ""}`
+    ? detectPromptKey(live)
     : `event:${focus?.id ?? ""}`;
   const shouldShowDetect = meetingAvailable && !dismissedKeys.has(promptKey);
+  const hostModeSeqRef = useRef(0);
+  const latestPromptRef = useRef({ promptKey, live, recording, processing });
+
+  useEffect(() => {
+    latestPromptRef.current = { promptKey, live, recording, processing };
+  }, [promptKey, live, recording, processing]);
 
   useEffect(() => {
     const unsubscribe = onPush((e) => {
       if (e.name === "companion.mode") {
         const nextRaw = (e.payload as { mode: string }).mode;
         if (nextRaw === "closed" || nextRaw === "close") return;
-        const next = normalizeMode(nextRaw);
-        if (next !== "detect") pageOpenedDetect.current = false;
-        setModeState(next);
+        hostModeSeqRef.current += 1;
+        autoClosedIdleRef.current = false;
+        setMinSeqForAutoClose(requestRefreshRef.current());
+        setModeState(normalizeMode(nextRaw));
       }
     });
     if (isNativeRuntime()) void call("app.ready").catch(() => undefined);
@@ -400,7 +480,6 @@ export function Companion() {
   }, []);
 
   const setMode = useCallback(async (m: ActiveCompanionMode | "close" | "open-main") => {
-    if (m !== "detect") pageOpenedDetect.current = false;
     await notesDraft.flush();
     if (m === "open-main") {
       setModeState("dock");
@@ -413,40 +492,43 @@ export function Companion() {
 
   useEffect(() => {
     if (isPreview) return;
-    if (mode === "dock" && shouldShowDetect && !recording) {
-      pageOpenedDetect.current = true;
+    if (recording || processing || shouldShowDetect) {
+      autoClosedIdleRef.current = false;
+    }
+    const awaitingHostRefresh = snapshotSeq < minSeqForAutoClose;
+    if (!awaitingHostRefresh && mode === "dock" && shouldShowDetect && !recording) {
+      autoClosedIdleRef.current = false;
       void setMode("detect");
     } else if (
-      mode === "detect" &&
-      pageOpenedDetect.current &&
-      data &&
-      !recording &&
-      !processing &&
-      live?.phase !== "detecting" &&
-      live?.phase !== "error" &&
-      !meetingAvailable
+      data && !awaitingHostRefresh && !recording && !processing && !shouldShowDetect &&
+      live?.phase !== "detecting" && live?.phase !== "error" &&
+      (mode === "detect" || (!live && mode === "dock")) && !autoClosedIdleRef.current
     ) {
-      pageOpenedDetect.current = false;
+      autoClosedIdleRef.current = true;
       void setMode("close");
     }
-  }, [isPreview, mode, shouldShowDetect, data, recording, processing, live?.phase, meetingAvailable, setMode]);
+  }, [isPreview, mode, shouldShowDetect, data, snapshotSeq, minSeqForAutoClose, recording, processing, live, setMode]);
 
   const handleDismissPrompt = useCallback(async () => {
-    pageOpenedDetect.current = false;
-    setDismissedKeys((prev) => {
-      if (prev.has(promptKey)) return prev;
-      const next = new Set(prev);
-      next.add(promptKey);
-      return next;
-    });
-    if (live?.phase === "detecting" || live?.phase === "error") {
-      await dismiss();
-    }
+    const targetKey = promptKey;
+    const startModeSeq = hostModeSeqRef.current;
+    const eventId = calendarNowAvailable ? focus?.id : undefined;
+    const updated = await performPromptDismiss(live?.phase, eventId, dismiss, dismissEvent);
+    setDismissedKeys((prev) => (prev.has(targetKey) ? prev : new Set(prev).add(targetKey)));
+    if (hostModeSeqRef.current !== startModeSeq || !updated) return;
+    if (!canCloseAfterDismiss(updated.live, targetKey, latestPromptRef.current)) return;
+    autoClosedIdleRef.current = true;
     await setMode("close");
-  }, [promptKey, live?.phase, dismiss, setMode]);
+  }, [promptKey, live?.phase, calendarNowAvailable, focus, dismiss, dismissEvent, setMode]);
 
-  // Never linger on processing or saved phases; those happen in the main app.
-  if (!isPreview && (!data || !live || processing) && !(mode === "detect" && calendarNowAvailable)) {
+  // Never linger on processing/saved phases or show a detect prompt during active capture.
+  if (
+    !isPreview &&
+    (
+      (mode === "detect" && recording) ||
+      ((!data || !live || processing) && !(mode === "detect" && calendarNowAvailable))
+    )
+  ) {
     return null;
   }
 

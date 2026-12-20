@@ -38,13 +38,13 @@ enum SurfaceClassifier {
             normalizedAppName,
             normalizedBundleId,
             normalizedWindowTitle.lowercased(),
-            normalizedHost,
         ].joined(separator: " ")
 
         let kind = surfaceKind(
             appName: normalizedAppName,
             bundleId: normalizedBundleId,
             windowTitle: normalizedWindowTitle,
+            browserURL: normalizedBrowserURL,
             host: normalizedHost,
             combined: combined
         )
@@ -79,6 +79,7 @@ enum SurfaceClassifier {
         appName: String,
         bundleId: String,
         windowTitle: String,
+        browserURL: String?,
         host: String,
         combined: String
     ) -> SurfaceKind {
@@ -102,26 +103,12 @@ enum SurfaceClassifier {
             return .docs
         }
 
-        // Tier 2: Known browser hosts outrank arbitrary page titles.
-        if !host.isEmpty {
-            if matchesHost(host, in: emailHosts) {
-                return .email
-            }
-            if matchesHost(host, in: chatHosts) {
-                return .chat
-            }
-            if matchesHost(host, in: socialHosts) {
-                return .social
-            }
-            if matchesHost(host, in: taskHosts) {
-                return .task
-            }
-            if matchesHost(host, in: docsHosts) {
-                return .docs
-            }
-            if searchHosts.contains(host) {
-                return .search
-            }
+        // Tier 2: Known browser hosts and verified webmail URLs outrank arbitrary page titles.
+        if EmailContextSupport.isVerifiedWebmailURL(browserURL) {
+            return .email
+        }
+        if !host.isEmpty, let hostKind = authoritativeHostSurfaceKind(for: host) {
+            return hostKind
         }
 
         // Tier 3: Window-title and generic metadata fallback.
@@ -225,24 +212,97 @@ enum SurfaceClassifier {
     static func hostName(from browserURL: String?) -> String? {
         guard let raw = normalize(browserURL) else { return nil }
         let withScheme = raw.contains("://") ? raw : "https://\(raw)"
-        guard let host = URL(string: withScheme)?.host?.lowercased() else { return nil }
-        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        guard !withScheme.contains(where: \.isWhitespace) else { return nil }
+        var host: String
+        if let components = URLComponents(string: withScheme, encodingInvalidCharacters: true),
+           let encoded = components.encodedHost,
+           !encoded.isEmpty,
+           !encoded.contains("%") {
+            host = encoded.lowercased()
+        } else if let direct = URL(string: withScheme)?.host, !direct.isEmpty {
+            host = direct.lowercased()
+        } else {
+            return nil
+        }
+        if host.hasSuffix(".") {
+            host.removeLast()
+        }
+        guard !host.isEmpty,
+              !host.hasPrefix("."),
+              !host.hasSuffix("."),
+              !host.contains("..")
+        else { return nil }
+        let stripped = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        return stripped.isEmpty ? nil : stripped
     }
+
+    private static let siteNamesByHost: [(hosts: Set<String>, name: String)] = [
+        (["mail.google.com"], "Gmail"),
+        (["outlook.office.com", "outlook.live.com", "outlook.com"], "Outlook"),
+        (["reddit.com"], "Reddit"),
+        (["x.com", "twitter.com"], "X"),
+        (["github.com"], "GitHub"),
+        (["linear.app"], "Linear"),
+        (["notion.so", "notion.site"], "Notion"),
+        (["slack.com"], "Slack"),
+        (["teams.microsoft.com"], "Teams"),
+        (["whatsapp.com"], "WhatsApp"),
+        (["telegram.org"], "Telegram"),
+    ]
 
     private static func siteName(host: String) -> String? {
         guard !host.isEmpty else { return nil }
-        if host.contains("mail.google.") { return "Gmail" }
-        if host.contains("outlook.") || host.contains("office.") { return "Outlook" }
-        if host.contains("reddit.") { return "Reddit" }
-        if host == "x.com" || host.contains("twitter.") { return "X" }
-        if host.contains("github.") { return "GitHub" }
-        if host.contains("linear.") { return "Linear" }
-        if host.contains("notion.") { return "Notion" }
-        if host.contains("slack.") { return "Slack" }
-        if host.contains("teams.") { return "Teams" }
-        if host.contains("whatsapp.") { return "WhatsApp" }
-        if host.contains("telegram.") { return "Telegram" }
+        for entry in siteNamesByHost where matchesHost(host, in: entry.hosts) {
+            return entry.name
+        }
         return host.split(separator: ".").first.map(String.init)
+    }
+
+    static func isNativeChatOrSocialApp(appName: String?, bundleId: String?) -> Bool {
+        let normalizedBundle = normalize(bundleId)?.lowercased() ?? ""
+        if !normalizedBundle.isEmpty {
+            if chatBundles.contains(normalizedBundle) {
+                return true
+            }
+            if emailBundles.contains(normalizedBundle)
+                || codeBundles.contains(normalizedBundle)
+                || terminalBundles.contains(normalizedBundle)
+                || docsBundles.contains(normalizedBundle)
+                || normalizedBundle == "com.apple.finder" {
+                return false
+            }
+        }
+        guard let normalizedApp = normalize(appName)?.lowercased(), !normalizedApp.isEmpty else {
+            return false
+        }
+        if nativeChatExactApps.contains(normalizedApp) {
+            return true
+        }
+        return containsAny(normalizedApp, nativeChatAppTokens)
+    }
+
+    static func authoritativeHostSurfaceKind(for rawHost: String) -> SurfaceKind? {
+        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !host.isEmpty else { return nil }
+        if matchesHost(host, in: emailHosts) {
+            return .email
+        }
+        if matchesHost(host, in: chatHosts) {
+            return .chat
+        }
+        if matchesHost(host, in: socialHosts) {
+            return .social
+        }
+        if matchesHost(host, in: taskHosts) {
+            return .task
+        }
+        if matchesHost(host, in: docsHosts) {
+            return .docs
+        }
+        if searchHosts.contains(host) {
+            return .search
+        }
+        return nil
     }
 
     private static func matchesHost(_ host: String, in hosts: Set<String>) -> Bool {
@@ -258,13 +318,15 @@ enum SurfaceClassifier {
         if containsAny(combined, chatNeedles) {
             return true
         }
-        if appName == "messages" || combined.contains("apple messages") || combined.contains("google messages") {
+        if appName == "messages"
+            || containsWord("apple messages", in: combined)
+            || containsWord("google messages", in: combined) {
             return true
         }
-        if appName == "signal" || combined.contains("signal desktop") {
+        if appName == "signal" || containsWord("signal desktop", in: combined) {
             return true
         }
-        if appName == "microsoft teams" || combined.contains("microsoft teams") {
+        if appName == "microsoft teams" || containsWord("microsoft teams", in: combined) {
             return true
         }
         return false
@@ -278,8 +340,12 @@ enum SurfaceClassifier {
         if containsAny(combined, socialNeedles) {
             return true
         }
+        if containsDomain("x.com", in: combined)
+            || containsDomain("threads.net", in: combined)
+            || containsDomain("threads.com", in: combined) {
+            return true
+        }
         if appName == "threads"
-            || combined.contains("threads.net")
             || windowTitle == "threads"
             || windowTitle.hasSuffix(" - threads")
             || windowTitle.hasSuffix(" — threads")
@@ -289,8 +355,59 @@ enum SurfaceClassifier {
         return false
     }
 
+    private static func isDomainLabelChar(_ ch: Character) -> Bool {
+        (ch.isASCII && (ch.isLetter || ch.isNumber)) || ch == "-"
+    }
+
+    private static func containsDomain(_ domain: String, in text: String) -> Bool {
+        var searchStart = text.startIndex
+        while searchStart < text.endIndex,
+              let range = text.range(of: domain, options: .caseInsensitive, range: searchStart..<text.endIndex) {
+            let validStart = range.lowerBound == text.startIndex
+                || !isDomainLabelChar(text[text.index(before: range.lowerBound)])
+            let validEnd: Bool
+            if range.upperBound == text.endIndex {
+                validEnd = true
+            } else {
+                let after = text[range.upperBound]
+                validEnd = !isDomainLabelChar(after) && after != "."
+            }
+            if validStart && validEnd {
+                return true
+            }
+            searchStart = range.upperBound
+        }
+        return false
+    }
+
+    private static func containsWord(_ needle: String, in text: String) -> Bool {
+        var searchStart = text.startIndex
+        while searchStart < text.endIndex,
+              let range = text.range(of: needle, options: .caseInsensitive, range: searchStart..<text.endIndex) {
+            let validStart: Bool
+            if range.lowerBound == text.startIndex {
+                validStart = true
+            } else {
+                let prev = text[text.index(before: range.lowerBound)]
+                validStart = !prev.isLetter && !prev.isNumber
+            }
+            let validEnd: Bool
+            if range.upperBound == text.endIndex {
+                validEnd = true
+            } else {
+                let next = text[range.upperBound]
+                validEnd = !next.isLetter && !next.isNumber
+            }
+            if validStart && validEnd {
+                return true
+            }
+            searchStart = range.upperBound
+        }
+        return false
+    }
+
     private static func containsAny(_ haystack: String, _ needles: Set<String>) -> Bool {
-        needles.contains(where: { haystack.contains($0) })
+        needles.contains(where: { containsWord($0, in: haystack) })
     }
 
     private static func normalize(_ value: String?) -> String? {
@@ -304,14 +421,7 @@ enum SurfaceClassifier {
         "com.microsoft.outlook",
         "com.readdle.smartemail-mac",
     ]
-    private static let emailHosts: Set<String> = [
-        "mail.google.com",
-        "outlook.office.com",
-        "outlook.live.com",
-        "mail.proton.me",
-        "app.fastmail.com",
-        "mail.superhuman.com",
-    ]
+    private static let emailHosts: Set<String> = EmailContextSupport.exactWebmailHosts
     private static let emailNeedles: Set<String> = [
         "gmail", "outlook", "apple mail", "proton mail", "fastmail", "superhuman"
     ]
@@ -326,18 +436,37 @@ enum SurfaceClassifier {
         "net.whatsapp.whatsapp",
         "com.apple.messages",
         "com.apple.mobilesms",
+        "im.riot.app",
+        "com.mattermost.desktop",
+        "org.zulip.zulip-electron",
+        "com.facebook.archon",
+        "com.facebook.archon.developerid",
+        "com.beeper.beeper-desktop",
+    ]
+    private static let nativeChatExactApps: Set<String> = [
+        "messages", "teams", "threads", "x"
+    ]
+    private static let nativeChatAppTokens: Set<String> = [
+        "slack", "discord", "ms-teams", "telegram", "whatsapp", "signal", "messenger",
+        "imessage", "apple messages", "google messages", "google chat", "microsoft teams",
+        "element", "mattermost", "zulip", "twitter", "reddit", "linkedin",
+        "hacker news", "mastodon", "bluesky", "beeper",
     ]
     private static let chatHosts: Set<String> = [
+        "slack.com",
         "app.slack.com",
         "teams.microsoft.com",
         "discord.com",
+        "telegram.org",
         "web.telegram.org",
+        "whatsapp.com",
         "web.whatsapp.com",
+        "messenger.com",
         "messages.google.com",
         "chat.google.com",
     ]
     private static let chatNeedles: Set<String> = [
-        "slack", "discord", "telegram", "whatsapp", "google chat"
+        "slack", "discord", "telegram", "whatsapp", "google chat", "imessage"
     ]
 
     private static let socialHosts: Set<String> = [
@@ -349,9 +478,10 @@ enum SurfaceClassifier {
         "bsky.app",
         "mastodon.social",
         "threads.net",
+        "threads.com",
     ]
     private static let socialNeedles: Set<String> = [
-        "reddit", "twitter", "x.com", "linkedin", "hacker news", "mastodon", "bluesky"
+        "reddit", "twitter", "linkedin", "hacker news", "mastodon", "bluesky"
     ]
 
     private static let codeBundles: Set<String> = [

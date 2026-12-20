@@ -186,14 +186,14 @@ final class WebUIWebKitContractTests: XCTestCase {
 
         // Adding a company filing rule auto-files m2 on the resulting push.
         _ = try await js(webView, "void window.webkit.messageHandlers.resonant.postMessage({ method: 'org.addRule', params: { folderId: '\(globex.id)', kind: 'company', value: 'co_dom_globex.com' } }), true") as Bool?
-        try await waitFor(webView, "[...document.querySelectorAll('.row')].find(r=>r.textContent.includes('Globex follow-up'))?.querySelector('.sub-folder')?.textContent === 'Globex'")
+        try await waitFor(webView, "document.querySelector('[data-folder-id=\"\(globex.id)\"] .c')?.textContent === '2'")
         XCTAssertEqual(bridge.assigner.folderByMeeting["m2"], globex.id, "auto-filed through Swift once a rule exists")
         XCTAssertTrue(bridge.ledger.handled.contains("m2"))
 
-        // 4. Tags set in Swift render on the row and in the sidebar.
+        // 4. Tags set in Swift render in the sidebar.
         bridge.tags.setTags(["deal"], for: "m2")
         _ = try await js(webView, "window.__resonantPush('feed.changed', null), true") as Bool?
-        try await waitFor(webView, "[...document.querySelectorAll('.sub-tags')].some(t=>t.textContent==='#deal')")
+        try await waitFor(webView, "document.querySelector('[data-tag-name=\"deal\"] .c')?.textContent === '1'")
 
         // 5. Opening the Projects + template menu renders without Base UI Menu.GroupLabel errors.
         _ = try await js(webView, """

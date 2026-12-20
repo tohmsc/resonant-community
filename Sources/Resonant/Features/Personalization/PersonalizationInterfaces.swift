@@ -16,6 +16,8 @@ struct DictationFeedbackEvent: Sendable, Equatable {
     /// Their presence in delivered text is the boost echoing itself, not the
     /// user confirming a name — sighting promotion must ignore them.
     var ctcAppliedTerms: [String]
+    /// True when this edit already surfaced a word-level learn/suggestion notice.
+    var didEmitWordLearnNotification: Bool
 
     init(
         pastedText: String,
@@ -26,7 +28,8 @@ struct DictationFeedbackEvent: Sendable, Equatable {
         capabilities: LearningCapabilities,
         appliedStylePolicy: AppliedStylePolicy = .none,
         wasEdited: Bool? = nil,
-        ctcAppliedTerms: [String] = []
+        ctcAppliedTerms: [String] = [],
+        didEmitWordLearnNotification: Bool = false
     ) {
         self.pastedText = pastedText
         self.editedText = editedText
@@ -37,6 +40,7 @@ struct DictationFeedbackEvent: Sendable, Equatable {
         self.appliedStylePolicy = appliedStylePolicy
         self.wasEdited = wasEdited ?? (pastedText != editedText)
         self.ctcAppliedTerms = ctcAppliedTerms
+        self.didEmitWordLearnNotification = didEmitWordLearnNotification
     }
 
     /// Source-compatible construction for callers that have not carried the
@@ -204,50 +208,6 @@ extension PersonalizationMemoryStore:
     PersonalizationEvaluationDataSource,
     FormattingPreferenceProviding {
     func recordFeedback(_ event: DictationFeedbackEvent) async {
-        guard event.capabilities.allowsCorrectionDerivedMutations else {
-            return
-        }
-        for correction in event.corrections {
-            await recordCorrection(
-                spoken: correction.spoken,
-                written: correction.written,
-                spokenIsRealWord: correction.spokenIsRealWord,
-                context: event.context,
-                capabilities: event.capabilities
-            )
-        }
-
-        await recordCorrectionEvent(
-            pastedText: event.pastedText,
-            editedText: event.editedText,
-            rawTranscript: event.rawTranscript,
-            corrections: event.corrections,
-            context: event.context,
-            wasEdited: event.wasEdited,
-            capabilities: event.capabilities
-        )
-        await recordStyleTransition(StyleTransitionFeedbackRequest(
-            pastedText: event.pastedText,
-            editedText: event.editedText,
-            context: event.context,
-            capabilities: event.capabilities,
-            appliedStylePolicy: event.appliedStylePolicy
-        ))
-        recordFormatCorrections(
-            pasted: event.pastedText,
-            edited: event.editedText,
-            context: event.context,
-            capabilities: event.capabilities
-        )
-        await recordScreenEntityUsage(
-            pastedText: event.pastedText,
-            editedText: event.editedText,
-            rawTranscript: event.rawTranscript,
-            corrections: event.corrections,
-            context: event.context,
-            boostInsertedTerms: Set(event.ctcAppliedTerms.map { $0.lowercased() }),
-            capabilities: event.capabilities
-        )
-        await saveChanges()
+        await performRecordFeedback(event)
     }
 }

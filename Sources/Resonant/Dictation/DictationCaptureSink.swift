@@ -1,5 +1,6 @@
 import Accelerate
 import Foundation
+import os
 
 /// Writes 16 kHz mono 16-bit PCM into a CAF file as samples arrive.
 ///
@@ -149,6 +150,46 @@ final class DictationCaptureSink: @unchecked Sendable {
         let arrivalUptime: TimeInterval
     }
 
+    private struct CommittedDeliveryWaiterState {
+        var continuation: CheckedContinuation<Void, Never>?
+        var timeoutTask: Task<Void, Never>?
+    }
+
+    private final class CommittedDeliveryWaiter: Sendable {
+        let token: UInt64
+        let requestedAt: TimeInterval
+        private let state: OSAllocatedUnfairLock<CommittedDeliveryWaiterState>
+
+        init(token: UInt64, requestedAt: TimeInterval, continuation: CheckedContinuation<Void, Never>) {
+            self.token = token
+            self.requestedAt = requestedAt
+            self.state = OSAllocatedUnfairLock(initialState: CommittedDeliveryWaiterState(
+                continuation: continuation,
+                timeoutTask: nil
+            ))
+        }
+
+        func attachTimeout(_ task: Task<Void, Never>) {
+            let cancelNow = state.withLock { s in
+                if s.continuation == nil { return true }
+                s.timeoutTask = task
+                return false
+            }
+            if cancelNow { task.cancel() }
+        }
+
+        func resume() {
+            let (cont, timer) = state.withLock { s -> (CheckedContinuation<Void, Never>?, Task<Void, Never>?) in
+                let pair = (s.continuation, s.timeoutTask)
+                s.continuation = nil
+                s.timeoutTask = nil
+                return pair
+            }
+            timer?.cancel()
+            cont?.resume()
+        }
+    }
+
     /// The oldest audio is kept when the cap is hit: those are the words
     /// spoken right after the press.
     static let defaultMaximumRetainedSamples = 10 * DictationAudioAnalyzer.sampleRate
@@ -195,6 +236,7 @@ final class DictationCaptureSink: @unchecked Sendable {
     private var firstKeptUptime: TimeInterval?
     private var lastDelivery: TimeInterval?
     private var lastCommittedRecordingDelivery: (token: UInt64, uptime: TimeInterval)?
+    private var committedDeliveryWaiter: CommittedDeliveryWaiter?
     private var lastNonZeroDelivery: TimeInterval?
     /// Arrival of the first buffer in the current run of exact-zero buffers;
     /// nil while the newest buffer had signal.
@@ -234,6 +276,66 @@ final class DictationCaptureSink: @unchecked Sendable {
                 return nil
             }
             return committed.uptime
+        }
+    }
+
+    /// Suspends until a buffer for `token` commits at or after `requestedAt`,
+    /// the recording ends, the task cancels, or `timeout` elapses.
+    func waitForCommittedDelivery(
+        for token: UInt64,
+        atOrAfter requestedAt: TimeInterval,
+        timeout: TimeInterval
+    ) async {
+        guard timeout > 0, !Task.isCancelled else { return }
+        let alreadyDone = stateLock.withLock {
+            !recording || activeToken != token || hasCommittedLocked(token: token, atOrAfter: requestedAt)
+        }
+        if alreadyDone { return }
+
+        let waiterSlot = OSAllocatedUnfairLock<CommittedDeliveryWaiter?>(initialState: nil)
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let waiter = CommittedDeliveryWaiter(token: token, requestedAt: requestedAt, continuation: continuation)
+                waiterSlot.withLock { $0 = waiter }
+                let (shouldStore, previous) = stateLock.withLock { () -> (Bool, CommittedDeliveryWaiter?) in
+                    if Task.isCancelled || !recording || activeToken != token || hasCommittedLocked(token: token, atOrAfter: requestedAt) {
+                        return (false, nil)
+                    }
+                    let old = committedDeliveryWaiter
+                    committedDeliveryWaiter = waiter
+                    return (true, old)
+                }
+                previous?.resume()
+                if !shouldStore {
+                    waiter.resume()
+                    return
+                }
+                let timeoutNanos = UInt64(max(1, (timeout * 1_000_000_000).rounded()))
+                let timer = Task { [weak self] in
+                    do { try await Task.sleep(nanoseconds: timeoutNanos) } catch { return }
+                    self?.clearWaiter(waiter)
+                    waiter.resume()
+                }
+                waiter.attachTimeout(timer)
+            }
+        } onCancel: {
+            if let waiter = waiterSlot.withLock({ $0 }) {
+                clearWaiter(waiter)
+                waiter.resume()
+            }
+        }
+    }
+
+    private func hasCommittedLocked(token: UInt64, atOrAfter requestedAt: TimeInterval) -> Bool {
+        guard let committed = lastCommittedRecordingDelivery, committed.token == token else { return false }
+        return committed.uptime >= requestedAt
+    }
+
+    private func clearWaiter(_ waiter: CommittedDeliveryWaiter) {
+        stateLock.withLock {
+            if committedDeliveryWaiter === waiter {
+                committedDeliveryWaiter = nil
+            }
         }
     }
     var keptSeconds: TimeInterval {
@@ -309,18 +411,18 @@ final class DictationCaptureSink: @unchecked Sendable {
     /// behind. Without it the caller owns disarming; an expiry already set is cleared.
     func arm(expiresAfter: TimeInterval? = nil) {
         let now = ProcessInfo.processInfo.systemUptime
-        stateLock.withLock {
+        let staleWaiter = stateLock.withLock { () -> CommittedDeliveryWaiter? in
             let expired = armed && isExpiredLocked(at: now)
             if armed, !expired {
                 if expiresAfter == nil { armExpiry = nil }
-                return
+                return nil
             }
             if expired {
                 streamingBuffer?.reset()
             }
             armExpiry = expiresAfter.map { now + $0 }
             armed = true
-            resetCaptureMetricsLocked()
+            let stale = resetCaptureMetricsLocked()
             retained = []
             retained.reserveCapacity(2 * DictationAudioAnalyzer.sampleRate)
             preRollChunkBoundaries.removeAll(keepingCapacity: true)
@@ -330,23 +432,28 @@ final class DictationCaptureSink: @unchecked Sendable {
             unforwardedRecordingHeadOverflowed = false
             streamingSyncedForRecording = false
             streamingDisabledForCapture = false
+            return stale
         }
+        staleWaiter?.resume()
     }
 
     /// Stops keeping audio that never became a recording. No effect once a
     /// recording has begun.
     func disarm() {
-        stateLock.withLock {
-            guard !recording else { return }
-            resetPreRollStateLocked(resetStreamingBuffer: true)
+        let staleWaiter = stateLock.withLock { () -> CommittedDeliveryWaiter? in
+            guard !recording else { return nil }
+            return resetPreRollStateLocked(resetStreamingBuffer: true)
         }
+        staleWaiter?.resume()
     }
 
     /// Opens the file, writes what was kept since `arm()`, and routes every
     /// later sample to it. The returned token names this recording for
     /// `finish` and `abort`.
     func beginRecording(to url: URL) throws -> UInt64 {
-        try ioLock.withLock {
+        var staleWaiter: CommittedDeliveryWaiter?
+        defer { staleWaiter?.resume() }
+        return try ioLock.withLock {
             if let stale = writer {
                 try? stale.finalize()
                 writer = nil
@@ -380,7 +487,7 @@ final class DictationCaptureSink: @unchecked Sendable {
                 nextToken &+= 1
                 let issuedToken = nextToken
                 if !armed {
-                    resetCaptureMetricsLocked()
+                    staleWaiter = resetCaptureMetricsLocked()
                 }
                 armed = true
                 armExpiry = nil
@@ -441,10 +548,11 @@ final class DictationCaptureSink: @unchecked Sendable {
             case recording(token: UInt64)
         }
 
+        var expiredWaiter: CommittedDeliveryWaiter?
         let route = stateLock.withLock { () -> AppendRoute in
             noteDeliveryLocked(at: arrivalUptime, hasNonZeroSignal: hasSignal)
             if armed && isExpiredLocked(at: arrivalUptime) {
-                resetPreRollStateLocked(resetStreamingBuffer: true)
+                expiredWaiter = resetPreRollStateLocked(resetStreamingBuffer: true)
                 return .ignore
             }
             guard armed, !chunk.isEmpty else { return .ignore }
@@ -474,6 +582,7 @@ final class DictationCaptureSink: @unchecked Sendable {
 
         switch route {
         case .ignore:
+            expiredWaiter?.resume()
             return
         case .preRoll:
             guard hasSignal else {
@@ -494,6 +603,8 @@ final class DictationCaptureSink: @unchecked Sendable {
         case .recording(let targetToken):
             let squaredSum = hasSignal ? Self.normalizedSquaredSum(chunk) : 0
             let chunkPowerDb = Self.powerDb(squaredSum: squaredSum, sampleCount: chunk.count)
+            var waiterToResume: CommittedDeliveryWaiter?
+            defer { waiterToResume?.resume() }
             ioLock.withLock {
                 guard let writer, recordingToken == targetToken, writeFailure == nil else {
                     return
@@ -518,6 +629,11 @@ final class DictationCaptureSink: @unchecked Sendable {
                     writeFailure = error.localizedDescription
                     inMemoryPCM.removeAll(keepingCapacity: false)
                     inMemoryPCMOverflowed = true
+                    waiterToResume = stateLock.withLock {
+                        let stale = committedDeliveryWaiter
+                        committedDeliveryWaiter = nil
+                        return stale
+                    }
                     return
                 }
 
@@ -532,6 +648,10 @@ final class DictationCaptureSink: @unchecked Sendable {
                     squaredSumSinceLastRead += squaredSum
                     sampleCountSinceLastRead += chunk.count
                     lastCommittedRecordingDelivery = (token: targetToken, uptime: arrivalUptime)
+                    if let waiter = committedDeliveryWaiter, waiter.token == targetToken, arrivalUptime >= waiter.requestedAt {
+                        committedDeliveryWaiter = nil
+                        waiterToResume = waiter
+                    }
 
                     if let buffer = streamingBuffer, buffer.isEnabled {
                         if !streamingSyncedForRecording {
@@ -590,7 +710,9 @@ final class DictationCaptureSink: @unchecked Sendable {
     /// Closes the recording named by `token`. Returns nil when that recording
     /// is no longer current.
     func finish(_ token: UInt64, effectiveEndUptime: TimeInterval? = nil) -> Summary? {
-        ioLock.withLock {
+        var staleWaiter: CommittedDeliveryWaiter?
+        defer { staleWaiter?.resume() }
+        return ioLock.withLock {
             guard recordingToken == token, let writer else { return nil }
             var failure = writeFailure
             let originalFrameCount = writtenFrameCount
@@ -624,7 +746,7 @@ final class DictationCaptureSink: @unchecked Sendable {
                 trimmedToEmpty: trimmedToEmpty,
                 canonicalSamples: canonicalSamples
             )
-            resetRecordingLocked(resetStreamingBuffer: false)
+            staleWaiter = resetRecordingLocked(resetStreamingBuffer: false)
             return summary
         }
     }
@@ -632,10 +754,12 @@ final class DictationCaptureSink: @unchecked Sendable {
     /// Closes the recording named by `token` without reporting it. The caller
     /// owns deleting the file.
     func abort(_ token: UInt64) {
+        var staleWaiter: CommittedDeliveryWaiter?
+        defer { staleWaiter?.resume() }
         ioLock.withLock {
             guard recordingToken == token else { return }
             try? writer?.finalize()
-            resetRecordingLocked(resetStreamingBuffer: true)
+            staleWaiter = resetRecordingLocked(resetStreamingBuffer: true)
         }
     }
 
@@ -699,7 +823,7 @@ final class DictationCaptureSink: @unchecked Sendable {
     }
 
     /// Call with `ioLock` held.
-    private func resetRecordingLocked(resetStreamingBuffer: Bool) {
+    private func resetRecordingLocked(resetStreamingBuffer: Bool) -> CommittedDeliveryWaiter? {
         writer = nil
         recordingToken = nil
         preRollFrameCount = 0
@@ -709,7 +833,7 @@ final class DictationCaptureSink: @unchecked Sendable {
         inMemoryPCMOverflowed = false
         chunkBoundaries.removeAll(keepingCapacity: false)
         droppedChunkBoundaries = false
-        stateLock.withLock {
+        return stateLock.withLock {
             // On normal finish, detach `streamingBuffer` without resetting it so
             // a subsequent `disarm()` (e.g. `AudioRecorder.retirePreRoll()`) cannot
             // invalidate the sealed buffer before `DictationStreamingController.finish`
@@ -720,12 +844,12 @@ final class DictationCaptureSink: @unchecked Sendable {
             streamingBuffer = nil
             recording = false
             activeToken = nil
-            resetPreRollStateLocked(resetStreamingBuffer: false)
+            return resetPreRollStateLocked(resetStreamingBuffer: false)
         }
     }
 
     /// Call with `stateLock` held.
-    private func resetPreRollStateLocked(resetStreamingBuffer: Bool) {
+    private func resetPreRollStateLocked(resetStreamingBuffer: Bool) -> CommittedDeliveryWaiter? {
         if resetStreamingBuffer {
             streamingBuffer?.reset()
         }
@@ -739,11 +863,13 @@ final class DictationCaptureSink: @unchecked Sendable {
         unforwardedRecordingHeadOverflowed = false
         streamingSyncedForRecording = false
         streamingDisabledForCapture = false
-        resetCaptureMetricsLocked()
+        return resetCaptureMetricsLocked()
     }
 
     /// Call with `stateLock` held.
-    private func resetCaptureMetricsLocked() {
+    private func resetCaptureMetricsLocked() -> CommittedDeliveryWaiter? {
+        let staleWaiter = committedDeliveryWaiter
+        committedDeliveryWaiter = nil
         keptFrameCount = 0
         firstKeptUptime = nil
         lastCommittedRecordingDelivery = nil
@@ -751,6 +877,7 @@ final class DictationCaptureSink: @unchecked Sendable {
         squaredSumSinceLastRead = 0
         sampleCountSinceLastRead = 0
         peakKeptPowerDb = -160
+        return staleWaiter
     }
 
     /// Call with `stateLock` held.

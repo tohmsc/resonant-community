@@ -38,17 +38,26 @@ final class NotchWindowManager {
         static let hoverIdle: Duration = .milliseconds(150)
         static let hoverRetracted: Duration = .milliseconds(220)
         static let hoverDisabled: Duration = .seconds(1)
-        static let fullscreenBackup: Duration = .seconds(5)
+        static let fullscreenBackup: Duration = .seconds(30)
+    }
+
+    private enum Metrics {
+        static let topHoverGateHeight: CGFloat = 64
     }
 
     private let coordinator: NotchCoordinator
     private unowned let appState: AppState
     private var panel: NSPanel?
     private var hoverTask: Task<Void, Never>?
+    private var hoverTaskGeneration: UInt64 = 0
     private var hoverPollingTask: Task<Void, Never>?
+    private var hoverPollingGeneration: UInt64 = 0
+    private weak var hoverPollingPanel: NSPanel?
     private var panelShrinkTask: Task<Void, Never>?
     private var fullscreenCheckTask: Task<Void, Never>?
     private var retractionRefreshTask: Task<Void, Never>?
+    private var mouseMovedGlobalMonitor: Any?
+    private var mouseMovedLocalMonitor: Any?
     private var isHoveringActivationArea = false
     private var lastTransitionTime: ContinuousClock.Instant = .now
     private var isHiddenForMissionControl = false
@@ -96,6 +105,7 @@ final class NotchWindowManager {
     /// Keyed by the pinned display ID; see `NotchScreenCache`.
     private let targetScreenCache: NotchScreenCache<Int?, TargetScreen>
     private var lastPinnedDisplayId: Int?
+    private var spaceFollowUpTask: Task<Void, Never>?
 
     nonisolated static func shouldHideOverlay(
         notchHiddenSetting: Bool,
@@ -124,6 +134,7 @@ final class NotchWindowManager {
         }
         setPanelMousePassThrough(panel, passThrough: true)
         panel.alphaValue = 0
+        panel.orderOut(nil)
     }
 
     init(coordinator: NotchCoordinator, appState: AppState) {
@@ -282,10 +293,8 @@ final class NotchWindowManager {
 
         if suppressed {
             retractionAnimationGeneration &+= 1
-            hoverTask?.cancel()
-            hoverTask = nil
-            hoverPollingTask?.cancel()
-            hoverPollingTask = nil
+            cancelHoverTask()
+            cancelHoverPollingTask()
             panelShrinkTask?.cancel()
             panelShrinkTask = nil
             fullscreenCheckTask?.cancel()
@@ -303,6 +312,7 @@ final class NotchWindowManager {
             if coordinator.homeHovered {
                 coordinator.homeHovered = false
             }
+            removeMouseMonitors()
             FloatingTooltipPresenter.shared.hideAll()
             setPanelMousePassThrough(panel, passThrough: true)
             panel.orderOut(nil)
@@ -326,10 +336,7 @@ final class NotchWindowManager {
                 setPanelMousePassThrough(panel, passThrough: true)
                 panel.setFrame(retractedFrame(screen: screen, size: size), display: true, animate: false)
                 panel.alphaValue = 0
-                if !isHiddenForMissionControl {
-                    IndicatorOverlayWindowSupport.beforeOverlayPresentation?()
-                    panel.orderFrontRegardless()
-                }
+                panel.orderOut(nil)
             } else if shouldRetractWhenIdle {
                 suppressRedundantRetractedResizeOnce = true
                 setPanelMousePassThrough(panel, passThrough: false)
@@ -355,7 +362,10 @@ final class NotchWindowManager {
                     panel.orderFrontRegardless()
                 }
             }
-            startHoverPolling(panel: panel)
+            installMouseMonitorsIfNeeded()
+            if coordinator.homeVisible || coordinator.isOpen(for: overlayMode) {
+                startHoverPolling(panel: panel)
+            }
             startFullscreenMonitoring()
             scheduleRetractionRefresh()
         }
@@ -363,12 +373,15 @@ final class NotchWindowManager {
 
     func teardown() {
         retractionAnimationGeneration &+= 1
-        hoverTask?.cancel()
-        hoverPollingTask?.cancel()
+        cancelHoverTask()
+        cancelHoverPollingTask()
         panelShrinkTask?.cancel()
         fullscreenCheckTask?.cancel()
         retractionRefreshTask?.cancel()
+        spaceFollowUpTask?.cancel()
+        spaceFollowUpTask = nil
         poofHideTask?.cancel()
+        removeMouseMonitors()
         poofController.teardown()
         FloatingTooltipPresenter.shared.hideAll()
         targetScreenCache.stopObserving()
@@ -401,8 +414,8 @@ final class NotchWindowManager {
         )
         IndicatorOverlayWindowSupport.configureFloatingPanel(
             panel,
-            level: NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3),
-            collectionBehavior: [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .canJoinAllApplications]
+            level: IndicatorOverlayWindowSupport.panelWindowLevel,
+            collectionBehavior: IndicatorOverlayWindowSupport.floatingCollectionBehavior
         )
         panel.backgroundColor   = .clear
         panel.isOpaque          = false
@@ -527,33 +540,138 @@ final class NotchWindowManager {
 
     // MARK: - Hover detection
 
-    private func startHoverPolling(panel: NSPanel) {
+    private func installMouseMonitorsIfNeeded() {
+        guard !isNotchOverlaySuppressed else { return }
+        if mouseMovedGlobalMonitor == nil {
+            mouseMovedGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleMouseMovedEvent()
+                }
+            }
+        }
+        if mouseMovedLocalMonitor == nil {
+            mouseMovedLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+                MainActor.assumeIsolated {
+                    self?.handleMouseMovedEvent()
+                }
+                return event
+            }
+        }
+    }
+
+    private func removeMouseMonitors() {
+        if let monitor = mouseMovedGlobalMonitor {
+            NSEvent.removeMonitor(monitor)
+            mouseMovedGlobalMonitor = nil
+        }
+        if let monitor = mouseMovedLocalMonitor {
+            NSEvent.removeMonitor(monitor)
+            mouseMovedLocalMonitor = nil
+        }
+    }
+
+    private func handleMouseMovedEvent() {
+        guard let panel, !isNotchOverlaySuppressed, !isHiddenForMissionControl else { return }
+        let mouseLocation = NSEvent.mouseLocation
+        if areScreensAsleep {
+            guard mouseLocation != mouseLocationWhenScreensSlept else { return }
+            areScreensAsleep = false
+            mouseLocationWhenScreensSlept = nil
+            startFullscreenMonitoring()
+        }
+        let screen = targetScreen()
+        let inTopZone = mouseLocation.y >= screen.frame.maxY - Metrics.topHoverGateHeight
+            && targetScreenHoverBounds(screen).contains(mouseLocation)
+        let hasActiveHoverState = hoverPollingTask != nil
+            || coordinator.homeVisible
+            || coordinator.homeHovered
+            || isHoveringActivationArea
+            || hoverTask != nil
+            || coordinator.isOpen(for: appState.settingsManager.overlayMode)
+        guard inTopZone || hasActiveHoverState else { return }
+
+        let shouldRevealHome = inTopZone
+            && hoverActivationFrame(for: panel, screen: screen).contains(mouseLocation)
+        setHomeHoverState(shouldRevealHome)
+        if shouldKeepHoverPolling(shouldRevealHome: shouldRevealHome), hoverPollingTask == nil {
+            startHoverPolling(panel: panel)
+        }
+    }
+
+    private func shouldKeepHoverPolling(shouldRevealHome: Bool) -> Bool {
+        if isNotchOverlaySuppressed || isHiddenForMissionControl || areScreensAsleep {
+            return false
+        }
+        if shouldRevealHome
+            || coordinator.homeVisible
+            || coordinator.homeHovered
+            || isHoveringActivationArea
+            || hoverTask != nil
+            || coordinator.isOpen(for: appState.settingsManager.overlayMode) {
+            return true
+        }
+        let screen = targetScreen()
+        let mouseLocation = NSEvent.mouseLocation
+        return mouseLocation.y >= screen.frame.maxY - Metrics.topHoverGateHeight
+            && targetScreenHoverBounds(screen).contains(mouseLocation)
+    }
+
+    @discardableResult
+    private func evaluateHover(panel: NSPanel) -> Bool {
+        let mouseLocation = NSEvent.mouseLocation
+        if areScreensAsleep {
+            // Moving the pointer wakes the displays, so a missed
+            // wake notification can't leave hover switched off.
+            guard mouseLocation != mouseLocationWhenScreensSlept else { return false }
+            areScreensAsleep = false
+            mouseLocationWhenScreensSlept = nil
+            startFullscreenMonitoring()
+        }
+        let screen = targetScreen()
+        let shouldRevealHome = targetScreenHoverBounds(screen).contains(mouseLocation)
+            && hoverActivationFrame(for: panel, screen: screen).contains(mouseLocation)
+        setHomeHoverState(shouldRevealHome)
+        return shouldRevealHome
+    }
+
+    private func cancelHoverTask() {
+        hoverTaskGeneration &+= 1
+        hoverTask?.cancel()
+        hoverTask = nil
+    }
+
+    private func cancelHoverPollingTask() {
+        hoverPollingGeneration &+= 1
         hoverPollingTask?.cancel()
-        hoverPollingTask = Task { [weak self] in
+        hoverPollingTask = nil
+        hoverPollingPanel = nil
+    }
+
+    private func startHoverPolling(panel: NSPanel) {
+        if hoverPollingTask != nil, hoverPollingPanel === panel {
+            return
+        }
+        cancelHoverPollingTask()
+        let generation = hoverPollingGeneration
+        hoverPollingPanel = panel
+        hoverPollingTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.hoverPollingGeneration == generation {
+                    self.hoverPollingTask = nil
+                    self.hoverPollingPanel = nil
+                }
+            }
             while !Task.isCancelled {
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    // NSEvent.mouseLocation (AppKit space) — Quartz events use a
-                    // flipped Y and can make the Dock edge trigger the notch zone.
-                    // Target-screen gate: an adjacent display sharing an edge with
-                    // the target (e.g. a screen physically below a pinned no-notch
-                    // display) puts its dock at y ≈ 0 in AppKit coords, matching
-                    // the target's maxY-based activation rect.
-                    let mouseLocation = NSEvent.mouseLocation
-                    if self.areScreensAsleep {
-                        // Moving the pointer wakes the displays, so a missed
-                        // wake notification can't leave hover switched off.
-                        guard mouseLocation != self.mouseLocationWhenScreensSlept else { return }
-                        self.areScreensAsleep = false
-                    }
-                    let screen = self.targetScreen()
-                    let shouldRevealHome = self.targetScreenHoverBounds(screen).contains(mouseLocation)
-                        && self.hoverActivationFrame(for: panel, screen: screen).contains(mouseLocation)
-                    self.setHomeHoverState(shouldRevealHome)
-                }
-                let interval = await MainActor.run { [weak self] in
-                    self?.hoverPollingInterval() ?? PollingInterval.hoverDisabled
-                }
+                guard let self, let currentPanel = self.panel, currentPanel === panel else { break }
+                // NSEvent.mouseLocation (AppKit space) — Quartz events use a
+                // flipped Y and can make the Dock edge trigger the notch zone.
+                // Target-screen gate: an adjacent display sharing an edge with
+                // the target (e.g. a screen physically below a pinned no-notch
+                // display) puts its dock at y ≈ 0 in AppKit coords, matching
+                // the target's maxY-based activation rect.
+                let shouldRevealHome = self.evaluateHover(panel: currentPanel)
+                guard self.shouldKeepHoverPolling(shouldRevealHome: shouldRevealHome) else { break }
+                let interval = self.hoverPollingInterval()
                 try? await Task.sleep(for: interval)
             }
         }
@@ -638,11 +756,17 @@ final class NotchWindowManager {
 
         isHoveringActivationArea = isHovering
         lastTransitionTime = now
-        hoverTask?.cancel()
+        cancelHoverTask()
 
         if isHovering {
             guard !coordinator.homeVisible else { return }
+            let generation = hoverTaskGeneration
             hoverTask = Task { @MainActor [weak self] in
+                defer {
+                    if let self, self.hoverTaskGeneration == generation {
+                        self.hoverTask = nil
+                    }
+                }
                 // Longer dwell when retracted to avoid accidental triggers at screen edge
                 let dwell: Duration = self?.isRetracted == true ? .milliseconds(400) : .milliseconds(350)
                 try? await Task.sleep(for: dwell)
@@ -668,6 +792,9 @@ final class NotchWindowManager {
                     if let panel = self.panel {
                         self.setPanelMousePassThrough(panel, passThrough: false)
                         panel.alphaValue = 1
+                        if !self.isHiddenForMissionControl {
+                            self.ensureNotchFrontAndOnActiveSpace()
+                        }
                         panel.setFrame(self.retractedFrame(screen: screen, size: size), display: true, animate: false)
                         let normalFrame = self.panelFrame(screen: screen, size: size)
                         NSAnimationContext.runAnimationGroup({ ctx in
@@ -675,6 +802,7 @@ final class NotchWindowManager {
                             ctx.timingFunction = NotchMotion.timingFunction
                             panel.animator().setFrame(normalFrame, display: true)
                         }, completionHandler: nil)
+                        self.startHoverPolling(panel: panel)
                     }
                     self.coordinator.homeVisible = true
                 } else {
@@ -682,11 +810,20 @@ final class NotchWindowManager {
                     // already correct when SwiftUI starts animating on the same frame.
                     self.resize(to: CGSize(width: NotchSizes.idleOpenWidth, height: NotchSizes.idleOpenHeight))
                     self.coordinator.homeVisible = true
+                    if let panel = self.panel {
+                        self.startHoverPolling(panel: panel)
+                    }
                 }
             }
         } else {
             guard coordinator.homeVisible else { return }
+            let generation = hoverTaskGeneration
             hoverTask = Task { @MainActor [weak self] in
+                defer {
+                    if let self, self.hoverTaskGeneration == generation {
+                        self.hoverTask = nil
+                    }
+                }
                 try? await Task.sleep(for: .milliseconds(200))
                 guard let self,
                       !Task.isCancelled,
@@ -714,10 +851,12 @@ final class NotchWindowManager {
                 self.setPanelMousePassThrough(panel, passThrough: true)
                 self.setFrameIfNeeded(panel, self.retractedFrame(screen: screen, size: size), animate: false)
                 panel.alphaValue = 0
+                panel.orderOut(nil)
             } else {
                 self.setPanelMousePassThrough(panel, passThrough: false)
                 panel.alphaValue = 1
                 self.setFrameIfNeeded(panel, self.panelFrame(screen: screen, size: size), animate: false)
+                self.ensureNotchFrontAndOnActiveSpace()
             }
             self.scheduleRetractionRefresh()
             self.startFullscreenMonitoring()
@@ -726,21 +865,66 @@ final class NotchWindowManager {
 
     @objc private func activeSpaceChanged() {
         guard !isNotchOverlaySuppressed else { return }
+        ensureNotchFrontAndOnActiveSpace(forceSpaceReattach: true)
         scheduleRetractionRefresh()
+        scheduleSpaceTransitionFollowUp()
+    }
+
+    func handleActivationPolicyChange() {
+        guard let panel, !isNotchOverlaySuppressed, !isHiddenForMissionControl else { return }
+        IndicatorOverlayWindowSupport.reassertPanelAfterActivationPolicyChange(panel)
+    }
+
+    private func ensureNotchFrontAndOnActiveSpace(forceSpaceReattach: Bool = false) {
+        guard let panel, !isNotchOverlaySuppressed, !isHiddenForMissionControl else { return }
+        _ = IndicatorOverlayWindowSupport.presentFloatingPanel(
+            panel,
+            forceSpaceReattach: forceSpaceReattach
+        )
+    }
+
+    private func scheduleSpaceTransitionFollowUp() {
+        spaceFollowUpTask?.cancel()
+        spaceFollowUpTask = Task { @MainActor [weak self] in
+            for delayMs in IndicatorSpaceRehomeBudget.followUpDelaysMs {
+                do {
+                    try await Task.sleep(for: .milliseconds(delayMs))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self,
+                      let panel = self.panel,
+                      !self.isNotchOverlaySuppressed,
+                      !self.isHiddenForMissionControl else { return }
+                if !panel.isOnActiveSpace {
+                    _ = IndicatorOverlayWindowSupport.presentFloatingPanel(
+                        panel,
+                        forceSpaceReattach: true
+                    )
+                }
+            }
+        }
     }
 
     @objc private func screensDidSleep() {
         areScreensAsleep = true
         mouseLocationWhenScreensSlept = NSEvent.mouseLocation
+        cancelHoverPollingTask()
+        fullscreenCheckTask?.cancel()
+        fullscreenCheckTask = nil
     }
 
     @objc private func screensDidWake() {
         guard areScreensAsleep else { return }
         areScreensAsleep = false
-        // Restart rather than wait out the slow interval, so the first tick
-        // after wake runs right away.
+        mouseLocationWhenScreensSlept = nil
         guard let panel, !isNotchOverlaySuppressed else { return }
-        startHoverPolling(panel: panel)
+        startFullscreenMonitoring()
+        scheduleRetractionRefresh()
+        let shouldRevealHome = evaluateHover(panel: panel)
+        if shouldKeepHoverPolling(shouldRevealHome: shouldRevealHome) {
+            startHoverPolling(panel: panel)
+        }
     }
 
     @objc private func notchIdleVisibleChanged() {
@@ -804,7 +988,8 @@ final class NotchWindowManager {
     /// Polls retraction state (fullscreen detection on non-notch screens).
     private func startFullscreenMonitoring() {
         fullscreenCheckTask?.cancel()
-        guard !isNotchOverlaySuppressed, shouldMonitorFullscreenState() else { return }
+        fullscreenCheckTask = nil
+        guard !isNotchOverlaySuppressed, !areScreensAsleep, shouldMonitorFullscreenState() else { return }
         fullscreenCheckTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.refreshRetractionState()
@@ -863,6 +1048,7 @@ final class NotchWindowManager {
                 let frame = retractedFrame(screen: screen, size: size)
                 guard Self.framesDiffer(panel.frame, frame) else {
                     panel.alphaValue = 0
+                    panel.orderOut(nil)
                     return
                 }
                 NSAnimationContext.runAnimationGroup({ ctx in
@@ -883,6 +1069,7 @@ final class NotchWindowManager {
             panel.alphaValue = 1
             let size = coordinator.preferredSize(for: appState.settingsManager.overlayMode)
             setFrameIfNeeded(panel, panelFrame(screen: screen, size: size), animate: false)
+            ensureNotchFrontAndOnActiveSpace()
         }
     }
 
@@ -990,9 +1177,12 @@ final class NotchWindowManager {
             // Reveal: snap the panel to the correct size above the screen, then
             // animate it sliding down into view.
             setPanelMousePassThrough(panel, passThrough: false)
-            let isCurrentlyRetracted = panel.frame.origin.y >= screen.frame.maxY - 1
+            let isCurrentlyRetracted = !panel.isVisible || panel.frame.origin.y >= screen.frame.maxY - 1
             if isCurrentlyRetracted {
                 panel.alphaValue = 1
+                if !isHiddenForMissionControl {
+                    ensureNotchFrontAndOnActiveSpace()
+                }
                 let aboveScreen = retractedFrame(screen: screen, size: size)
                 panel.setFrame(aboveScreen, display: true, animate: false)
                 NSAnimationContext.runAnimationGroup { ctx in
@@ -1005,13 +1195,25 @@ final class NotchWindowManager {
                 panel.alphaValue = 1
                 panel.setFrame(normalFrame, display: true, animate: false)
             }
+            if coordinator.homeVisible || coordinator.isOpen(for: appState.settingsManager.overlayMode) {
+                startHoverPolling(panel: panel)
+            }
             return
         }
 
         // --- Normal (non-retracted) path ---
         setPanelMousePassThrough(panel, passThrough: false)
-        let isExpanding = normalFrame.width > panel.frame.width + 1
+        panel.alphaValue = 1
+        let isExpanding = !panel.isVisible
+            || normalFrame.width > panel.frame.width + 1
             || normalFrame.height > panel.frame.height + 1
+
+        if !isHiddenForMissionControl && !panel.isVisible {
+            ensureNotchFrontAndOnActiveSpace()
+        }
+        if coordinator.homeVisible || coordinator.isOpen(for: appState.settingsManager.overlayMode) {
+            startHoverPolling(panel: panel)
+        }
 
         let isSmallChange = abs(normalFrame.height - panel.frame.height) < 50
             && abs(normalFrame.width - panel.frame.width) < 50
@@ -1130,6 +1332,7 @@ final class NotchWindowManager {
             panel.alphaValue = 0
             let size = self.lastContentSize ?? self.coordinator.preferredSize(for: self.appState.settingsManager.overlayMode)
             panel.setFrame(self.retractedFrame(screen: self.targetScreen(), size: size), display: true, animate: false)
+            panel.orderOut(nil)
         }
     }
 
@@ -1154,6 +1357,7 @@ final class NotchWindowManager {
             setPanelMousePassThrough(panel, passThrough: true)
             panel.setFrame(retractedFrame(screen: screen, size: size), display: true, animate: false)
             panel.alphaValue = 0
+            panel.orderOut(nil)
         } else {
             setPanelMousePassThrough(panel, passThrough: false)
             panel.alphaValue = 1
@@ -1161,6 +1365,10 @@ final class NotchWindowManager {
         }
         scheduleRetractionRefresh()
         startFullscreenMonitoring()
+        if !(shouldRetractWhenIdle && isRetractableCompactPresentation) {
+            ensureNotchFrontAndOnActiveSpace()
+        }
+        scheduleSpaceTransitionFollowUp()
     }
 
     private func hoverPollingInterval() -> Duration {

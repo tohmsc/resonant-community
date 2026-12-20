@@ -111,7 +111,7 @@ export function modelSupportsLanguage(m: SpeechModelLike, lang: string | null | 
 
 const usable = (m: SpeechModelLike) => !m.unavailableReason;
 const COHERE2_NANO_IDS = new Set(["cohere-transcribe-2-nano-q8", "cohere2Nano"]);
-const COHERE2_NANO_ANE_IDS = new Set(["cohere-transcribe-2-nano-ane"]);
+const COHERE2_NANO_ANE_IDS = new Set(["cohere-transcribe-2-nano-ane", "cohere2NanoANE"]);
 const COHERE2_LARGE_IDS = new Set(["cohere-transcribe-2-q8", "cohere2"]);
 /** Cyrillic languages where script-only filters (Parakeet v3/Ultra) cannot
  *  separate sibling languages (e.g. Ukrainian vs. Russian). */

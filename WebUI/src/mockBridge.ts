@@ -5,7 +5,7 @@
 // ships in the production bundle (WebUIBundle/index.html).
 
 import { getProjectMeetings, mergeTagLists, topicTags } from "./organization";
-import { mockRemoteMcpCall } from "./mockRemoteMcp";
+import { buildMockRemoteMcpStatus, mockRemoteMcpCall } from "./mockRemoteMcp";
 import type {
   AIBYOKProvider,
   AIEngineResolution,
@@ -39,6 +39,11 @@ import type {
   OnboardingSnapshot,
   PersonSummary,
   PersonalizationStatus,
+  WritingAutoBullets,
+  WritingOpeningCase,
+  WritingStyleRule,
+  WritingStyleScope,
+  WritingTrailingPeriod,
   MemoryStatus,
   PreviousRuleSnapshot,
   PrivacyExcludedApps,
@@ -72,6 +77,7 @@ import type {
 } from "./bridge";
 import { buildAgentSetupInstructions, resolveCommandTarget, validateWebhookUrl, webhookEndpointOrigin } from "./commands";
 import { applySidebarOrderUpdate, DEFAULT_SIDEBAR_ORDER, normalizeSidebarOrder, sortSidebarItems } from "./sidebarOrder";
+import { normalizeFolderEmoji } from "./components/FolderEmoji";
 
 const today = (h: number, m: number) => {
   const d = new Date();
@@ -170,7 +176,7 @@ function mockMeetings(): MeetingsToday {
                     savedFolderName: folder?.name ?? null,
                     savedFiledReason: mockOrg.filedReason["2"] ?? null,
                     savedFilingDismissed: mockOrg.dismissedFiling.has("2"),
-                    savedFolders: mockOrg.folders.map((f) => ({ id: f.id, name: f.name, count: f.itemIDs.length, builtIn: false, origin: f.origin })),
+                    savedFolders: mockOrg.folders.map((f) => ({ id: f.id, name: f.name, count: f.itemIDs.length, builtIn: false, origin: f.origin, emoji: f.emoji ?? null })),
                     savedSuggestions: folder
                       ? []
                       : [{ kind: "newFolder" as const, folderID: null, name: "Speedinvest", reason: "People from speedinvest.com are in this meeting" }],
@@ -188,7 +194,7 @@ function mockMeetings(): MeetingsToday {
       { id: "e2", title: "Weekly with Nik — onboarding drop-off", start: minutesFromNow(live ? -12 : 6), end: minutesFromNow(live ? 18 : 36), url: "https://meet.google.com/abc-defg-hij", attendees: 4 },
       { id: "e3", title: "Design review — monochrome canvas", start: minutesFromNow(95), end: minutesFromNow(125), url: "https://teams.microsoft.com/l/meetup-join/1", attendees: 3 },
       { id: "e4", title: "Coffee with Sara", start: minutesFromNow(180), end: minutesFromNow(210), url: null, attendees: 1 },
-    ],
+    ].filter((ev) => !mockHiddenEventIds.has(ev.id)),
   };
 }
 
@@ -209,8 +215,9 @@ interface MockPersonMergeRecord {
 }
 
 const mockDeletedIds = new Set<string>();
+const mockHiddenEventIds = new Set<string>();
 const mockOrg: {
-  folders: { id: string; name: string; itemIDs: string[]; origin: string }[];
+  folders: { id: string; name: string; itemIDs: string[]; origin: string; emoji?: string | null }[];
   tags: Record<string, string[]>;
   rules: FilingRuleDTO[];
   companyLinks: Record<string, { domains: string[]; members: string[]; excluded: string[]; hidden?: boolean; explicit?: boolean }>;
@@ -228,7 +235,7 @@ const mockOrg: {
   ? {
       folders: [
         { id: "leadership", name: "Team & Strategy", itemIDs: ["10"], origin: "template" },
-        { id: "f-speed", name: "Speedinvest", itemIDs: ["2"], origin: "user" },
+        { id: "f-speed", name: "Speedinvest", itemIDs: ["2"], origin: "user", emoji: "💼" },
       ],
       tags: { "2": ["onboarding"], "9": ["investors", "q4"], "7": ["brand"] },
       rules: [],
@@ -1099,7 +1106,7 @@ function mockOrganize(): HomeSnapshot {
     for (const it of agg) {
       if (!lastAt || it.date > lastAt) lastAt = it.date;
     }
-    return { id: f.id, name: f.name, count: agg.length, builtIn: false, origin: f.origin, lastAt };
+    return { id: f.id, name: f.name, count: agg.length, builtIn: false, origin: f.origin, emoji: f.emoji ?? null, lastAt };
   });
   const rawTags = [...tagCounts].map(([name, count]) => ({ name, count, lastAt: tagLastAt.get(name) ?? null }));
   const companyCustomOrder = mockSidebarOrder.customOrder.companies.map((raw) => {
@@ -1374,12 +1381,19 @@ function mockOrgApply(method: string, p: Record<string, unknown>): unknown {
       if (mockOrg.folders.some((x) => x.name.toLowerCase() === name.toLowerCase())) throw new Error(`A project called “${name}” already exists.`);
       const id = "f-" + Math.random().toString(36).slice(2, 8);
       const tmplId = typeof p.templateId === "string" && p.templateId ? p.templateId : null;
-      const folder = { id, name, itemIDs: [] as string[], origin: tmplId ? `template:${tmplId}` : String(p.origin ?? "user") };
+      const folder = { id, name, itemIDs: [] as string[], origin: tmplId ? `template:${tmplId}` : String(p.origin ?? "user"), emoji: normalizeFolderEmoji(typeof p.emoji === "string" ? p.emoji : null) };
       mockOrg.folders.push(folder);
       if (p.itemId) file(String(p.itemId), folder.id);
       return { ok: true, folderId: folder.id };
     }
-    case "org.renameFolder": { const x = f(p.folderId); if (x) x.name = String(p.name).trim(); return { ok: true }; }
+    case "org.renameFolder": {
+      const x = f(p.folderId);
+      if (x) {
+        x.name = String(p.name).trim();
+        if ("emoji" in p) x.emoji = normalizeFolderEmoji(typeof p.emoji === "string" ? p.emoji : null);
+      }
+      return { ok: true };
+    }
     case "org.deleteFolder": {
       const target = f(p.folderId);
       if (target) {
@@ -2284,6 +2298,7 @@ let mockFullSettings: FullSettings = {
   glassPillClearGlass: false,
   glassCircleEnabled: false,
   glassCircleHideWhenIdle: false,
+  glassCirclePositionPinned: false,
   isGlassCircleAtHome: true,
   labsAllIndicatorsEnabled: false,
   labsMeetingTagsEnabled: false,
@@ -2345,6 +2360,7 @@ let mockFullSettings: FullSettings = {
   polishLevelChat: "clean",
   polishLevelEmail: "polished",
   polishLevelOther: "clean",
+  writingStyleRules: [],
   dictationFinishingMode: "balanced",
   selectionTransformEnabled: true,
   emailSignoffName: "Thomas",
@@ -2356,6 +2372,7 @@ let mockFullSettings: FullSettings = {
   meetingEnhancementMode: "automatic",
   meetingAutoOpenEnhancedNotes: false,
   meetingAutoOpenFloatingNotes: false,
+  meetingAutoOpenLiveNotes: true,
   meetingVoiceprintLearningEnabled: true,
   meetingWebhookEnabled: false,
   meetingWebhookURL: "",
@@ -2421,6 +2438,95 @@ const hydrateMockWebhooks = (): CommandWebhookDTO[] =>
       secretHint: maskMockSecret(sec),
     };
   });
+
+const sanitizeRuleText = (raw: unknown, maxChars: number): string => {
+  if (typeof raw !== "string") return "";
+  return raw.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim().slice(0, maxChars);
+};
+
+const SURFACE_LABELS: Record<WritingStyleScope, string> = {
+  chat: "Messages",
+  email: "Email",
+  other: "Everything else",
+  app: "App",
+};
+
+const parseScope = (raw: unknown): WritingStyleScope | null => {
+  if (raw === "chat" || raw === "email" || raw === "other" || raw === "app") return raw;
+  return null;
+};
+
+const parseEnabled = (raw: unknown): boolean | null => {
+  if (raw === undefined) return true;
+  return typeof raw === "boolean" ? raw : null;
+};
+
+const parseOpeningCase = (raw: unknown): WritingOpeningCase => {
+  if (raw === "lowercase" || raw === "sentence_case") return raw;
+  return "default";
+};
+
+const parseTrailingPeriod = (raw: unknown): WritingTrailingPeriod => {
+  if (raw === "omit" || raw === "always") return raw;
+  return "default";
+};
+
+const parseAutoBullets = (raw: unknown): WritingAutoBullets =>
+  raw === "off" ? "off" : "default";
+
+const parsePolishLevel = (raw: unknown): "verbatim" | "clean" | "polished" | null => {
+  if (raw === "verbatim" || raw === "clean" || raw === "polished") return raw;
+  return null;
+};
+
+const mockRuleFields = (rec: Record<string, unknown>, enabled: boolean) => ({
+  openingCase: parseOpeningCase(rec.openingCase),
+  trailingPeriod: parseTrailingPeriod(rec.trailingPeriod),
+  autoBullets: parseAutoBullets(rec.autoBullets),
+  instruction: sanitizeRuleText(rec.instruction, 240),
+  enabled,
+});
+
+/** What differs between an app rule and a surface rule; null for an app rule with nothing to match. */
+const mockRuleTarget = (rec: Record<string, unknown>, scope: WritingStyleScope, index: number) => {
+  if (scope !== "app") return { scope, appMatch: null, polishLevel: null, fallbackId: `surface-${scope}`, fallbackLabel: SURFACE_LABELS[scope] };
+  const appMatch = sanitizeRuleText(rec.appMatch, 120);
+  if (!appMatch) return null;
+  return { scope, appMatch, polishLevel: parsePolishLevel(rec.polishLevel), fallbackId: `app-${index}`, fallbackLabel: appMatch };
+};
+
+const parseOneMockRule = (item: unknown, fallbackIndex: number): WritingStyleRule | null => {
+  if (typeof item !== "object" || item === null) return null;
+  const rec = Object.fromEntries(Object.entries(item));
+  const scope = parseScope(rec.scope);
+  const enabled = parseEnabled(rec.enabled);
+  if (!scope || enabled === null) return null;
+  const target = mockRuleTarget(rec, scope, fallbackIndex);
+  if (!target) return null;
+  const { fallbackId, fallbackLabel, ...fields } = target;
+  return {
+    id: sanitizeRuleText(rec.id, 80) || fallbackId,
+    ...fields,
+    label: sanitizeRuleText(rec.label, 80) || fallbackLabel,
+    ...mockRuleFields(rec, enabled),
+  };
+};
+
+const normalizeMockWritingStyleRules = (rawRules: unknown[]): WritingStyleRule[] => {
+  const out: WritingStyleRule[] = [];
+  const seenIds = new Set<string>();
+  const seenSurfaces = new Set<WritingStyleScope>();
+  for (const item of rawRules) {
+    if (out.length >= 32) break;
+    const rule = parseOneMockRule(item, out.length + 1);
+    if (!rule || seenIds.has(rule.id)) continue;
+    if (rule.scope !== "app" && seenSurfaces.has(rule.scope)) continue;
+    if (rule.scope !== "app") seenSurfaces.add(rule.scope);
+    seenIds.add(rule.id);
+    out.push(rule);
+  }
+  return out;
+};
 
 let mockPersonalization: PersonalizationStatus = {
   disclosureLocalMemory: "Learned memory is stored on this Mac. Cloud cleanup can use structured writing preferences without sending raw correction snippets.",
@@ -2657,7 +2763,7 @@ let mockModels: ModelsSnapshot = {
     dictationModel("qwen3-asr-0.6b", "Qwen3 ASR", "30 languages · Apple Neural Engine · ~1.7 GB", 1_750 * MB, LANGS_QWEN_30, false, "https://huggingface.co/FluidInference/qwen3-asr-0.6b-coreml", "qwen"),
     dictationModel("cohere-transcribe-q8", "Cohere Transcribe (Beta)", "14 languages · ANE · ~2 GB", 2_000 * MB, LANGS_COHERE_14, false, "https://huggingface.co/FluidInference/cohere-transcribe-coreml", "cohere"),
     dictationModel("cohere-transcribe-2-nano-q8", "Cohere Transcribe 2 Nano", "14 languages · auto-detect · 10 ms timings · Metal GPU · ~530 MB", 528 * MB, LANGS_COHERE_2_14, false, "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano", "cohere"),
-    dictationModel("cohere-transcribe-2-nano-ane", "Cohere Transcribe 2 Nano (ANE)", "14 languages · auto-detect · Neural Engine · low RAM · ~530 MB", 530 * MB, LANGS_COHERE_2_14, false, "https://huggingface.co/FluidInference/cohere-transcribe-2.0-nano-coreml", "cohere"),
+    dictationModel("cohere-transcribe-2-nano-ane", "Cohere Transcribe 2 Nano (ANE)", "14 languages · auto-detect · Neural Engine · low RAM · ~585 MB", 585 * MB, LANGS_COHERE_2_14, false, "https://huggingface.co/FluidInference/cohere-transcribe-2.0-nano-coreml", "cohere"),
     dictationModel("cohere-transcribe-2-q8", "Cohere Transcribe 2", "14 languages · auto-detect · 10 ms timings · Metal GPU · ~2.4 GB", 2_352 * MB, LANGS_COHERE_2_14, false, "https://huggingface.co/CohereLabs/cohere-transcribe-2.0", "cohere"),
   ].map((m) => (m.id === "parakeet-tdt-0.6b-v3" ? { ...m, isActive: true, isLoaded: true } : m))
     // ?modelDownloading=<id> shows that model mid-download.
@@ -2672,6 +2778,7 @@ let mockModels: ModelsSnapshot = {
     { id: "qwen3", displayName: "Qwen3 ASR", description: "30 languages with strong multilingual accuracy (~7 s caption lag).", sizeLabel: "~1.7 GB", isActive: false, isDefault: false, isDownloaded: false, isDownloading: false, downloadProgress: 0, sharesMemory: false, unavailableReason: null, note: null, error: null, maker: "qwen", supportedLanguages: LANGS_QWEN_30 },
     { id: "cohere", displayName: "Cohere Transcribe", description: "14 languages with highest local accuracy on supported languages.", sizeLabel: "~2 GB", isActive: false, isDefault: false, isDownloaded: false, isDownloading: false, downloadProgress: 0, sharesMemory: false, unavailableReason: null, note: "Uses your macOS system locale (falls back to English when unsupported).", error: null, maker: "cohere", supportedLanguages: LANGS_COHERE_14 },
     { id: "cohere2Nano", displayName: "Cohere Transcribe 2 Nano", description: "Fast 450M multilingual model with auto-detect and word timings across 14 languages.", sizeLabel: "~530 MB", isActive: false, isDefault: false, isDownloaded: false, isDownloading: false, downloadProgress: 0, sharesMemory: false, unavailableReason: null, note: null, error: null, maker: "cohere", supportedLanguages: LANGS_COHERE_2_14 },
+    { id: "cohere2NanoANE", displayName: "Cohere Transcribe 2 Nano (ANE)", description: "14 languages with auto-detect and 10 ms word timings in ~60 MB RAM on Neural Engine.", sizeLabel: "~585 MB", isActive: false, isDefault: false, isDownloaded: false, isDownloading: false, downloadProgress: 0, sharesMemory: false, unavailableReason: null, note: null, error: null, maker: "cohere", supportedLanguages: LANGS_COHERE_2_14 },
     { id: "cohere2", displayName: "Cohere Transcribe 2", description: "Highest-accuracy 2B Cohere model with auto-detect and word timings across 14 languages.", sizeLabel: "~2.4 GB", isActive: false, isDefault: false, isDownloaded: false, isDownloading: false, downloadProgress: 0, sharesMemory: false, unavailableReason: null, note: null, error: null, maker: "cohere", supportedLanguages: LANGS_COHERE_2_14 },
   ],
   speakers: [
@@ -3072,7 +3179,7 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
   }
   if (method.startsWith("mcp.remote")) {
     await new Promise((r) => setTimeout(r, 60));
-    return mockRemoteMcpCall(method, params);
+    return mockRemoteMcpCall(method, params, Boolean(mockFullSettings.hipaaMode));
   }
   switch (method) {
     case "home.snapshot":
@@ -3101,6 +3208,20 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
         mockLive.continuingId = null;
       }
       return mockMeetings();
+    case "meetings.setEventHidden": {
+      const id =
+        typeof params === "object" && params !== null && "eventId" in params && typeof params.eventId === "string"
+          ? params.eventId.trim()
+          : "";
+      const hidden =
+        typeof params === "object" && params !== null && "hidden" in params && params.hidden === true;
+      if (id) {
+        if (hidden) mockHiddenEventIds.add(id);
+        else mockHiddenEventIds.delete(id);
+      }
+      queueMicrotask(() => window.__resonantPush?.("meeting.changed", null));
+      return mockMeetings();
+    }
     case "meetings.joinAndRecord":
       mockLive.recordingOverride = true;
       return mockMeetings();
@@ -3737,6 +3858,9 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
         next.sidebarHiddenShortcuts = [...mockOrg.sidebarHiddenShortcuts];
         queueMicrotask(() => window.__resonantPush?.("feed.changed", null));
       }
+      if (Array.isArray(p.patch.writingStyleRules)) {
+        next.writingStyleRules = normalizeMockWritingStyleRules(p.patch.writingStyleRules);
+      }
       if (p.patch.aiCommandReplyMode !== undefined) {
         if (p.patch.aiCommandReplyMode === "adaptive" || p.patch.aiCommandReplyMode === "pill" || p.patch.aiCommandReplyMode === "openApp") {
           next.aiCommandReplyMode = p.patch.aiCommandReplyMode;
@@ -3744,13 +3868,24 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
           next.aiCommandReplyMode = mockFullSettings.aiCommandReplyMode;
         }
       }
+      const { showInDock, launchAtLogin, betaUpdates, dictationAtBottom, hipaaMode = false } = next;
+      if (hipaaMode) {
+        next.cloudPersonalizationExamplesEnabled = false;
+      }
+      if (hipaaMode !== mockPersonalization.hipaaMode) {
+        mockPersonalization = { ...mockPersonalization, hipaaMode, cloudExamplesEnabled: false, effectiveCloudExamplesEnabled: false };
+        queueMicrotask(() => window.__resonantPush?.("mcp.remoteChanged", buildMockRemoteMcpStatus(hipaaMode)));
+      } else if (typeof p.patch.cloudPersonalizationExamplesEnabled === "boolean") {
+        const enabled = p.patch.cloudPersonalizationExamplesEnabled && !hipaaMode;
+        next.cloudPersonalizationExamplesEnabled = enabled;
+        mockPersonalization = {
+          ...mockPersonalization,
+          cloudExamplesEnabled: enabled,
+          effectiveCloudExamplesEnabled: enabled,
+        };
+      }
       mockFullSettings = next;
-      mockSettings = {
-        showInDock: mockFullSettings.showInDock,
-        launchAtLogin: mockFullSettings.launchAtLogin,
-        betaUpdates: mockFullSettings.betaUpdates,
-        dictationAtBottom: mockFullSettings.dictationAtBottom,
-      };
+      mockSettings = { showInDock, launchAtLogin, betaUpdates, dictationAtBottom };
       return mockFullSettings;
     }
     case "dictionary.list":
@@ -3869,7 +4004,7 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
     case "personalization.status":
       return mockPersonalization;
     case "personalization.setCloudExamples": {
-      const { enabled } = params as { enabled: boolean };
+      const enabled = (params as { enabled: boolean }).enabled && !mockPersonalization.hipaaMode;
       mockPersonalization = { ...mockPersonalization, cloudExamplesEnabled: enabled, effectiveCloudExamplesEnabled: enabled };
       return mockPersonalization;
     }
@@ -4093,7 +4228,7 @@ export async function mock(method: string, params: unknown): Promise<unknown> {
       return mockMeetings();
     case "calendar.state":
     case "calendar.connect":
-      return { status: "authorized", eventsToday: 3, accounts: [{ title: "thomas@gmail.com", kind: "google", calendars: 4 }, { title: "iCloud", kind: "icloud", calendars: 2 }] } satisfies CalendarState;
+      return { status: "authorized", eventsToday: mockMeetings().events.length, accounts: [{ title: "thomas@gmail.com", kind: "google", calendars: 4 }, { title: "iCloud", kind: "icloud", calendars: 2 }] } satisfies CalendarState;
     case "calendar.openAccounts":
       return { ok: true };
     case "meetings.detail":

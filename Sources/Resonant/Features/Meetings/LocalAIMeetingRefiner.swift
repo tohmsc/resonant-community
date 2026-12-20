@@ -207,6 +207,17 @@ enum LocalAIMeetingRefiner {
         return "\(scheme)://\(host):\(effectivePort)"
     }
 
+    static func normalizedEndpointIdentity(of rawURL: String) -> String? {
+        guard let origin = endpointOrigin(of: rawURL) else { return nil }
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: trimmed) else { return nil }
+        var normalizedPath = components.percentEncodedPath
+        while normalizedPath.hasSuffix("/") {
+            normalizedPath.removeLast()
+        }
+        return "\(origin)\(normalizedPath)"
+    }
+
     static func normalizedBaseURL(from rawURL: String) -> URL? {
         guard isAllowedEndpointURL(rawURL) else { return nil }
         var trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)

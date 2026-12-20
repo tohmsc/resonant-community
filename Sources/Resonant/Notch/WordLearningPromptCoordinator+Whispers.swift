@@ -6,14 +6,12 @@ import Foundation
 struct MemoryWhisperHooks {
     var onMemoryPresented: (@MainActor (MemoryNote, LearningPromptSurface) -> Void)?
     var onUndoMemory: (@MainActor (MemoryNote, LearningPromptSurface) -> Void)?
-    /// Caps how often the quieter memories may show. Nil: no caps.
+    /// Awaited undo handlers returning whether persistence succeeded before showing "Undone".
+    var onUndoMemoryAsync: (@MainActor (MemoryNote, LearningPromptSurface) async -> Bool)?
+    var onUndoAutoLearnedAsync: (@MainActor ([WordLearningPair], LearningPromptSurface) async -> Bool)?
+    var canPresent: (@MainActor () -> Bool)?
     var noveltyLedger: MemoryWhisperNoveltyLedger?
-    /// How long a passive whisper holds on a surface, when that differs
-    /// from the coordinator's prompt duration (the liquid-glass surfaces
-    /// are briefer).
     var passiveDurationProvider: (@MainActor (LearningPromptSurface) -> TimeInterval?)?
-    /// Lets a prompt leave the indicator's own surface for a better one
-    /// (the caret that was just edited).
     var surfaceOverride: (@MainActor (WordLearningPrompt, LearningPromptSurface) -> LearningPromptSurface)?
 
     /// Where `prompt` is shown, given the indicator's own surface, and for

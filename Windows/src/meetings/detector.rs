@@ -140,6 +140,9 @@ const ACTIVE_CALL_CONTROL_HINTS: &[&str] = &[
 ];
 
 fn is_browser_process_or_title(lower_proc: &str, lower_title: &str) -> bool {
+    if lower_proc.contains("msedgewebview2") {
+        return false;
+    }
     const BROWSER_HINTS: &[&str] = &[
         "chrome",
         "msedge",
@@ -159,6 +162,59 @@ fn is_browser_process_or_title(lower_proc: &str, lower_title: &str) -> bool {
         || lower_title.contains(" - brave")
 }
 
+fn browser_process_hint(
+    process_or_title: &str,
+    lower_proc: &str,
+    lower_title: &str,
+) -> Option<String> {
+    if lower_proc.contains("msedgewebview2") {
+        return None;
+    }
+    const BROWSERS: &[(&str, &str, &str)] = &[
+        ("msedge", "msedge.exe", " - microsoft edge"),
+        ("chrome", "chrome.exe", " - google chrome"),
+        ("firefox", "firefox.exe", " - mozilla firefox"),
+        ("brave", "brave.exe", " - brave"),
+        ("vivaldi", "vivaldi.exe", " - vivaldi"),
+        ("opera", "opera.exe", " - opera"),
+        ("arc", "arc.exe", " - arc"),
+        ("chromium", "chromium.exe", " - chromium"),
+    ];
+    if !lower_proc.contains(" - ") {
+        for &(needle, exe_hint, _) in BROWSERS {
+            if lower_proc.contains(needle) {
+                let trimmed = process_or_title.trim();
+                if trimmed.to_ascii_lowercase().ends_with(".exe") {
+                    return Some(trimmed.to_string());
+                }
+                return Some(exe_hint.to_string());
+            }
+        }
+        if lower_proc.contains("edge") {
+            let trimmed = process_or_title.trim();
+            if trimmed.to_ascii_lowercase().ends_with(".exe") {
+                return Some(trimmed.to_string());
+            }
+            return Some("msedge.exe".to_string());
+        }
+    }
+    for &(_, exe_hint, title_suffix) in BROWSERS {
+        if lower_title.contains(title_suffix) {
+            return Some(exe_hint.to_string());
+        }
+    }
+    None
+}
+
+/// Returns true when a detected meeting comes from a browser process/title
+/// or a browser-hosted app (such as Google Meet).
+pub fn is_browser_meeting(detected: &DetectedMeetingApp) -> bool {
+    is_browser_process_or_title(
+        &detected.process_hint.to_ascii_lowercase(),
+        &detected.window_title.to_ascii_lowercase(),
+    ) || detected.app_name.eq_ignore_ascii_case("Google Meet")
+}
+
 fn has_active_call_controls_hint(lower_title: &str) -> bool {
     ACTIVE_CALL_CONTROL_HINTS
         .iter()
@@ -171,7 +227,7 @@ fn has_explicit_end_signal(lower_title: &str) -> bool {
         .any(|k| lower_title.contains(k))
 }
 
-fn contains_google_meet_code(lower_title: &str) -> bool {
+pub(crate) fn extract_google_meet_code(lower_title: &str) -> Option<String> {
     for part in lower_title.split(|c: char| !c.is_ascii_lowercase() && c != '-') {
         let segs: Vec<&str> = part.split('-').collect();
         if segs.len() == 3
@@ -180,16 +236,26 @@ fn contains_google_meet_code(lower_title: &str) -> bool {
             && segs[2].len() == 3
             && segs.iter().all(|s| s.chars().all(|c| c.is_ascii_lowercase()))
         {
-            return true;
+            return Some(part.to_string());
         }
     }
-    false
+    None
+}
+
+fn contains_google_meet_code(lower_title: &str) -> bool {
+    extract_google_meet_code(lower_title).is_some()
 }
 
 pub fn detect_meeting_from_window(process_or_title: &str, window_title: &str) -> Option<DetectedMeetingApp> {
     let lower_proc = process_or_title.to_ascii_lowercase();
     let lower_title = window_title.to_ascii_lowercase();
     let is_browser = is_browser_process_or_title(&lower_proc, &lower_title);
+    let browser_hint = if is_browser {
+        browser_process_hint(process_or_title, &lower_proc, &lower_title)
+    } else {
+        None
+    };
+    let hint_or = |native: &str| browser_hint.clone().unwrap_or_else(|| native.to_string());
 
     // Browser tabs showing an explicit "meeting ended" / "you left" banner without live
     // call controls must not be treated as an active call (PR #193).
@@ -208,7 +274,7 @@ pub fn detect_meeting_from_window(process_or_title: &str, window_title: &str) ->
             return Some(DetectedMeetingApp {
                 app_name: "Zoom".to_string(),
                 window_title: window_title.to_string(),
-                process_hint: "Zoom.exe".to_string(),
+                process_hint: hint_or("Zoom.exe"),
                 conferencing_url: extract_meeting_url(window_title, "zoom.us"),
                 can_start_room_mode: false,
             });
@@ -235,7 +301,7 @@ pub fn detect_meeting_from_window(process_or_title: &str, window_title: &str) ->
             return Some(DetectedMeetingApp {
                 app_name: "Microsoft Teams".to_string(),
                 window_title: window_title.to_string(),
-                process_hint: "ms-teams.exe".to_string(),
+                process_hint: hint_or("ms-teams.exe"),
                 conferencing_url: extract_meeting_url(window_title, "teams.microsoft.com"),
                 can_start_room_mode: false,
             });
@@ -251,7 +317,7 @@ pub fn detect_meeting_from_window(process_or_title: &str, window_title: &str) ->
             return Some(DetectedMeetingApp {
                 app_name: "Google Meet".to_string(),
                 window_title: window_title.to_string(),
-                process_hint: process_or_title.to_string(),
+                process_hint: hint_or(process_or_title),
                 conferencing_url: extract_meeting_url(window_title, "meet.google.com"),
                 can_start_room_mode: false,
             });
@@ -263,7 +329,7 @@ pub fn detect_meeting_from_window(process_or_title: &str, window_title: &str) ->
         return Some(DetectedMeetingApp {
             app_name: "Webex".to_string(),
             window_title: window_title.to_string(),
-            process_hint: "Webex.exe".to_string(),
+            process_hint: hint_or("Webex.exe"),
             conferencing_url: extract_meeting_url(window_title, "webex.com"),
             can_start_room_mode: false,
         });
@@ -273,7 +339,7 @@ pub fn detect_meeting_from_window(process_or_title: &str, window_title: &str) ->
         return Some(DetectedMeetingApp {
             app_name: "Slack Huddle".to_string(),
             window_title: window_title.to_string(),
-            process_hint: "slack.exe".to_string(),
+            process_hint: hint_or("slack.exe"),
             conferencing_url: None,
             can_start_room_mode: false,
         });
@@ -283,7 +349,7 @@ pub fn detect_meeting_from_window(process_or_title: &str, window_title: &str) ->
         return Some(DetectedMeetingApp {
             app_name: "Discord".to_string(),
             window_title: window_title.to_string(),
-            process_hint: "Discord.exe".to_string(),
+            process_hint: hint_or("Discord.exe"),
             conferencing_url: None,
             can_start_room_mode: false,
         });
@@ -535,6 +601,11 @@ mod tests {
     fn detects_google_meet_and_teams_titles() {
         let meet = detect_meeting_from_window("msedge.exe", "Meet - abc-defg-hij - Microsoft Edge").unwrap();
         assert_eq!(meet.app_name, "Google Meet");
+        assert!(meet.conferencing_url.is_none());
+        assert_eq!(
+            extract_google_meet_code(&meet.window_title.to_ascii_lowercase()).as_deref(),
+            Some("abc-defg-hij")
+        );
 
         let teams = detect_meeting_from_window("ms-teams.exe", "Weekly Sync | Microsoft Teams").unwrap();
         assert_eq!(teams.app_name, "Microsoft Teams");
@@ -684,5 +755,45 @@ mod tests {
         assert_eq!(any_pid_matches_with(Some(&pids), "   ", lookup), None);
         assert_eq!(any_pid_matches_with(Some(&pids), "Zoom.exe", lookup), Some(true));
         assert_eq!(any_pid_matches_with(Some(&pids), "Slack.exe", lookup), Some(false));
+    }
+
+    #[test]
+    fn browser_meeting_check_separates_browsers_from_native_desktop_apps() {
+        let meet_chrome = detect_meeting_from_window("chrome.exe", "Meet - Daily Sync").unwrap();
+        assert!(is_browser_meeting(&meet_chrome));
+
+        let meet_edge =
+            detect_meeting_from_window("msedge.exe", "Meet - abc-defg-hij - Microsoft Edge")
+                .unwrap();
+        assert!(is_browser_meeting(&meet_edge));
+
+        let teams_browser = detect_meeting_from_window(
+            "chrome.exe",
+            "Weekly Sync | Microsoft Teams - Google Chrome",
+        )
+        .unwrap();
+        assert!(is_browser_meeting(&teams_browser));
+        assert_eq!(teams_browser.process_hint, "chrome.exe");
+        assert!(matches_tracked_process_exe(&teams_browser.process_hint, "chrome.exe"));
+        assert!(!matches_tracked_process_exe(&teams_browser.process_hint, "ms-teams.exe"));
+
+        let zoom_browser = detect_meeting_from_window(
+            "msedge.exe",
+            "Zoom Meeting - Microsoft Edge",
+        )
+        .unwrap();
+        assert!(is_browser_meeting(&zoom_browser));
+        assert_eq!(zoom_browser.process_hint, "msedge.exe");
+        assert!(matches_tracked_process_exe(&zoom_browser.process_hint, "msedge.exe"));
+        assert!(!matches_tracked_process_exe(&zoom_browser.process_hint, "Zoom.exe"));
+
+        let teams_desktop =
+            detect_meeting_from_window("ms-teams.exe", "Weekly Sync | Microsoft Teams").unwrap();
+        assert!(!is_browser_meeting(&teams_desktop));
+        assert_eq!(teams_desktop.process_hint, "ms-teams.exe");
+
+        let zoom_desktop = detect_meeting_from_window("Zoom.exe", "Zoom Meeting").unwrap();
+        assert!(!is_browser_meeting(&zoom_desktop));
+        assert_eq!(zoom_desktop.process_hint, "Zoom.exe");
     }
 }

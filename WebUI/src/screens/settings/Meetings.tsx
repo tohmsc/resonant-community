@@ -28,6 +28,7 @@ import { byPlatform, isWindowsPlatform, localizeCopy, thisDevice } from "../../p
 import { ensureSpeakerModels } from "../SettingsModels";
 import { SettingsError, SettingsSelect, ToggleRow } from "./shared";
 import { errorText, useFullSettings } from "./useFullSettings";
+import { useOptionalMeetings } from "../../meetings";
 import { VoiceMergeSettings } from "./VoiceMergeSettings";
 
 /** Settings › Meetings. On the page: Record meetings, Start (Ask, Automatically,
@@ -252,6 +253,11 @@ export function MeetingsSettings({ onBack }: { onBack?: () => void }) {
               description={s?.meetingUseSelectedMicrophone ? `Fixed mic (${selectedMicName}) instead of following the active call.` : "Off: follows the mic your call is using."}
             >
               <Switch.Root className="sw" checked={Boolean(s?.meetingUseSelectedMicrophone)} disabled={!s} onCheckedChange={(v) => void update({ meetingUseSelectedMicrophone: v })} aria-label="Use fixed meeting microphone">
+                <Switch.Thumb className="sw-th" />
+              </Switch.Root>
+            </SettingsRow>
+            <SettingsRow title="Open recording notes when a call starts" description="Resonant shows the call’s notes page as soon as recording begins.">
+              <Switch.Root className="sw" checked={s?.meetingAutoOpenLiveNotes !== false} disabled={!s} onCheckedChange={(next) => void update({ meetingAutoOpenLiveNotes: next })} aria-label="Open recording notes when a call starts">
                 <Switch.Thumb className="sw-th" />
               </Switch.Root>
             </SettingsRow>
@@ -528,9 +534,20 @@ const ACCOUNT_KIND: Record<CalendarState["accounts"][number]["kind"], string> = 
   google: "Google", icloud: "iCloud", exchange: "Exchange", local: localizeCopy("On this Mac"), other: "Calendar",
 };
 
+function formatCalendarTodayCount(
+  cal: CalendarState | null,
+  meetings: { data: { calendarAccess: boolean; events: readonly unknown[] } | null } | null,
+): string {
+  if (!cal) return "";
+  const count = meetings?.data?.calendarAccess ? meetings.data.events.length : cal.eventsToday;
+  if (count === 0) return "No meetings today";
+  return count === 1 ? "1 meeting today" : `${count} meetings today`;
+}
+
 /** Calendar: connect it, and see which accounts (Google, iCloud, Exchange)
  *  Resonant reads. Accounts come from macOS Calendar's Internet Accounts. */
 function CalendarRow({ onChanged }: { onChanged: () => void }) {
+  const meetings = useOptionalMeetings();
   const [cal, setCal] = useState<CalendarState | null>(null);
   const [busy, setBusy] = useState(false);
   const refresh = useCallback(() => call("calendar.state").then(setCal).catch(() => undefined), []);
@@ -539,7 +556,11 @@ function CalendarRow({ onChanged }: { onChanged: () => void }) {
     // Coming back from System Settings after allowing access.
     const onFocus = () => { refresh(); };
     addEventListener("focus", onFocus);
-    return () => removeEventListener("focus", onFocus);
+    const offMeeting = onPush((e) => { if (e.name === "meeting.changed") void refresh(); });
+    return () => {
+      removeEventListener("focus", onFocus);
+      offMeeting();
+    };
   }, [refresh]);
 
   const connect = async () => {
@@ -549,7 +570,7 @@ function CalendarRow({ onChanged }: { onChanged: () => void }) {
 
   const on = cal?.status === "authorized";
   const hasGoogle = cal?.accounts.some((a) => a.kind === "google");
-  const today = cal ? (cal.eventsToday === 0 ? "No meetings today" : cal.eventsToday === 1 ? "1 meeting today" : `${cal.eventsToday} meetings today`) : "";
+  const today = formatCalendarTodayCount(cal, meetings);
   return (
     <div className="set set-cal" id="sec-calendar">
       <div className="set-cal-main">
@@ -975,7 +996,9 @@ function LocalSyncCard() {
           ? "Pairing"
           : st.isRunning
             ? (st.pairedDevices.length > 0 ? `${st.pairedDevices.length} paired` : "Ready")
-            : "Starting…";
+            : st.pairedDevices.length === 0
+              ? "Ready to pair"
+              : "Starting…";
 
   const statusLine = !st
     ? "Checking the local sync service…"
@@ -989,7 +1012,9 @@ function LocalSyncCard() {
             ? `Last synced ${formatTimestamp(st.lastSyncedAt)}.`
             : st.isRunning
               ? "Listening on this network. No account or cloud involved."
-              : "Starting the local sync listener…";
+              : st.pairedDevices.length === 0
+                ? "Ready to pair an iPhone. Start pairing below to connect over Wi-Fi and AWDL."
+                : "Starting the local sync listener…";
 
   const shownError = actionErr ?? st?.lastError ?? null;
 

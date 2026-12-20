@@ -101,6 +101,6 @@ export function SettingsScreen({
 }
 
 function PrivacySettings({ onBack, onClearedWorkspace }: { onBack?: () => void; onClearedWorkspace: () => void }) {
-  const { s, update } = useFullSettings();
-  return <PrivacyScreen s={s} onUpdate={update} onBack={onBack} onClearedWorkspace={onClearedWorkspace} />;
+  const { s, error, load, update } = useFullSettings();
+  return <PrivacyScreen s={s} settingsError={error} onRetrySettings={() => void load(true)} onUpdate={update} onBack={onBack} onClearedWorkspace={onClearedWorkspace} />;
 }

@@ -409,6 +409,12 @@ extension AppState {
         notificationObservers.observe(NSWorkspace.didWakeNotification, center: wsCenter) { [weak self] _ in
             MainActor.assumeIsolated { self?.handleSystemDidWake() }
         }
+        notificationObservers.observe(NSWorkspace.screensDidSleepNotification, center: wsCenter) { [weak self] _ in
+            MainActor.assumeIsolated { self?.setDisplaySleepState(true) }
+        }
+        notificationObservers.observe(NSWorkspace.screensDidWakeNotification, center: wsCenter) { [weak self] _ in
+            MainActor.assumeIsolated { self?.setDisplaySleepState(false) }
+        }
         notificationObservers.observe(NSWorkspace.sessionDidResignActiveNotification, center: wsCenter) { [weak self] _ in
             MainActor.assumeIsolated { self?.handleSessionDidResignActive() }
         }
@@ -488,8 +494,10 @@ extension AppState {
                     self.retireSpeculativePreRollForVeto()
                     self.retireBackgroundMicrophoneForLock()
                     self.cancelActiveNonMemoCaptureForLock()
+                    self.syncUserPresenceServices()
                 } else {
                     self.syncRunawayPreRollVeto(disarmIfVetoed: false)
+                    self.syncUserPresenceServices()
                     if self.modelRegistry.activeIsReady {
                         self.scheduleDeferredHotMicResumeIfNeeded()
                     } else if self.settingsManager.lowLatencyMode,
@@ -572,7 +580,7 @@ extension AppState {
         reason: String,
         includeLocalCapture: Bool = true
     ) {
-        meetingStartOwnership.cancel()
+        markMeetingStartCancelledIfInFlight()
 
         if includeLocalCapture, isStartingRecording {
             disarmStartingRecordingWatchdog()
@@ -612,6 +620,7 @@ extension AppState {
         audioWarmUpRecoveryCoordinator.cancelPendingActivation()
         audioRecorder.teardownWarmSession()
         setLowLatencyWarmActivity(false)
+        syncUserPresenceServices()
     }
 
     func finishSystemSleepPreparation(
@@ -662,6 +671,8 @@ extension AppState {
         guard stillOwnsTransition(), isSystemSleeping, !isShuttingDown else { return }
         await workspaceSyncEngine.stopAndWait()
         guard stillOwnsTransition(), isSystemSleeping, !isShuttingDown else { return }
+        await localMeetingSyncManager.stopAndDrain()
+        guard stillOwnsTransition(), isSystemSleeping, !isShuttingDown else { return }
         meetingContextDetector.stop()
     }
 
@@ -671,12 +682,14 @@ extension AppState {
         retireSpeculativePreRollForVeto()
         retireBackgroundMicrophoneForLock()
         cancelActiveNonMemoCaptureForLock()
+        syncUserPresenceServices()
     }
 
     func handleScreenUnlocked() {
         runawayGuard.isInitialScreenLockPending = false
         runawayGuard.isScreenLocked = false
         syncRunawayPreRollVeto(disarmIfVetoed: false)
+        syncUserPresenceServices()
         scheduleDeferredHotMicResumeIfNeeded()
     }
 
@@ -686,12 +699,14 @@ extension AppState {
         retireSpeculativePreRollForVeto()
         retireBackgroundMicrophoneForLock()
         cancelActiveNonMemoCaptureForLock()
+        syncUserPresenceServices()
     }
 
     func handleSessionDidBecomeActive() {
         runawayGuard.isInitialSessionActivePending = false
         runawayGuard.isSessionResigned = false
         syncRunawayPreRollVeto(disarmIfVetoed: false)
+        syncUserPresenceServices()
         scheduleDeferredHotMicResumeIfNeeded()
     }
 

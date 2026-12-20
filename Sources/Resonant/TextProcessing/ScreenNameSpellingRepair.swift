@@ -38,19 +38,29 @@ enum ScreenNameSpellingRepair {
         _ text: String,
         using packet: ContextPacket,
         maxReplacements: Int,
-        protectedValues: [String] = []
+        protectedValues: [String] = [],
+        fallbackSenderName: String? = nil
     ) -> (text: String, count: Int) {
         guard maxReplacements > 0, !text.isEmpty else { return (text, 0) }
         let words = screenNameWords(from: packet)
         guard !words.targets.isEmpty else { return (text, 0) }
 
+        let isEmailSurface = packet.surface.kind == .email
+        let emailClosingProtectedRanges = isEmailSurface
+            ? ContextualEntityRepair.protectedClosingRanges(
+                in: text,
+                fallbackSenderName: fallbackSenderName,
+                isEmailSurface: true
+            )
+            : []
         let merged = repairMergedSplitNames(
             text,
             targetWords: words.targets,
             allParts: words.all,
             targetNames: words.targetNames,
             maxReplacements: maxReplacements,
-            protectedValues: protectedValues
+            protectedValues: protectedValues,
+            extraProtectedRanges: emailClosingProtectedRanges
         )
         let working = merged.text
         let remainingBudget = maxReplacements - merged.count
@@ -65,7 +75,20 @@ enum ScreenNameSpellingRepair {
         }
         let foldedParts = Set(partKeys.map(\.folded))
         let fullRange = NSRange(working.startIndex..., in: working)
+        let workingClosingProtectedRanges = isEmailSurface
+            ? ContextualEntityRepair.protectedClosingRanges(
+                in: working,
+                fallbackSenderName: fallbackSenderName,
+                isEmailSurface: true
+            )
+            : []
         let protectedRanges = protectedRanges(in: working, values: protectedValues)
+            + workingClosingProtectedRanges
+        let directAddressRanges = ContextualEntityRepair.directAddressTokenRanges(
+            in: working,
+            fallbackSenderName: fallbackSenderName,
+            isEmailSurface: isEmailSurface
+        )
         var replacements: [(range: Range<String.Index>, value: String)] = []
 
         for match in titleCaseTokenRegex.matches(in: working, range: fullRange) {
@@ -78,9 +101,20 @@ enum ScreenNameSpellingRepair {
             let foldedToken = folded(token)
             guard !foldedParts.contains(foldedToken) else { continue }
 
+            let directAddress = directAddressRanges.contains(match.range)
+                || hasGermanDirectGreetingPrefix(before: range, in: working)
             var candidates: [String] = []
-            for entry in partKeys where phoneticallyMatches(token, entry.part) {
-                if !candidates.contains(where: { folded($0) == entry.folded }) {
+            for entry in partKeys {
+                let matched = phoneticallyMatches(token, entry.part)
+                    || (isFrontVowelSpellingVariant(token, entry.part)
+                        && (directAddress
+                            || hasMatchingFollowingSurname(
+                                after: range,
+                                in: working,
+                                candidate: entry.part,
+                                targetNames: words.targetNames
+                            )))
+                if matched, !candidates.contains(where: { folded($0) == entry.folded }) {
                     candidates.append(entry.part)
                 }
             }
@@ -114,14 +148,15 @@ enum ScreenNameSpellingRepair {
         allParts: [String],
         targetNames: [[String]],
         maxReplacements: Int,
-        protectedValues: [String]
+        protectedValues: [String],
+        extraProtectedRanges: [NSRange] = []
     ) -> (text: String, count: Int) {
         guard maxReplacements > 0, !targetWords.isEmpty, !text.isEmpty else { return (text, 0) }
         let fullRange = NSRange(text.startIndex..., in: text)
         let matches = splitNamePairRegex.matches(in: text, range: fullRange)
         guard !matches.isEmpty else { return (text, 0) }
 
-        let protectedRanges = protectedRanges(in: text, values: protectedValues)
+        let protectedRanges = protectedRanges(in: text, values: protectedValues) + extraProtectedRanges
         let foldedAll = Set(allParts.map(folded))
         var replacements: [(range: Range<String.Index>, value: String)] = []
 
@@ -317,16 +352,96 @@ enum ScreenNameSpellingRepair {
         if soundKey(spoken) == soundKey(target), distance <= maxEditDistance {
             return true
         }
-        guard fSpoken.count >= 4, fTarget.count >= 4,
-              distance <= 4,
-              initialSoundClass(fSpoken) == initialSoundClass(fTarget) else {
+        guard fSpoken.count >= 4, fTarget.count >= 4 else {
             return false
         }
         if ContextEntityExtractor.isCommonDictionaryWord(fSpoken),
            !ContextEntityExtractor.isFramedPersonalName(spoken) {
             return false
         }
+        guard distance <= 4,
+              initialSoundClass(fSpoken) == initialSoundClass(fTarget) else {
+            return false
+        }
         return extendedPhoneticKey(fSpoken) == extendedPhoneticKey(fTarget)
+    }
+
+    private static let frontVowelGroup: Set<Character> = ["e", "i", "y"]
+
+    /// Matches equal-length names (4+ letters) that share an identical
+    /// consonant skeleton and differ only in front-vowel spelling (`e`/`i`/`y`),
+    /// such as "Ilona"/"Elona", "Elina"/"Elena", "Erwin"/"Irwin".
+    /// Restricted by callers to direct address or surname-corroborated mentions
+    /// so third-person pairs like "Evan"/"Ivan" are never rewritten blindly.
+    static func isFrontVowelSpellingVariant(_ spoken: String, _ target: String) -> Bool {
+        let a = folded(spoken).filter(\.isLetter)
+        let b = folded(target).filter(\.isLetter)
+        guard a.count >= 4, a.count == b.count else { return false }
+        if ContextEntityExtractor.isCommonDictionaryWord(a),
+           !ContextEntityExtractor.isFramedPersonalName(spoken) {
+            return false
+        }
+        let distance = CorrectionDiffEngine.levenshtein(a, b)
+        let maxVowelDiffs = a.count >= 5 ? 2 : 1
+        guard distance >= 1, distance <= maxVowelDiffs else { return false }
+        for (chA, chB) in zip(a, b) where chA != chB {
+            if !frontVowelGroup.contains(chA) || !frontVowelGroup.contains(chB) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func hasGermanDirectGreetingPrefix(
+        before range: Range<String.Index>,
+        in text: String
+    ) -> Bool {
+        let prefix = String(text[..<range.lowerBound])
+        return prefix.range(
+            of: #"(?i)(?:^|[\n.!?]\s*)(?:hallo|servus|moin|grüezi|liebe[rs]?|guten\s+(?:morgen|tag|abend))[\s,]+$"#,
+            options: .regularExpression
+        ) != nil
+    }
+
+    private static func hasMatchingFollowingSurname(
+        after range: Range<String.Index>,
+        in text: String,
+        candidate: String,
+        targetNames: [[String]]
+    ) -> Bool {
+        followingNameMatchesTarget(
+            after: range,
+            in: text,
+            targetPart: candidate,
+            targetNames: targetNames,
+            requireFollowingPart: true
+        )
+    }
+
+    private static func followingNameMatchesTarget(
+        after range: Range<String.Index>,
+        in text: String,
+        targetPart: String,
+        targetNames: [[String]],
+        requireFollowingPart: Bool
+    ) -> Bool {
+        var rest = String(text[range.upperBound...])
+        var followingParts: [String] = []
+        while let match = followingTitleCaseWordRegex.firstMatch(
+            in: rest,
+            range: NSRange(rest.startIndex..., in: rest)
+        ), let wordRange = Range(match.range(at: 1), in: rest),
+           let matchedRange = Range(match.range, in: rest) {
+            followingParts.append(folded(String(rest[wordRange])))
+            rest = String(rest[matchedRange.upperBound...])
+        }
+        guard !followingParts.isEmpty else { return !requireFollowingPart }
+        let foldedTarget = folded(targetPart)
+        return targetNames.contains { name in
+            name.indices.contains { index in
+                name[index] == foldedTarget && name.dropFirst(index + 1).starts(with: followingParts)
+            }
+        }
     }
 
     static func initialSoundClass(_ foldedWord: String) -> Character {
@@ -396,23 +511,13 @@ enum ScreenNameSpellingRepair {
         replacement: String,
         targetNames: [[String]]
     ) -> Bool {
-        var rest = String(text[range.upperBound...])
-        var followingParts: [String] = []
-        while let match = followingTitleCaseWordRegex.firstMatch(
-            in: rest,
-            range: NSRange(rest.startIndex..., in: rest)
-        ), let wordRange = Range(match.range(at: 1), in: rest),
-           let matchedRange = Range(match.range, in: rest) {
-            followingParts.append(folded(String(rest[wordRange])))
-            rest = String(rest[matchedRange.upperBound...])
-        }
-        guard !followingParts.isEmpty else { return true }
-        let replacement = folded(replacement)
-        return targetNames.contains { name in
-            name.indices.contains { index in
-                name[index] == replacement && name.dropFirst(index + 1).starts(with: followingParts)
-            }
-        }
+        followingNameMatchesTarget(
+            after: range,
+            in: text,
+            targetPart: replacement,
+            targetNames: targetNames,
+            requireFollowingPart: false
+        )
     }
 
     private static func isSentenceInitial(_ range: Range<String.Index>, in text: String) -> Bool {

@@ -23,10 +23,18 @@ final class MeetingNoteAutosaver {
         notepad: MeetingNotepad,
         expectedActiveJSONLPath: String? = nil,
         canPersist: (@Sendable () -> Bool)? = nil,
-        serializeMutation: (@Sendable (UUID, @escaping @Sendable () async -> Void) async -> Void)? = nil
+        serializeMutation: (@Sendable (UUID, @escaping @Sendable () async -> Void) async -> Void)? = nil,
+        onNotesChanged: (@MainActor (_ snapshot: MeetingNotepad.Snapshot, _ liveNotesChanged: Bool, _ postMeetingNotesChanged: Bool) -> Void)? = nil
     ) {
         stop(for: notepad)
+        var lastLiveNotes = notepad.liveNotes
+        var lastPostMeetingNotes = notepad.postMeetingNotes
         notepad.onChange = { [weak self] snapshot in
+            let liveChanged = snapshot.liveNotes != lastLiveNotes
+            let postChanged = snapshot.postMeetingNotes != lastPostMeetingNotes
+            lastLiveNotes = snapshot.liveNotes
+            lastPostMeetingNotes = snapshot.postMeetingNotes
+            onNotesChanged?(snapshot, liveChanged, postChanged)
             self?.schedule(
                 sessionID: sessionID,
                 snapshot: snapshot,

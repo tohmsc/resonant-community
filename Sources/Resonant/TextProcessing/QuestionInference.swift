@@ -6,7 +6,7 @@ import Foundation
 /// actions: ambiguous text is left untouched and is not treated as evidence
 /// for a trailing-period preference.
 enum QuestionInference {
-    private struct Token {
+    struct Token {
         let value: String
         let beginsWithUppercase: Bool
     }
@@ -28,9 +28,12 @@ enum QuestionInference {
         "far", "long", "many", "much", "often", "old", "soon",
     ]
 
+    private static let mayPermissionSubjects: Set<String> = ["i", "we"]
     private static let subjectPronouns: Set<String> = [
         "i", "you", "we", "they", "he", "she", "it",
     ]
+    private static let nonHasHaveAuxiliaries: Set<String> = ["have", "had"]
+    private static let threeTokenSubjectAuxiliaries: Set<String> = ["doesn't", "didn't", "has"]
     private static let subjectStarters: Set<String> = subjectPronouns.union([
         "the", "this", "that", "these", "those",
         "anyone", "anybody", "everyone", "everybody",
@@ -53,12 +56,15 @@ enum QuestionInference {
         "can't", "couldn't", "won't", "wouldn't", "shouldn't",
         "haven't", "hasn't",
     ]
-    private static let whAuxiliaries = directAuxiliaries
+    private static let directAndNegativeAuxiliaries = directAuxiliaries
+        .union(otherNegativeAuxiliaries)
+    private static let whAuxiliaries = directAndNegativeAuxiliaries
         .union(doAuxiliaries)
         .union(haveAuxiliaries)
         .union(negativeDoAuxiliaries)
-        .union(otherNegativeAuxiliaries)
         .union(["may"])
+    private static let embeddedPredicatesOrAuxiliaries = embeddedMainPredicates
+        .union(whAuxiliaries)
 
     /// A later finite predicate is evidence that the wh-clause is the subject
     /// of a statement: "what matters is..." / "who gets access depends...".
@@ -96,6 +102,9 @@ enum QuestionInference {
     private static let continuationAbbreviations: Set<String> = [
         "co", "dept", "e.g", "etc", "fig", "i.e", "inc", "ltd", "vs",
     ]
+    private static let protectedAbbreviations = titleAbbreviations
+        .union(continuationAbbreviations)
+    private static let nameAmbiguousAuxiliaries: Set<String> = ["will", "would"]
 
     /// Rewrites only a single ordinary sentence-final period. When the caller
     /// intentionally left punctuation unterminated, it may append `?` to a
@@ -154,7 +163,7 @@ enum QuestionInference {
             return true
         }
         if whOpeners.contains(first) {
-            return isWhQuestion(tokens)
+            return isWhQuestion(body: body, tokens: tokens)
         }
         return isAuxiliaryQuestion(tokens)
     }
@@ -165,57 +174,38 @@ enum QuestionInference {
         let second = tokens[1]
 
         if first == "may" {
-            guard second.value == "i" || second.value == "we" else { return false }
-            // "Mei, I need to follow up" transcribes as "May I need to follow
-            // up" — a finite or stative continuation cannot be the bare
-            // infinitive a permission question requires, so treat it as
-            // homophone fallout, not a question. Verbs that are valid both
-            // ways ("think", "have") stay question-eligible; fail open.
+            guard mayPermissionSubjects.contains(second.value) else { return false }
+            // "Mei, I need to follow up" transcribes as "May I need to follow up" — a finite
+            // or stative continuation cannot be a permission question.
             if tokens.count >= 3, mayPermissionImpossibleContinuations.contains(tokens[2].value) {
                 return false
             }
             return true
         }
-        if negativeDoAuxiliaries.contains(first) {
-            // "Don't you forget..." is commonly an emphatic imperative.
-            // Past- and third-person forms with a subject plus predicate are
-            // substantially clearer inversions.
-            guard first != "don't", tokens.count >= 3 else { return false }
-            return hasSubjectEvidence(
-                second,
-                tokenCount: tokens.count,
-                auxiliary: first
-            )
+        if threeTokenSubjectAuxiliaries.contains(first) {
+            // "Don't you forget..." is commonly an emphatic imperative and falls through;
+            // "doesn't"/"didn't"/"has" with subject + predicate are clearer inversions.
+            guard tokens.count >= 3 else { return false }
+            return hasSubjectEvidence(second, tokenCount: tokens.count, auxiliary: first)
+        }
+        if first == "do" {
+            // Bare "do" opens everyday imperatives ("Do the work.", "Do that.", "Do it now.").
+            return bareDoSubjectPronouns.contains(second.value)
         }
         if doAuxiliaries.contains(first) {
-            // "Do it now" is imperative; unlike the other personal pronouns,
-            // `it` is not positive subject evidence after bare `do`.
-            guard second.value != "it" else { return false }
-            return hasSubjectEvidence(second, tokenCount: tokens.count, auxiliary: first)
+            return isNonBareDoQuestion(tokens)
         }
-        if haveAuxiliaries.contains(first) {
-            if first == "has" {
-                guard tokens.count >= 3 else { return false }
-                return hasSubjectEvidence(
-                    second,
-                    tokenCount: tokens.count,
-                    auxiliary: first
-                )
-            }
-            // Keeps "Have you tried..." while rejecting possessive/narrative
-            // fragments such as "Had the meeting earlier."
+        if nonHasHaveAuxiliaries.contains(first) {
+            // Keeps "Have you tried..." while rejecting fragments like "Had the meeting earlier."
             return subjectPronouns.subtracting(["it"]).contains(second.value)
         }
-        if otherNegativeAuxiliaries.contains(first) {
-            return hasSubjectEvidence(second, tokenCount: tokens.count, auxiliary: first)
-        }
-        if directAuxiliaries.contains(first) {
+        if directAndNegativeAuxiliaries.contains(first) {
             return hasSubjectEvidence(second, tokenCount: tokens.count, auxiliary: first)
         }
         return false
     }
 
-    private static func isWhQuestion(_ tokens: [Token]) -> Bool {
+    private static func isWhQuestion(body: String, tokens: [Token]) -> Bool {
         guard tokens.count >= 2 else { return false }
         let first = tokens[0].value
         let second = tokens[1].value
@@ -224,28 +214,17 @@ enum QuestionInference {
         if whAuxiliaries.contains(second) {
             guard tokens.count >= 3 else { return false }
             if ["how", "when", "where", "why"].contains(first) {
-                let auxiliary = second
-                let minimumCount = copulaAuxiliaries.contains(auxiliary) ? 3 : 4
+                let minimumCount = copulaAuxiliaries.contains(second) ? 3 : 4
                 guard tokens.count >= minimumCount,
-                      hasSubjectEvidence(
-                        tokens[2],
-                        tokenCount: tokens.count,
-                        auxiliary: auxiliary
-                      )
+                      hasSubjectEvidence(tokens[2], tokenCount: tokens.count, auxiliary: second)
                 else { return false }
+            } else if first == "which" {
+                return isInvertedWhichQuestion(body: body, tokens: tokens, auxiliary: second)
+                    && !hasEmbeddedMainPredicate(in: tokens, startingAt: 3)
             } else if whSubjectOpeners.contains(first),
-                      !hasSubjectEvidence(
-                        tokens[2],
-                        tokenCount: tokens.count,
-                        auxiliary: second
-                      ),
-                      hasPlausibleEmbeddedMatrixPredicate(
-                        in: tokens,
-                        startingAt: 3
-                      ) {
-                // "Who can attend gets priority" has the same prefix as a
-                // direct wh-subject question. A later finite-looking predicate
-                // makes it an embedded subject clause, so fail closed.
+                      !hasSubjectEvidence(tokens[2], tokenCount: tokens.count, auxiliary: second),
+                      hasPlausibleEmbeddedMatrixPredicate(in: tokens, startingAt: 3) {
+                // "Who can attend gets priority" is an embedded subject clause, so fail closed.
                 return false
             }
             return !hasEmbeddedMainPredicate(in: tokens, startingAt: 3)
@@ -259,16 +238,11 @@ enum QuestionInference {
             return !hasEmbeddedMainPredicate(in: tokens, startingAt: 4)
         }
 
-        // Quantified how-questions: "How long will it take" /
-        // "How many users are affected".
+        // Quantified how-questions: "How long will it take" / "How many users are affected".
         if first == "how", howModifiers.contains(second) {
             if tokens.count >= 4,
                whAuxiliaries.contains(tokens[2].value),
-               hasSubjectEvidence(
-                    tokens[3],
-                    tokenCount: tokens.count,
-                    auxiliary: tokens[2].value
-               ) {
+               hasSubjectEvidence(tokens[3], tokenCount: tokens.count, auxiliary: tokens[2].value) {
                 return !hasEmbeddedMainPredicate(in: tokens, startingAt: 4)
             }
             if tokens.count >= 5, whAuxiliaries.contains(tokens[3].value) {
@@ -276,9 +250,7 @@ enum QuestionInference {
             }
         }
 
-        // Wh-subject questions do not invert: "Who broke the build", "What
-        // happened", "Which failed". A later matrix predicate or an explicit
-        // clause subject makes the shape an embedded declarative clause.
+        // Wh-subject questions do not invert: "Who broke the build", "What happened", "Which failed".
         if whSubjectOpeners.contains(first) {
             guard !subjectStarters.contains(second),
                   whSubjectPredicates.contains(second),
@@ -296,7 +268,7 @@ enum QuestionInference {
     ) -> Bool {
         guard index < tokens.count else { return false }
         return tokens[index...].contains {
-            embeddedMainPredicates.contains($0.value) || whAuxiliaries.contains($0.value)
+            embeddedPredicatesOrAuxiliaries.contains($0.value)
         }
     }
 
@@ -308,8 +280,7 @@ enum QuestionInference {
 
         for candidateIndex in index..<tokens.count {
             let value = tokens[candidateIndex].value
-            if embeddedMainPredicates.contains(value)
-                || whAuxiliaries.contains(value) {
+            if embeddedPredicatesOrAuxiliaries.contains(value) {
                 return true
             }
 
@@ -325,7 +296,7 @@ enum QuestionInference {
         return false
     }
 
-    private static func hasSubjectEvidence(
+    static func hasSubjectEvidence(
         _ token: Token,
         tokenCount: Int,
         auxiliary: String
@@ -337,7 +308,7 @@ enum QuestionInference {
 
         // "Will Smith..." is lexically ambiguous between inversion and a
         // person's name, so preserve it rather than manufacturing a question.
-        return auxiliary != "will" && auxiliary != "would"
+        return !nameAmbiguousAuxiliaries.contains(auxiliary)
     }
 
     private static func isTagQuestion(_ body: String, tokens: [Token]) -> Bool {
@@ -352,7 +323,7 @@ enum QuestionInference {
         ) != nil
     }
 
-    private static func sentenceBody(_ sentence: String) -> String {
+    static func sentenceBody(_ sentence: String) -> String {
         var body = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
         if let last = body.last, ".!?".contains(last) {
             body.removeLast()
@@ -367,7 +338,7 @@ enum QuestionInference {
         .union(CharacterSet(charactersIn: "'’"))
         .inverted
 
-    private static func questionTokens(in sentence: String) -> [Token] {
+    static func questionTokens(in sentence: String) -> [Token] {
         sentence.split(whereSeparator: \.isWhitespace).compactMap { rawWord in
             let trimmed = rawWord.trimmingCharacters(in: tokenTrimCharacters)
             guard !trimmed.isEmpty else { return nil }
@@ -511,7 +482,8 @@ enum QuestionInference {
               }) else {
             return false
         }
-        return !followingTextBeginsQuestion()
+        let followingWord = text[following...].prefix(while: \.isLetter)
+        return followingWord != "Do" && !followingTextBeginsQuestion()
     }
 
     private static func isProtectedAbbreviationPeriod(
@@ -520,8 +492,7 @@ enum QuestionInference {
     ) -> Bool {
         let token = tokenBeforePeriod(at: index, in: text)
         let normalized = token.lowercased()
-        if titleAbbreviations.contains(normalized)
-            || continuationAbbreviations.contains(normalized) {
+        if protectedAbbreviations.contains(normalized) {
             return true
         }
         let initialismParts = token.split(separator: ".", omittingEmptySubsequences: true)

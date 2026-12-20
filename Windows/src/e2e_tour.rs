@@ -641,7 +641,7 @@ pub fn run_visual_tour(out_dir: &Path, tokio_rt: tokio::runtime::Handle) -> Resu
                                         word_learn_duration_ms: Some(8000),
                                         ..Default::default()
                                     };
-                                    push_indicator_tour(&indicator_win, 480.0, 220.0, &vis, None);
+                                    push_indicator_tour(&indicator_win, 760.0, 260.0, &vis, None);
                                 }
                                 TourAction::CaptureIndicatorPasteHint => {
                                     let vis = IndicatorVisualState {
@@ -978,6 +978,7 @@ fn seed_tour_data(state: &AppState) -> Result<()> {
     state.store.insert_folder(&FolderRecord {
         id: "folder-eng".to_string(),
         name: "Engineering".to_string(),
+        emoji: None,
         built_in: false,
         created_at: (now - ChronoDuration::days(5)).to_rfc3339(),
     })?;

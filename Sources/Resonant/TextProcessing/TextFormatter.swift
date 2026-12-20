@@ -34,7 +34,12 @@ enum TextFormatter {
             return result
         }
 
-        if bulletPointsEnabled, let list = smartBulletList(from: normalized, spacing: spacing) {
+        if bulletPointsEnabled,
+           let list = smartBulletList(
+               from: normalized,
+               spacing: spacing,
+               capitalizeLeadingLetters: capitalizeLeadingLetters
+           ) {
             return list
         }
 
@@ -49,21 +54,28 @@ enum TextFormatter {
 
     // MARK: - Smart bullet detection
 
-    private static func smartBulletList(from text: String, spacing: PunctuationSpacing) -> String? {
+    private static func smartBulletList(
+        from text: String,
+        spacing: PunctuationSpacing,
+        capitalizeLeadingLetters: Bool
+    ) -> String? {
         guard let detection = smartListItems(from: text) else { return nil }
+        let formatLead: (String) -> String = { segment in
+            capitalizeLeadingLetters ? capitalizedLeadingLetter(in: segment) : segment
+        }
         let lines: [String]
         if let numbers = detection.numbers {
             lines = zip(numbers, detection.items).map { number, item in
-                "\(number). " + capitalizedLeadingLetter(in: normalizedSpacing(item, spacing: spacing))
+                "\(number). " + formatLead(normalizedSpacing(item, spacing: spacing))
             }
         } else {
             lines = detection.items.map {
-                "- " + capitalizedLeadingLetter(in: normalizedSpacing($0, spacing: spacing))
+                "- " + formatLead(normalizedSpacing($0, spacing: spacing))
             }
         }
         let body = lines.joined(separator: "\n")
         if let preamble = detection.preamble {
-            return capitalizedLeadingLetter(in: preamble) + "\n" + body
+            return formatLead(preamble) + "\n" + body
         }
         return body
     }
@@ -111,14 +123,49 @@ enum TextFormatter {
     /// Existing explicit list structure is an opportunity too: `require` may
     /// find it already conformed, while `omit` must not claim confirmation if
     /// the explicit markers remain.
+    static func strippingListMarkerIfPresent(from line: Substring) -> Substring? {
+        let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+        for prefix in ["- ", "* ", "+ ", "• ", "· "] where trimmed.hasPrefix(prefix) {
+            return trimmed.dropFirst(prefix.count).drop(while: { $0 == " " || $0 == "\t" })
+        }
+        if let first = trimmed.first,
+           first == "-" || first == "*" || first == "+" || first == "•" || first == "·" {
+            let nextIdx = trimmed.index(after: trimmed.startIndex)
+            if nextIdx < trimmed.endIndex && trimmed[nextIdx] == "\t" {
+                return trimmed[trimmed.index(after: nextIdx)...].drop(while: { $0 == " " || $0 == "\t" })
+            }
+        }
+        var idx = trimmed.startIndex
+        while idx < trimmed.endIndex, let ascii = trimmed[idx].asciiValue, ascii >= 48 && ascii <= 57 {
+            idx = trimmed.index(after: idx)
+        }
+        guard idx > trimmed.startIndex, idx < trimmed.endIndex else {
+            return nil
+        }
+        let delim = trimmed[idx]
+        guard delim == "." || delim == ")" else {
+            return nil
+        }
+        let afterDelim = trimmed.index(after: idx)
+        guard afterDelim < trimmed.endIndex,
+              trimmed[afterDelim] == " " || trimmed[afterDelim] == "\t"
+        else {
+            return nil
+        }
+        return trimmed[trimmed.index(after: afterDelim)...].drop(while: { $0 == " " || $0 == "\t" })
+    }
+
+    static func lineHasListMarker(_ line: Substring) -> Bool {
+        strippingListMarkerIfPresent(from: line) != nil
+    }
+
+    static func strippingListMarker(from line: Substring) -> Substring {
+        strippingListMarkerIfPresent(from: line) ?? line
+    }
+
     static func hasListMarkers(in text: String) -> Bool {
-        let markerPattern = try! NSRegularExpression(
-            pattern: #"^\s*(?:[-*•]\s+|\d+[.)]\s+)"#
-        )
         let markerCount = text.split(separator: "\n").reduce(into: 0) { count, line in
-            let value = String(line)
-            let range = NSRange(value.startIndex..., in: value)
-            if markerPattern.firstMatch(in: value, range: range) != nil {
+            if lineHasListMarker(line) {
                 count += 1
             }
         }
@@ -152,7 +199,7 @@ enum TextFormatter {
     private static func ordinalSequenceItems(from text: String) -> ListDetection? {
         let nsText = text as NSString
         let range = NSRange(location: 0, length: nsText.length)
-        let matches = ordinalPattern.matches(in: text, range: range)
+        let matches = ordinalPattern.matches(in: text, range: range).filter { !ITNProcessor.isCalendarDateOrdinal($0.range, in: text) }
 
         guard matches.count >= 2 else { return nil }
 
@@ -302,10 +349,15 @@ enum TextFormatter {
 
     // MARK: - Helpers
 
+    private static let sentenceSegmentRegex = try? NSRegularExpression(
+        pattern: #"[^\n.!?;]+(?:[.!?;]+|$)"#
+    )
+    private static let leadingBulletPunctRegex = try? NSRegularExpression(
+        pattern: #"^(?:[-*•,.:;]\s*)+"#
+    )
+
     private static func sentenceSegments(in text: String) -> [String] {
-        guard let regex = try? NSRegularExpression(
-            pattern: #"[^\n.!?;]+(?:[.!?;]+|$)"#
-        ) else {
+        guard let regex = sentenceSegmentRegex else {
             return [text]
         }
 
@@ -317,13 +369,10 @@ enum TextFormatter {
     }
 
     private static func cleanBulletItem(_ item: String) -> String {
-        item
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(
-                of: #"^(?:[-*•,.:;]\s*)+"#,
-                with: "",
-                options: .regularExpression
-            )
+        let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let regex = leadingBulletPunctRegex else { return trimmed }
+        let range = NSRange(trimmed.startIndex..., in: trimmed)
+        return regex.stringByReplacingMatches(in: trimmed, range: range, withTemplate: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -394,7 +443,7 @@ enum TextFormatter {
     }
 
     private static let terminalPunctuation: Set<Character> = [
-        ".", "!", "?", ",", ":", ";", "…", ")", "]", "\"", "'", "—", "-",
+        ".", "!", "?", ",", ":", ";", "…", ")", "]", "\"", "'", "”", "’", "—", "-",
     ]
 
     /// Words that signal the sentence is unfinished — adding a period after
@@ -453,24 +502,28 @@ enum TextFormatter {
         return .absent
     }
 
-    private static func ensuredTrailingPunctuation(_ text: String) -> String {
-        guard let lastChar = text.last else { return text }
+    static func ensuredTrailingPunctuation(_ text: String) -> String {
+        var trimmed = text
+        while trimmed.last?.isWhitespace == true {
+            trimmed.removeLast()
+        }
+        guard let lastChar = trimmed.last else { return text }
         if terminalPunctuation.contains(lastChar) { return text }
 
         // List items don't take trailing periods.
-        if let lastLine = text.split(separator: "\n").last,
-           lastLine.hasPrefix("- ") {
+        if let lastLine = trimmed.split(separator: "\n").last,
+           lineHasListMarker(lastLine) {
             return text
         }
 
         // Don't add a period if the sentence looks unfinished
-        if let lastWord = text.split(separator: " ").last {
+        if let lastWord = trimmed.split(whereSeparator: \.isWhitespace).last {
             if continuationWords.contains(String(lastWord).lowercased()) {
                 return text
             }
         }
 
-        return text + "."
+        return trimmed + "."
     }
 
     /// Collapses multi-line text for single-line targets: list markers are
@@ -480,13 +533,7 @@ enum TextFormatter {
         guard text.contains("\n") else { return text }
         let lines = text.split(separator: "\n")
             .map { line -> String in
-                String(line)
-                    .replacingOccurrences(
-                        of: #"^\s*(?:[-*•]\s+|\d+[.)]\s+)"#,
-                        with: "",
-                        options: .regularExpression
-                    )
-                    .trimmingCharacters(in: .whitespaces)
+                String(strippingListMarker(from: line)).trimmingCharacters(in: .whitespaces)
             }
             .filter { !$0.isEmpty }
 
@@ -518,6 +565,9 @@ enum TextFormatter {
     }
 
     private static func capitalizedLeadingLetter(in text: String) -> String {
+        if WritingStyleRuleEngine.shouldSkipSentenceCaseOpening(in: text) {
+            return text
+        }
         guard let first = text.first else {
             return text
         }

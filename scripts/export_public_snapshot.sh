@@ -141,7 +141,7 @@ validate_internal_identifiers() {
         if rg -n -H -I --hidden \
             --glob '!**/scripts/export_public_snapshot.sh' \
             "$service_url_pattern" "$TARGET" \
-            | rg -v 'https://(example|ignored)\.convex\.cloud|https://linear\.app/(example-workspace|resonant)/'; then
+            | rg -v 'https://(example|ignored)\.convex\.cloud|https://linear\.app/(example-workspace|resonant)(/|[[:space:]"'\'']|$)'; then
             fail "non-synthetic hosted-service URL found in public snapshot"
         fi
         # Synthetic paths used in docs/tests are allowed; real developer home
@@ -161,7 +161,7 @@ validate_internal_identifiers() {
         if grep -RInE \
             --exclude=export_public_snapshot.sh \
             "$service_url_pattern" "$TARGET" \
-            | grep -Ev 'https://(example|ignored)\.convex\.cloud|https://linear\.app/(example-workspace|resonant)/'; then
+            | grep -Ev 'https://(example|ignored)\.convex\.cloud|https://linear\.app/(example-workspace|resonant)(/|[[:space:]"'\'']|$)'; then
             fail "non-synthetic hosted-service URL found in public snapshot"
         fi
         if grep -RInE \

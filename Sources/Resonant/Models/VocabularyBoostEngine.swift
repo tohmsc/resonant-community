@@ -66,6 +66,19 @@ actor ParakeetVocabularyBoostEngine {
     /// Serializes asset builds across actor-reentrancy suspension points —
     /// see `prepareAssets(for:)`.
     private var prepareChain: Task<Bool, Never>?
+    private var unloadGeneration: UInt64 = 0
+
+    func unload() {
+        unloadGeneration &+= 1
+        prepareChain?.cancel()
+        prepareChain = nil
+        ctcModels = nil
+        tokenizer = nil
+        spotter = nil
+        rescorer = nil
+        vocabulary = nil
+        vocabularyFingerprint = []
+    }
 
     init(
         termsProvider: @escaping TermsProvider,
@@ -550,6 +563,7 @@ actor ParakeetVocabularyBoostEngine {
 
     private func buildAssets(for terms: [String]) async -> Bool {
         guard !assetLoadFailedPermanently else { return false }
+        let startGeneration = unloadGeneration
 
         if ctcModels == nil {
             // Never trigger a ~98 MB download from the dictation hot path; the
@@ -557,8 +571,11 @@ actor ParakeetVocabularyBoostEngine {
             guard Self.isModelDownloaded else { return false }
             do {
                 let directory = CtcModels.defaultCacheDirectory(for: .ctc110m)
-                ctcModels = try await CtcModels.load(from: directory, variant: .ctc110m)
-                tokenizer = try await CtcTokenizer.load(from: directory)
+                let loadedModels = try await CtcModels.load(from: directory, variant: .ctc110m)
+                let loadedTokenizer = try await CtcTokenizer.load(from: directory)
+                guard unloadGeneration == startGeneration else { return false }
+                ctcModels = loadedModels
+                tokenizer = loadedTokenizer
             } catch {
                 Self.log.error("CTC asset load failed: \(error.localizedDescription, privacy: .public)")
                 assetLoadFailedPermanently = true
@@ -567,7 +584,7 @@ actor ParakeetVocabularyBoostEngine {
                 return false
             }
         }
-        guard let ctcModels, let tokenizer else { return false }
+        guard unloadGeneration == startGeneration, let ctcModels, let tokenizer else { return false }
 
         if spotter == nil {
             spotter = CtcKeywordSpotter(
@@ -585,12 +602,14 @@ actor ParakeetVocabularyBoostEngine {
             guard !vocabularyTerms.isEmpty, let spotter else { return false }
             let context = CustomVocabularyContext(terms: vocabularyTerms)
             do {
-                rescorer = try await VocabularyRescorer.create(
+                let createdRescorer = try await VocabularyRescorer.create(
                     spotter: spotter,
                     vocabulary: context,
                     config: .default,
                     ctcModelDirectory: CtcModels.defaultCacheDirectory(for: .ctc110m)
                 )
+                guard unloadGeneration == startGeneration else { return false }
+                rescorer = createdRescorer
                 vocabulary = context
                 vocabularyFingerprint = terms
             } catch {

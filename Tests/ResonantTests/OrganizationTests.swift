@@ -685,6 +685,124 @@ final class OrganizationBridgeFlowTests: XCTestCase {
         XCTAssertEqual(assigner.folderByMeeting["m-stale-fut"], "deleted-folder")
         XCTAssertTrue(ledger.handled.contains("m-stale-fut"))
     }
+
+    @MainActor
+    func testCustomFolderEmojiNormalizationStorePersistenceAndBridge() throws {
+        // Normalization: valid single grapheme clusters (including ZWJ, flags, keycaps, variation selectors),
+        // multi-emoji truncation to first cluster, and rejection of plain ASCII/whitespace/lone selectors.
+        XCTAssertEqual(MeetingFolder.normalizedEmoji(" 🚀 "), "🚀")
+        XCTAssertEqual(MeetingFolder.normalizedEmoji("👨‍💻"), "👨‍💻")
+        XCTAssertEqual(MeetingFolder.normalizedEmoji("👩🏻‍❤️‍💋‍👨🏾"), "👩🏻‍❤️‍💋‍👨🏾")
+        XCTAssertEqual(MeetingFolder.normalizedEmoji("🇺🇸"), "🇺🇸")
+        XCTAssertEqual(MeetingFolder.normalizedEmoji("1️⃣"), "1️⃣")
+        XCTAssertEqual(MeetingFolder.normalizedEmoji("#️⃣"), "#️⃣")
+        XCTAssertEqual(MeetingFolder.normalizedEmoji("⚙️"), "⚙️")
+        XCTAssertEqual(MeetingFolder.normalizedEmoji("🚀💼"), "🚀")
+        XCTAssertNil(MeetingFolder.normalizedEmoji(nil))
+        XCTAssertNil(MeetingFolder.normalizedEmoji(""))
+        XCTAssertNil(MeetingFolder.normalizedEmoji("   \n "))
+        XCTAssertNil(MeetingFolder.normalizedEmoji("abc"))
+        XCTAssertNil(MeetingFolder.normalizedEmoji("123"))
+        XCTAssertNil(MeetingFolder.normalizedEmoji("a\u{FE0F}"))
+        XCTAssertNil(MeetingFolder.normalizedEmoji("\u{FE0F}"))
+        XCTAssertNil(MeetingFolder.normalizedEmoji("a\u{20E3}"))
+        XCTAssertNil(MeetingFolder.normalizedEmoji("♡"))
+        XCTAssertNil(MeetingFolder.normalizedEmoji("♞"))
+        XCTAssertNil(MeetingFolder.normalizedEmoji("✎"))
+        XCTAssertNil(MeetingFolder.normalizedEmoji("1\u{FE0F}"))
+        XCTAssertNil(MeetingFolder.normalizedEmoji("🚀\u{20E3}"))
+        XCTAssertNil(MeetingFolder.normalizedEmoji("a\u{1F3FB}"))
+        XCTAssertNil(MeetingFolder.normalizedEmoji("\u{1F3FB}"))
+        XCTAssertNil(MeetingFolder.normalizedEmoji("🇺"))
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("folder-emoji-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let foldersURL = dir.appendingPathComponent("meeting-folders.json")
+        // Legacy JSON without `emoji` decodes cleanly as nil.
+        let legacyJSON = ##"[{"id":"legacy_1","name":"Legacy Project","iconName":"folder.fill","colorHex":"#5E6AD2","isBuiltIn":false,"origin":"user"}]"##
+        try legacyJSON.data(using: .utf8)!.write(to: foldersURL)
+
+        let folders = MeetingFolderStore(storageURL: foldersURL)
+        XCTAssertEqual(folders.folder(for: "legacy_1")?.emoji, nil)
+
+        let tags = TagStore(fileURL: nil)
+        let orgStore = OrganizationStore(fileURL: nil)
+        let assigner = FakeFolderAssigner(meetings: ["m1"])
+
+        let created = try WebUIBridge.applyOrganization(
+            method: "org.createFolder",
+            params: ["name": "Launch", "emoji": "🚀"],
+            folders: folders,
+            assigner: assigner,
+            tags: tags,
+            orgStore: orgStore
+        )
+        let launchID = try XCTUnwrap(created.folderId)
+        XCTAssertEqual(folders.folder(for: launchID)?.emoji, "🚀")
+
+        // Name-only rename omits `emoji` and preserves the existing emoji.
+        _ = try WebUIBridge.applyOrganization(
+            method: "org.renameFolder",
+            params: ["folderId": launchID, "name": "Product Launch"],
+            folders: folders,
+            assigner: assigner,
+            tags: tags,
+            orgStore: orgStore
+        )
+        XCTAssertEqual(folders.folder(for: launchID)?.name, "Product Launch")
+        XCTAssertEqual(folders.folder(for: launchID)?.emoji, "🚀")
+
+        // Verify persisted JSON & HomeSnapshot FolderSummary include the emoji.
+        let reopened = MeetingFolderStore(storageURL: foldersURL)
+        XCTAssertEqual(reopened.folder(for: launchID)?.emoji, "🚀")
+
+        var snap = WebUIBridge.HomeSnapshot(
+            firstName: nil,
+            wordsToday: 0,
+            counts: .init(dictation: 0, meeting: 1, memo: 0),
+            items: [meeting("m1", ["a@acme.com"])],
+            isRecording: false,
+            recordingStartedAt: nil
+        )
+        WebUIBridge.organize(&snap, folders: reopened.folders, tags: tags, userEmail: nil, orgStore: orgStore)
+        XCTAssertEqual(snap.folders.first(where: { $0.id == launchID })?.emoji, "🚀")
+        XCTAssertNil(snap.folders.first(where: { $0.id == "legacy_1" })?.emoji)
+
+        // Update to custom ZWJ emoji, then clear with NSNull().
+        _ = try WebUIBridge.applyOrganization(
+            method: "org.renameFolder",
+            params: ["folderId": launchID, "name": "Product Launch", "emoji": "👨‍💻"],
+            folders: folders,
+            assigner: assigner,
+            tags: tags,
+            orgStore: orgStore
+        )
+        XCTAssertEqual(folders.folder(for: launchID)?.emoji, "👨‍💻")
+
+        // Invalid non-empty emoji on rename preserves existing emoji rather than clearing it.
+        _ = try WebUIBridge.applyOrganization(
+            method: "org.renameFolder",
+            params: ["folderId": launchID, "name": "Product Launch", "emoji": "not-an-emoji"],
+            folders: folders,
+            assigner: assigner,
+            tags: tags,
+            orgStore: orgStore
+        )
+        XCTAssertEqual(folders.folder(for: launchID)?.emoji, "👨‍💻")
+
+        _ = try WebUIBridge.applyOrganization(
+            method: "org.renameFolder",
+            params: ["folderId": launchID, "name": "Product Launch", "emoji": NSNull()],
+            folders: folders,
+            assigner: assigner,
+            tags: tags,
+            orgStore: orgStore
+        )
+        XCTAssertNil(folders.folder(for: launchID)?.emoji)
+    }
 }
 
 @MainActor
@@ -1616,6 +1734,67 @@ final class OrganizationStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: ledgerURLC.path))
         XCTAssertFalse(untouchedLedger.handled.contains(meetingID.uuidString))
         XCTAssertEqual(orgStore.state.filedByRuleMeetings[meetingID.uuidString], "rule")
+    }
+
+    func testMeetingNoteWhitespacePreservationAndExpectedConflictCheck() throws {
+        let baseTemp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("notes-ws-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: baseTemp, withIntermediateDirectories: true)
+        defer {
+            do {
+                try FileManager.default.removeItem(at: baseTemp)
+            } catch {}
+        }
+
+        let folders = MeetingFolderStore(storageURL: baseTemp.appendingPathComponent("folders.json"))
+        let ledger = MeetingAutoFileLedger(storageURL: baseTemp.appendingPathComponent("autofile.json"))
+        let orgStore = OrganizationStore(fileURL: nil)
+        let dataStore = DataStore(storeURLOverride: baseTemp.appendingPathComponent("notes.store"))
+
+        let indentedNotes = "  Indented line\nSecond line\n"
+        XCTAssertEqual(WebUIBridge.nonBlankPreservingWhitespace(indentedNotes), indentedNotes)
+        XCTAssertNil(WebUIBridge.nonBlankPreservingWhitespace("  \n\t "))
+
+        let entry = MeetingEntry(
+            id: UUID(),
+            startedAt: Date(),
+            customTitle: "Whitespace Test",
+            userNotes: indentedNotes,
+            postMeetingNotes: "\n  Follow up\n"
+        )
+
+        // Mismatching expectedUserNotes throws before mutating entry.
+        XCTAssertThrowsError(try WebUIBridge.applyMeetingUpdate(
+            entry: entry,
+            params: [
+                "userNotes": "Updated body",
+                "expectedUserNotes": "Indented line\nSecond line",
+                "expectedPostMeetingNotes": "\n  Follow up\n",
+            ],
+            meetingFolderStore: folders,
+            dataStore: dataStore,
+            ledger: ledger,
+            orgStore: orgStore,
+            save: { true }
+        ))
+        XCTAssertEqual(entry.userNotes, indentedNotes)
+
+        // Exact verbatim whitespace match commits cleanly.
+        _ = try WebUIBridge.applyMeetingUpdate(
+            entry: entry,
+            params: [
+                "userNotes": "  Indented line\nSecond line\nThird line\n",
+                "postMeetingNotes": "\n  Follow up\n",
+                "expectedUserNotes": indentedNotes,
+                "expectedPostMeetingNotes": "\n  Follow up\n",
+            ],
+            meetingFolderStore: folders,
+            dataStore: dataStore,
+            ledger: ledger,
+            orgStore: orgStore,
+            save: { true }
+        )
+        XCTAssertEqual(entry.userNotes, "  Indented line\nSecond line\nThird line\n")
     }
 
     func testDeleteFolderFailureInFolderStoreLeavesAllThreeStoresIntactAfterReopen() async throws {

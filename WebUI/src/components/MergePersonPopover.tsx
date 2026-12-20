@@ -88,6 +88,7 @@ export function MergePersonPopover({
           ...(chosenDisplayName ? { displayName: chosenDisplayName } : {}),
         },
         label,
+        { surface: "person", origin: "inline", personKey: person.key },
       );
       setOpen(false);
       reset();

@@ -109,4 +109,62 @@ describe("Dictation › Writing style", () => {
     expect(writingStyleState({ polishLevelChat: "extreme", polishLevelEmail: "extreme", polishLevelOther: "extreme" } as never)).toBe("custom");
     expect(writingStyleState(null)).toBeNull();
   });
+
+  it("treats conflicting enabled app polish overrides as Custom and reconciles them when setting a global style", () => {
+    const rules = [
+      {
+        id: "app-slack",
+        scope: "app" as const,
+        appMatch: "Slack",
+        label: "Slack",
+        polishLevel: "polished" as const,
+        openingCase: "lowercase" as const,
+        trailingPeriod: "omit" as const,
+        autoBullets: "default" as const,
+        instruction: "Keep punchy",
+        enabled: true,
+      },
+      {
+        id: "app-disabled",
+        scope: "app" as const,
+        appMatch: "Discord",
+        label: "Discord",
+        polishLevel: "polished" as const,
+        openingCase: "default" as const,
+        trailingPeriod: "default" as const,
+        autoBullets: "default" as const,
+        instruction: "",
+        enabled: false,
+      },
+    ];
+    expect(
+      writingStyleState({
+        polishLevelChat: "verbatim",
+        polishLevelEmail: "verbatim",
+        polishLevelOther: "verbatim",
+        writingStyleRules: rules,
+      }),
+    ).toBe("custom");
+
+    // Disabled app overrides do not make the global style Custom.
+    expect(
+      writingStyleState({
+        polishLevelChat: "verbatim",
+        polishLevelEmail: "verbatim",
+        polishLevelOther: "verbatim",
+        writingStyleRules: [rules[1]],
+      }),
+    ).toBe("verbatim");
+
+    const reconciled = writingStylePatch("verbatim", rules);
+    expect(reconciled).toMatchObject({
+      polishLevelChat: "verbatim",
+      polishLevelEmail: "verbatim",
+      polishLevelOther: "verbatim",
+    });
+    expect(reconciled.writingStyleRules).toEqual([
+      { ...rules[0], polishLevel: null },
+      rules[1],
+    ]);
+  });
 });

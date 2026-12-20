@@ -212,11 +212,12 @@ impl MCPServer {
                     .cloned()
                     .unwrap_or_default();
                 let live_hipaa = self.current_hipaa_mode();
-                let res = WorkspaceTools::handle(
+                let res = WorkspaceTools::handle_with_settings(
                     tool_name,
                     &args,
                     &self.db_path,
                     Some(&self.archive_dir),
+                    self.settings_path.as_deref(),
                     live_hipaa,
                 );
                 let formatted = serde_json::to_string_pretty(&res.payload).unwrap_or_default();

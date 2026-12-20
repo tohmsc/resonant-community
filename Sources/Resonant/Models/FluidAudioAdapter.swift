@@ -1,10 +1,13 @@
+import Defaults
 import Foundation
 import FluidAudio
 import os
 
 /// Wraps FluidAudio's Parakeet v3-family models (CoreML / Apple Neural Engine):
 /// Parakeet TDT v3, Parakeet Ultra, and Underdog Bark 3.0 Clean.
-final class FluidAudioAdapter: LivePreviewCapableTranscriber, VocabularyBoostSupporting, @unchecked Sendable {
+final class FluidAudioAdapter: LivePreviewCapableTranscriber, StreamingDictationTranscriber, VocabularyBoostSupporting, @unchecked Sendable {
+
+    var supportsSpeculativeStreaming: Bool { variant != .bark3Clean }
 
     enum Variant: Sendable, Equatable {
         case parakeetV3
@@ -111,9 +114,21 @@ final class FluidAudioAdapter: LivePreviewCapableTranscriber, VocabularyBoostSup
     var supportedLanguageCodes: Set<String> { variant.supportedLanguageCodes }
     var supportsAutoLanguageDetection: Bool { variant.supportsAutoLanguageDetection }
     let supportsDiskBackedURLTranscription = true
+    var preservesVerifiedDownloadOnLoadTimeout: Bool { variant == .parakeetV3 }
+
+    func verifyDownloadedIntegrity() async throws -> DownloadedModelIntegrity {
+        guard variant == .parakeetV3 else { return .noManifest }
+        return try await ResumableModelDownloader.verifyManifest(
+            .parakeetV3,
+            in: AsrModels.defaultCacheDirectory(for: .v3)
+        )
+    }
 
     private var asrManager: AsrManager?
     private var loadedModels: AsrModels?
+    private var cachedDecoderLayerCount: Int?
+    private var acquiredSharedModels = false
+    private var didRegisterExternalModels = false
     private var sharedRegistrationGeneration: UInt64 = 0
     private var vocabularyBoostEngine: ParakeetVocabularyBoostEngine?
     private let lock = NSLock()
@@ -122,6 +137,25 @@ final class FluidAudioAdapter: LivePreviewCapableTranscriber, VocabularyBoostSup
         self.variant = variant
         if variant == .parakeetV3 {
             Self.migrateV3CacheFolderIfNeeded()
+        }
+    }
+
+    deinit {
+        let (wasShared, didRegisterExternal, generation) = lock.withLock {
+            (acquiredSharedModels, didRegisterExternalModels, sharedRegistrationGeneration &+ 1)
+        }
+        if wasShared {
+            if variant == .parakeetV3 {
+                Task { await MeetingSharedModelStore.shared.releaseParakeetModels() }
+            } else if variant == .parakeetUltra {
+                Task { await MeetingSharedModelStore.shared.releaseParakeetUltraModels() }
+            }
+        } else if didRegisterExternal {
+            if variant == .parakeetV3 {
+                Task { await MeetingSharedModelStore.shared.registerDictationParakeetModels(nil, generation: generation) }
+            } else if variant == .parakeetUltra {
+                Task { await MeetingSharedModelStore.shared.registerDictationParakeetUltraModels(nil, generation: generation) }
+            }
         }
     }
 
@@ -279,6 +313,32 @@ final class FluidAudioAdapter: LivePreviewCapableTranscriber, VocabularyBoostSup
         guard isDownloaded else {
             throw TranscriberError.notDownloaded
         }
+        if let sharedModels = await acquireSharedModelsIfLoaded() {
+            do {
+                let manager = AsrManager(config: .default)
+                try await manager.loadModels(sharedModels)
+                let decoderLayers = await manager.decoderLayerCount
+                try await warmUp(manager, decoderLayers: decoderLayers)
+                try Task.checkCancellation()
+                let committed = lock.withLock { () -> Bool in
+                    guard asrManager == nil else { return false }
+                    asrManager = manager
+                    loadedModels = sharedModels
+                    cachedDecoderLayerCount = decoderLayers
+                    acquiredSharedModels = true
+                    didRegisterExternalModels = false
+                    sharedRegistrationGeneration &+= 1
+                    return true
+                }
+                if !committed {
+                    await releaseAcquiredSharedModels()
+                }
+                return
+            } catch {
+                await releaseAcquiredSharedModels()
+                throw error
+            }
+        }
         let version = variant.modelVersion
         let cacheDirectory = AsrModels.defaultCacheDirectory(for: version)
         let loadTask = Task.detached(priority: .userInitiated) {
@@ -293,11 +353,15 @@ final class FluidAudioAdapter: LivePreviewCapableTranscriber, VocabularyBoostSup
         try Task.checkCancellation()
         let manager = AsrManager(config: .default)
         try await manager.loadModels(models)
-        try await warmUp(manager)
+        let decoderLayers = await manager.decoderLayerCount
+        try await warmUp(manager, decoderLayers: decoderLayers)
         try Task.checkCancellation()
         let generation = lock.withLock { () -> UInt64 in
             asrManager = manager
             loadedModels = models
+            cachedDecoderLayerCount = decoderLayers
+            acquiredSharedModels = false
+            didRegisterExternalModels = variant == .parakeetV3 || variant == .parakeetUltra
             sharedRegistrationGeneration &+= 1
             return sharedRegistrationGeneration
         }
@@ -308,14 +372,37 @@ final class FluidAudioAdapter: LivePreviewCapableTranscriber, VocabularyBoostSup
         }
     }
 
+    private func acquireSharedModelsIfLoaded() async -> AsrModels? {
+        switch variant {
+        case .parakeetV3:
+            return await MeetingSharedModelStore.shared.acquireParakeetModelsIfLoaded()
+        case .parakeetUltra:
+            return await MeetingSharedModelStore.shared.acquireParakeetUltraModelsIfLoaded()
+        case .bark3Clean:
+            return nil
+        }
+    }
+
+    private func releaseAcquiredSharedModels() async {
+        switch variant {
+        case .parakeetV3:
+            await MeetingSharedModelStore.shared.releaseParakeetModels()
+        case .parakeetUltra:
+            await MeetingSharedModelStore.shared.releaseParakeetUltraModels()
+        case .bark3Clean:
+            break
+        }
+    }
+
     /// The first prediction after a load pays Core ML's ANE program setup.
     /// Spend it on a second of silence inline before reporting ready so the
     /// user's first dictation runs against an already-compiled ANE graph.
-    private func warmUp(_ manager: AsrManager) async throws {
+    private func warmUp(_ manager: AsrManager, decoderLayers: Int) async throws {
         try Task.checkCancellation()
         let silence = [Float](repeating: 0, count: TranscriberAudioSupport.minimumSampleCount)
         do {
-            _ = try await transcribe(manager, samples: silence, language: nil)
+            var decoderState = TdtDecoderState.make(decoderLayers: decoderLayers)
+            _ = try await manager.transcribe(silence, decoderState: &decoderState, language: nil)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -430,6 +517,117 @@ final class FluidAudioAdapter: LivePreviewCapableTranscriber, VocabularyBoostSup
         makePreviewDecoder()
     }
 
+    func makeDictationStream(language: String?) async throws -> any DictationStreamingDecoder {
+        guard variant != .bark3Clean else {
+            throw TranscriberError.transcriptionFailed("Bark 3.0 Clean does not support speculative streaming.")
+        }
+        if !isLoaded {
+            try await load()
+        }
+        let emitRollingPreview = Defaults[.liveTranscriptPreviewEnabled]
+            || (Defaults[.liveFieldStreamingEnabled] && Defaults[.autoPasteEnabled])
+        return try makeFluidAudioStream(
+            language: language,
+            emitRollingPreview: emitRollingPreview
+        )
+    }
+
+    func makeFluidAudioStream(
+        language: String?,
+        emitRollingPreview: Bool,
+        policy: PauseCommittedStreamingPolicy = PauseCommittedStreamingPolicy(),
+        isMeetingBusy: PauseCommittedStreamingDecoder.MeetingBusyCheck? = nil,
+        isLivePreviewSystemAllowed: @escaping PauseCommittedStreamingDecoder.LivePreviewAllowedCheck = {
+            SystemLoadLevel.resolve(
+                thermalState: ProcessInfo.processInfo.thermalState,
+                isLowPowerModeEnabled: ProcessInfo.processInfo.isLowPowerModeEnabled
+            ).allowsLiveTranscriptPreview
+        },
+        uptimeProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) throws -> PauseCommittedStreamingDecoder {
+        guard variant != .bark3Clean else {
+            throw TranscriberError.transcriptionFailed("Bark 3.0 Clean does not support speculative streaming.")
+        }
+        let (manager, models) = lock.withLock { (asrManager, loadedModels) }
+        guard manager != nil, let models else {
+            throw TranscriberError.notLoaded
+        }
+        let variant = self.variant
+        let languageHint = FluidAudioLanguageHint.map(language)
+        let previewManager = AsrManager(config: .default, models: models)
+        let store = MeetingSharedModelStore.shared
+        let meetingBusyCheck: PauseCommittedStreamingDecoder.MeetingBusyCheck = isMeetingBusy ?? {
+            let excludesOwned = self.lock.withLock { self.acquiredSharedModels }
+            return await store.isParakeetMeetingBusy(
+                variant: variant,
+                excludingOwnedReference: excludesOwned
+            )
+        }
+
+        return PauseCommittedStreamingDecoder(
+            policy: policy,
+            emitRollingPreview: emitRollingPreview,
+            decodeSegment: { request in
+                if request.phase == .preview {
+                    try Task.checkCancellation()
+                    guard let prepared = try Self.preparePreviewInput(request.samples) else {
+                        return PauseCommittedStreamingDecoder.DecodeResult(
+                            text: "",
+                            detectedLanguage: nil,
+                            tokenTimings: []
+                        )
+                    }
+                    let layers = await self.resolvedDecoderLayerCount(for: previewManager)
+                    var state = TdtDecoderState.make(decoderLayers: layers)
+                    let result = try await previewManager.transcribe(
+                        prepared.preparedSamples,
+                        decoderState: &state,
+                        language: languageHint
+                    )
+                    try Task.checkCancellation()
+                    let rawTimings = self.rawDetailedTranscription(from: result).tokenTimings
+                    return PauseCommittedStreamingDecoder.DecodeResult(
+                        text: result.text,
+                        detectedLanguage: nil,
+                        tokenTimings: TranscriberAudioSupport.normalizedTokenTimings(rawTimings, for: prepared)
+                    )
+                }
+
+                guard let activeManager = self.lock.withLock({ self.asrManager }) else {
+                    throw TranscriberError.notLoaded
+                }
+                let prepared = try request.preparedInput ?? TranscriberAudioSupport.preparedInput(request.samples)
+                let detailed = try await self.decodedAndBoostedTranscription(
+                    activeManager,
+                    preparedInput: prepared,
+                    languageHint: languageHint,
+                    selectedLanguage: language
+                )
+                return PauseCommittedStreamingDecoder.DecodeResult(
+                    text: detailed.text,
+                    detectedLanguage: nil,
+                    tokenTimings: detailed.tokenTimings,
+                    boostAudit: detailed.boostAudit
+                )
+            },
+            isMeetingBusy: meetingBusyCheck,
+            isLivePreviewSystemAllowed: isLivePreviewSystemAllowed,
+            uptimeProvider: uptimeProvider
+        )
+    }
+
+    /// Prepares a rolling preview window without rejecting silent or short buffers
+    /// so active speculative streams stay intact when the user pauses.
+    static func preparePreviewInput(
+        _ samples: [Float]
+    ) throws -> TranscriberAudioSupport.PreparedInput? {
+        do {
+            return try TranscriberAudioSupport.preparedInput(samples)
+        } catch is TranscriberError {
+            return nil
+        }
+    }
+
     /// A separate decoder state with the same loaded Core ML model objects.
     /// Never loads/downloads weights or invokes vocabulary recovery for preview.
     func makePreviewDecoder() -> DictationLivePreviewController.Decode? {
@@ -437,7 +635,7 @@ final class FluidAudioAdapter: LivePreviewCapableTranscriber, VocabularyBoostSup
         let manager = AsrManager(config: .default, models: models)
         return { samples in
             try Task.checkCancellation()
-            var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
+            var state = TdtDecoderState.make(decoderLayers: await self.resolvedDecoderLayerCount(for: manager))
             let result = try await manager.transcribe(samples, decoderState: &state)
             try Task.checkCancellation()
             return (result.tokenTimings ?? []).map {
@@ -447,16 +645,30 @@ final class FluidAudioAdapter: LivePreviewCapableTranscriber, VocabularyBoostSup
     }
 
     func unload() {
-        let (releaseHandle, generation) = lock.withLock { () -> (TranscriberAudioSupport.OffMainReleaseHandle?, UInt64) in
+        let (releaseHandle, wasShared, didRegisterExternal, generation) = lock.withLock {
+            () -> (TranscriberAudioSupport.OffMainReleaseHandle?, Bool, Bool, UInt64) in
             let handle = TranscriberAudioSupport.detachForOffMainRelease(&asrManager, &loadedModels)
+            cachedDecoderLayerCount = nil
+            let shared = acquiredSharedModels
+            let registered = didRegisterExternalModels
+            acquiredSharedModels = false
+            didRegisterExternalModels = false
             sharedRegistrationGeneration &+= 1
-            return (handle, sharedRegistrationGeneration)
+            return (handle, shared, registered, sharedRegistrationGeneration)
         }
         TranscriberAudioSupport.releaseOffMain(releaseHandle)
-        if variant == .parakeetV3 {
-            Task { await MeetingSharedModelStore.shared.registerDictationParakeetModels(nil, generation: generation) }
-        } else if variant == .parakeetUltra {
-            Task { await MeetingSharedModelStore.shared.registerDictationParakeetUltraModels(nil, generation: generation) }
+        if wasShared {
+            if variant == .parakeetV3 {
+                Task { await MeetingSharedModelStore.shared.releaseParakeetModels() }
+            } else if variant == .parakeetUltra {
+                Task { await MeetingSharedModelStore.shared.releaseParakeetUltraModels() }
+            }
+        } else if didRegisterExternal {
+            if variant == .parakeetV3 {
+                Task { await MeetingSharedModelStore.shared.registerDictationParakeetModels(nil, generation: generation) }
+            } else if variant == .parakeetUltra {
+                Task { await MeetingSharedModelStore.shared.registerDictationParakeetUltraModels(nil, generation: generation) }
+            }
         }
     }
 
@@ -635,13 +847,26 @@ final class FluidAudioAdapter: LivePreviewCapableTranscriber, VocabularyBoostSup
         }
     }
 
+    private func resolvedDecoderLayerCount(for manager: AsrManager) async -> Int {
+        if let cached = lock.withLock({ cachedDecoderLayerCount }) {
+            return cached
+        }
+        let layers = await manager.decoderLayerCount
+        lock.withLock {
+            if cachedDecoderLayerCount == nil {
+                cachedDecoderLayerCount = layers
+            }
+        }
+        return layers
+    }
+
     private func transcribe(_ manager: AsrManager, audioURL: URL, language: Language?) async throws -> ASRResult {
-        var decoderState = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
+        var decoderState = TdtDecoderState.make(decoderLayers: await resolvedDecoderLayerCount(for: manager))
         return try await manager.transcribe(audioURL, decoderState: &decoderState, language: language)
     }
 
     private func transcribe(_ manager: AsrManager, samples: [Float], language: Language?) async throws -> ASRResult {
-        var decoderState = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
+        var decoderState = TdtDecoderState.make(decoderLayers: await resolvedDecoderLayerCount(for: manager))
         return try await manager.transcribe(samples, decoderState: &decoderState, language: language)
     }
 }

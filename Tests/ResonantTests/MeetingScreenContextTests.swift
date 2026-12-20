@@ -258,16 +258,19 @@ final class MeetingScreenContextTests: XCTestCase {
         let prevMode = sharedSettings.aiProcessingMode
         let prevSummarize = sharedSettings.meetingSummarizationEnabled
         let prevAutoOpen = sharedSettings.meetingAutoOpenEnhancedNotes
+        let prevAutoOpenLive = sharedSettings.meetingAutoOpenLiveNotes
         let prevWebhook = sharedSettings.meetingWebhookEnabled
         defer {
             sharedSettings.aiProcessingMode = prevMode
             sharedSettings.meetingSummarizationEnabled = prevSummarize
             sharedSettings.meetingAutoOpenEnhancedNotes = prevAutoOpen
+            sharedSettings.meetingAutoOpenLiveNotes = prevAutoOpenLive
             sharedSettings.meetingWebhookEnabled = prevWebhook
         }
         sharedSettings.aiProcessingMode = AIProcessingMode.offline.rawValue
         sharedSettings.meetingSummarizationEnabled = false
         sharedSettings.meetingAutoOpenEnhancedNotes = false
+        sharedSettings.meetingAutoOpenLiveNotes = false
         sharedSettings.meetingWebhookEnabled = false
 
         let dataStore = DataStore(storeURLOverride: root.appendingPathComponent("Resonant.store"))

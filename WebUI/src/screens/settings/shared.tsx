@@ -4,6 +4,7 @@ import { call, onPush, type FullSettings, type PasteDiagnosticReport } from "../
 import { Icons } from "../../components/Icons";
 import { SettingsRow } from "../../components/SettingsLayout";
 import { byPlatform, localizeCopy } from "../../platform";
+import { useSurfaceVisible } from "../../visibility";
 import { errorText, type UpdateSettings } from "./useFullSettings";
 
 // Pieces every Settings page uses: a switch row bound to one setting, a select,
@@ -128,6 +129,7 @@ export function PasteResult({ report }: { report: PasteDiagnosticReport }) {
 
 /** The live mic test. Stops itself when the page unmounts (switching pages or leaving Settings). */
 export function useMicTest(onError: (message: string) => void) {
+  const surfaceVisible = useSurfaceVisible();
   const [testing, setTesting] = useState(false);
   const [level, setLevel] = useState<{ level: number; status: string } | null>(null);
   const testingRef = useRef(false);
@@ -135,6 +137,14 @@ export function useMicTest(onError: (message: string) => void) {
   useEffect(() => onPush((e) => {
     if (e.name === "mic.testLevel" && testingRef.current) setLevel(e.payload);
   }), []);
+
+  useEffect(() => {
+    if (!surfaceVisible && testingRef.current) {
+      testingRef.current = false;
+      setTesting(false);
+      setLevel(null);
+    }
+  }, [surfaceVisible]);
 
   const stop = useCallback(() => {
     if (!testingRef.current) return;

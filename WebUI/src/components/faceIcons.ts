@@ -253,8 +253,15 @@ function pixelsOf(img: HTMLImageElement): Uint8ClampedArray | null {
   return ctx.getImageData(0, 0, N, N).data;
 }
 
+const fits = new Map<string, boolean>();
+const fitInFlight = new Map<string, Promise<boolean>>();
+
 function measureFit(src: string): Promise<boolean> {
-  return new Promise((resolve) => {
+  const cached = fits.get(src);
+  if (cached !== undefined) return Promise.resolve(cached);
+  const pending = fitInFlight.get(src);
+  if (pending) return pending;
+  const p = new Promise<boolean>((resolve) => {
     const img = new Image();
     img.onload = () => {
       try {
@@ -267,10 +274,14 @@ function measureFit(src: string): Promise<boolean> {
     };
     img.onerror = () => resolve(false);
     img.src = src;
+  }).then((v) => {
+    fits.set(src, v);
+    fitInFlight.delete(src);
+    return v;
   });
+  fitInFlight.set(src, p);
+  return p;
 }
-
-const fits = new Map<string, boolean>();
 
 /** null while measuring; true = fill the circle, false = sit inset. */
 export function useFit(src: string | null): boolean | null {
@@ -278,7 +289,7 @@ export function useFit(src: string | null): boolean | null {
   useEffect(() => {
     if (!src || fits.has(src)) return;
     let live = true;
-    void measureFit(src).then((v) => { fits.set(src, v); if (live) bump((n) => n + 1); });
+    void measureFit(src).then(() => { if (live) bump((n) => n + 1); });
     return () => { live = false; };
   }, [src]);
   return src ? fits.get(src) ?? null : null;

@@ -18,9 +18,11 @@ function makeStatus(overrides: Partial<RemoteMCPStatus> = {}): RemoteMCPStatus {
     running: false,
     port: null,
     localUrl: "http://127.0.0.1:19223/mcp",
+    lanUrl: "http://192.168.1.42:19223/mcp",
     mode: "cloudflare_quick",
     tunnelState: "off",
     tunnelDetail: null,
+    cleanupWarning: null,
     publicUrl: null,
     activeUrl: "http://127.0.0.1:19223/mcp",
     secretPathEnabled: false,
@@ -33,6 +35,7 @@ function makeStatus(overrides: Partial<RemoteMCPStatus> = {}): RemoteMCPStatus {
     tailscaleInstalled: true,
     tailscaleRunning: true,
     tailscaleDnsName: "mac.tail1234.ts.net",
+    tailscaleIp: "100.122.15.2",
     hipaaBlocked: false,
     oauthClients: [],
     claudeCliCommand: "claude mcp add --transport http resonant http://127.0.0.1:19223/mcp",
@@ -80,9 +83,11 @@ function installNativeStub(customHandler?: (method: string, params: unknown) => 
                   ? "https://cloud-agent.trycloudflare.com/mcp"
                   : p.enabled && p.mode === "cloudflare_named"
                     ? "https://mcp.example.com/mcp"
-                    : p.enabled && (p.mode === "tailscale_funnel" || p.mode === "tailscale_serve")
-                      ? "https://mac.tail1234.ts.net:8443/mcp"
-                      : null;
+                    : p.enabled && p.mode === "lan"
+                      ? "http://192.168.1.42:19223/mcp"
+                      : p.enabled && (p.mode === "tailscale_funnel" || p.mode === "tailscale_serve")
+                        ? "https://mac.tail1234.ts.net:8443/mcp"
+                        : null;
               const activeUrl = publicUrl ?? state.localUrl;
               const hasToken = p.clearCloudflareTunnelToken
                 ? false
@@ -174,7 +179,7 @@ describe("MCPRemoteSection", () => {
     expect(host.textContent).toContain("Remote MCP URL");
     expect(host.textContent).toContain("Off");
 
-    const toggle = host.querySelector('button[aria-label="Enable Remote MCP URL"]');
+    const toggle = host.querySelector('[role="switch"][aria-label="Enable Remote MCP URL"]');
     expect(toggle).not.toBeNull();
     await act(async () => {
       if (toggle instanceof HTMLElement) toggle.click();
@@ -231,17 +236,21 @@ describe("MCPRemoteSection", () => {
     await flush();
 
     expect(host.textContent).toContain("Authorized cloud apps (2)");
-    expect(host.textContent).toContain("Claude.ai");
+    expect(host.querySelector(".mcp-remote-client-list")?.textContent).toContain("Claude.ai");
 
     const revokeOne = host.querySelector('button[aria-label="Revoke Claude.ai"]');
+    expect(revokeOne).not.toBeNull();
     await act(async () => {
       if (revokeOne instanceof HTMLElement) revokeOne.click();
     });
     await flush();
-    expect(host.textContent).not.toContain("Claude.ai");
-    expect(host.textContent).toContain("OpenClaw");
+    const clientListAfter = host.querySelector(".mcp-remote-client-list");
+    expect(host.textContent).toContain("Authorized cloud apps (1)");
+    expect(clientListAfter?.textContent).not.toContain("Claude.ai");
+    expect(clientListAfter?.textContent).toContain("OpenClaw");
 
-    const secretSwitch = host.querySelector('button[aria-label="Enable secret-path MCP URL"]');
+    const secretSwitch = host.querySelector('[role="switch"][aria-label="Enable secret-path MCP URL"]');
+    expect(secretSwitch).not.toBeNull();
     await act(async () => {
       if (secretSwitch instanceof HTMLElement) secretSwitch.click();
     });
@@ -265,8 +274,9 @@ describe("MCPRemoteSection", () => {
     expect(host.textContent).toContain("HIPAA blocked");
     expect(host.textContent).toContain("disabled while HIPAA mode is on");
 
-    const toggle = host.querySelector('button[aria-label="Enable Remote MCP URL"]');
-    expect(toggle instanceof HTMLButtonElement ? toggle.disabled : false).toBe(true);
+    const toggle = host.querySelector('[role="switch"][aria-label="Enable Remote MCP URL"]');
+    expect(toggle).not.toBeNull();
+    expect(toggle?.getAttribute("aria-disabled")).toBe("true");
 
     // Push event clears HIPAA block and transitions to starting
     await act(async () => {
@@ -313,5 +323,228 @@ describe("MCPRemoteSection", () => {
     });
     await flush();
     expect(host.textContent).toBe("");
+  });
+
+  it("supports Local network (LAN + Tailscale IP) mode and API key headers & snippets", async () => {
+    state = makeStatus({
+      enabled: true,
+      running: true,
+      port: 19223,
+      mode: "tailscale_serve",
+      tunnelState: "ready",
+      publicUrl: "https://mac.tail1234.ts.net:8443/mcp",
+      activeUrl: "https://mac.tail1234.ts.net:8443/mcp",
+    });
+    installNativeStub();
+
+    await act(async () => {
+      root.render(createElement(MCPRemoteSection, { active: true }));
+    });
+    await flush();
+
+    expect(host.textContent).toContain("Tailscale Serve");
+    expect(host.textContent).toContain("X-API-Key");
+    expect(host.textContent).toContain("Authorization:");
+
+    const lanButton = Array.from(host.querySelectorAll('button[role="radio"]')).find((el) =>
+      el.textContent?.includes("Local network"),
+    );
+    expect(lanButton).not.toBeUndefined();
+    await act(async () => {
+      if (lanButton instanceof HTMLElement) lanButton.click();
+    });
+    await flush();
+
+    expect(
+      calls.some(
+        (c) =>
+          c.method === "mcp.remoteConfigure" &&
+          isConfigureParams(c.params) &&
+          c.params.mode === "lan",
+      ),
+    ).toBe(true);
+    expect(host.textContent).toContain("http://192.168.1.42:19223/mcp");
+    expect(host.textContent).toContain("http://100.122.15.2:19223/mcp");
+
+    const revealBtn = host.querySelector('button[aria-label="Reveal bearer token"]');
+    await act(async () => {
+      if (revealBtn instanceof HTMLElement) revealBtn.click();
+    });
+    await flush();
+    expect(host.textContent).toContain(state.bearerToken);
+
+    const copyHeaderBtn = host.querySelector('button[aria-label="Copy X-API-Key header"]');
+    await act(async () => {
+      if (copyHeaderBtn instanceof HTMLElement) copyHeaderBtn.click();
+    });
+    await flush();
+    expect(
+      calls.some(
+        (c) =>
+          c.method === "clipboard.write" &&
+          typeof c.params === "object" &&
+          c.params !== null &&
+          "text" in c.params &&
+          c.params.text === `X-API-Key: ${state.bearerToken}`,
+      ),
+    ).toBe(true);
+
+    const rotateBtn = Array.from(host.querySelectorAll("button")).find((el) =>
+      el.textContent?.includes("Rotate token"),
+    );
+    await act(async () => {
+      if (rotateBtn instanceof HTMLElement) rotateBtn.click();
+    });
+    await flush();
+    expect(calls.some((c) => c.method === "mcp.remoteRotateToken")).toBe(true);
+  });
+
+  it("hides addresses, snippets, and secret-path URL until endpoint is ready", async () => {
+    state = makeStatus({
+      enabled: true,
+      running: false,
+      port: null,
+      mode: "lan",
+      tunnelState: "error",
+      tunnelDetail: "No active local network interface found.",
+      publicUrl: null,
+      activeUrl: "",
+      secretPathEnabled: true,
+      secretPathUrl: "http://127.0.0.1:19223/mcp/t/should_stay_hidden",
+      claudeCliCommand: "",
+      codexCliCommand: "",
+      httpJsonConfig: "",
+    });
+    installNativeStub();
+
+    await act(async () => {
+      root.render(createElement(MCPRemoteSection, { active: true }));
+    });
+    await flush();
+
+    expect(host.textContent).toContain("No active local network interface found.");
+    expect(host.textContent).not.toContain("Local network address");
+    expect(host.textContent).not.toContain("http://127.0.0.1:19223/mcp");
+    expect(host.textContent).not.toContain("Connect an app");
+    expect(host.textContent).not.toContain("/mcp/t/");
+
+    await act(async () => {
+      window.__resonantPush?.(
+        "mcp.remoteChanged",
+        makeStatus({
+          enabled: true,
+          running: true,
+          port: 19223,
+          mode: "lan",
+          tunnelState: "starting",
+          tunnelDetail: "Checking local network...",
+          publicUrl: null,
+          activeUrl: "",
+        }),
+      );
+    });
+    await flush();
+
+    expect(host.textContent).toContain("Checking local network...");
+    expect(host.textContent).not.toContain("No active local network interface found.");
+    expect(host.textContent).not.toContain("Connect an app");
+    expect(host.textContent).not.toContain("Local network address");
+  });
+
+  it("explains loopback and reverse-proxy reachability in Local mode", async () => {
+    state = makeStatus({
+      enabled: true,
+      running: true,
+      port: 19223,
+      mode: "local",
+      tunnelState: "ready",
+      publicUrl: null,
+      activeUrl: "http://127.0.0.1:19223/mcp",
+    });
+    installNativeStub();
+
+    await act(async () => {
+      root.render(createElement(MCPRemoteSection, { active: true }));
+    });
+    await flush();
+
+    expect(host.textContent).toContain("127.0.0.1");
+    expect(host.textContent).toContain("reverse proxy");
+    expect(host.textContent).not.toContain("Nothing else can connect");
+  });
+
+  it("displays cleanupWarning across ready, disabled, and HIPAA states and clears it on update", async () => {
+    const warning = "Failed to disable Tailscale funnel; forwarded port 19223 stays closed.";
+    state = makeStatus({
+      enabled: true,
+      running: true,
+      port: 19224,
+      mode: "local",
+      tunnelState: "ready",
+      publicUrl: null,
+      activeUrl: "http://127.0.0.1:19224/mcp",
+      cleanupWarning: warning,
+    });
+    installNativeStub();
+
+    await act(async () => {
+      root.render(createElement(MCPRemoteSection, { active: true }));
+    });
+    await flush();
+
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain(warning);
+
+    await act(async () => {
+      window.__resonantPush?.(
+        "mcp.remoteChanged",
+        makeStatus({
+          enabled: false,
+          running: false,
+          port: null,
+          mode: "local",
+          tunnelState: "off",
+          activeUrl: "",
+          cleanupWarning: warning,
+        }),
+      );
+    });
+    await flush();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain(warning);
+
+    await act(async () => {
+      window.__resonantPush?.(
+        "mcp.remoteChanged",
+        makeStatus({
+          enabled: true,
+          running: false,
+          port: null,
+          mode: "local",
+          tunnelState: "blocked_hipaa",
+          hipaaBlocked: true,
+          activeUrl: "",
+          cleanupWarning: warning,
+        }),
+      );
+    });
+    await flush();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain(warning);
+    expect(host.textContent).toContain("HIPAA mode is on");
+
+    await act(async () => {
+      window.__resonantPush?.(
+        "mcp.remoteChanged",
+        makeStatus({
+          enabled: true,
+          running: true,
+          port: 19224,
+          mode: "local",
+          tunnelState: "ready",
+          activeUrl: "http://127.0.0.1:19224/mcp",
+          cleanupWarning: null,
+        }),
+      );
+    });
+    await flush();
+    expect(host.querySelector('[role="alert"]')).toBeNull();
   });
 });

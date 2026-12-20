@@ -163,6 +163,7 @@ final class BillingCheckoutTrialSupersessionTests: XCTestCase {
             if let value = AppDefaults.suite.object(forKey: key) {
                 savedDefaults[key] = value
             }
+            AppDefaults.suite.removeObject(forKey: key)
         }
         settings.authToken = nil
         settings.cloudAuthToken = nil

@@ -358,7 +358,7 @@ final class LocalAPIServer {
         }
         guard let authToken else {
             return RouteResponse(status: 503, body: [
-                "error": "Auth unavailable. Unable to persist the API token at ~/.resonant/api.token."
+                "error": "Auth unavailable. Unable to persist the API token at \(Self.tokenFileDisplayPath())."
             ])
         }
         let provided = parsed.headers["authorization"] ?? ""
@@ -370,7 +370,7 @@ final class LocalAPIServer {
         }
         if presented != authToken {
             return RouteResponse(status: 401, body: [
-                "error": "Unauthorized. Pass the token from ~/.resonant/api.token as 'Authorization: Bearer <token>'."
+                "error": "Unauthorized. Pass the token from \(Self.tokenFileDisplayPath()) as 'Authorization: Bearer <token>'."
             ])
         }
         return nil
@@ -541,7 +541,7 @@ final class LocalAPIServer {
             return RouteResponse(status: 200, body: [
                 "server": "resonant",
                 "version": "1.0.0",
-                "auth": "Bearer token required on all endpoints except /status. Token lives at ~/.resonant/api.token.",
+                "auth": "Bearer token required on all endpoints except /status. Token lives at \(Self.tokenFileDisplayPath()).",
                 "endpoints": [
                     "/search",
                     "/recent",
@@ -774,9 +774,18 @@ final class LocalAPIServer {
 
     // MARK: - Port file
 
-    private static var portFilePath: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".resonant/api.port")
+    nonisolated static func defaultPortFileURL(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) -> URL {
+        MCPOAuthStore.defaultDirectoryURL(
+            homeDirectory: homeDirectory,
+            infoDictionary: infoDictionary
+        ).appendingPathComponent("api.port")
+    }
+
+    private nonisolated static var portFilePath: URL {
+        defaultPortFileURL()
     }
 
     private func writePortFile() {
@@ -794,9 +803,26 @@ final class LocalAPIServer {
 
     // MARK: - Auth token
 
-    private static var tokenFilePath: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".resonant/api.token")
+    nonisolated static func tokenFileDisplayPath(
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) -> String {
+        AppEnvironment.isCommunityDistribution(infoDictionary: infoDictionary)
+            ? "~/.resonant-community/api.token"
+            : "~/.resonant/api.token"
+    }
+
+    nonisolated static func defaultTokenFileURL(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) -> URL {
+        MCPOAuthStore.defaultDirectoryURL(
+            homeDirectory: homeDirectory,
+            infoDictionary: infoDictionary
+        ).appendingPathComponent("api.token")
+    }
+
+    private nonisolated static var tokenFilePath: URL {
+        defaultTokenFileURL()
     }
 
     private static func loadOrCreateToken() -> String? {

@@ -170,8 +170,10 @@ enum LocalMeetingNoteSynthesizer {
     ]
 
     static func synthesize(_ input: Input) -> MeetingEnhancedNotes {
+        let tagger = NLTagger(tagSchemes: [.lemma])
         let humanAnchors = extractHumanAnchors(from: input.humanNotes)
-        let tokenFrequencies = buildTokenFrequencies(for: input.transcriptLines)
+        let lineTokens = input.transcriptLines.map { normalizedTokens($0.text, using: tagger) }
+        let tokenFrequencies = buildTokenFrequencies(forLineTokens: lineTokens)
         let actionItems = extractActionItems(
             humanAnchors: humanAnchors,
             lines: input.transcriptLines,
@@ -192,9 +194,11 @@ enum LocalMeetingNoteSynthesizer {
                 let supporting = bestMatchingTranscriptLines(
                     forQuery: strippedQuery.isEmpty ? anchor : strippedQuery,
                     in: input.transcriptLines,
+                    lineTokens: lineTokens,
                     excluding: usedLineIndices,
                     limit: 2,
-                    minOverlapScore: 0.12
+                    minOverlapScore: 0.12,
+                    tagger: tagger
                 )
                 if !supporting.isEmpty {
                     expandedAnchorIndices.insert(anchorIdx)
@@ -223,12 +227,14 @@ enum LocalMeetingNoteSynthesizer {
             renderedBodiesByOffset[offset] = renderSection(
                 spec: section,
                 input: input,
+                lineTokens: lineTokens,
                 humanAnchors: humanAnchors,
                 expandedAnchorIndices: expandedAnchorIndices,
                 tokenFrequencies: tokenFrequencies,
                 actionItems: actionItems,
                 usedIndices: &usedLineIndices,
-                usedAnchorIndices: &usedAnchorIndices
+                usedAnchorIndices: &usedAnchorIndices,
+                tagger: tagger
             )
         }
         for (offset, section) in indexedSections {
@@ -301,15 +307,11 @@ enum LocalMeetingNoteSynthesizer {
         }
 
         let markdown = markdownParts.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        let summaryLine = buildOverviewSentence(
-            input: input,
-            tokenFrequencies: tokenFrequencies
-        )
 
         return MeetingEnhancedNotes(
             markdown: markdown.isEmpty ? "No notes or speech captured yet." : markdown,
             actionItems: actionItems,
-            summaryLine: summaryLine,
+            summaryLine: "",
             engineName: "On-Device Synthesizer",
             templateID: input.template.id,
             templateName: input.template.name,
@@ -322,16 +324,18 @@ enum LocalMeetingNoteSynthesizer {
     private static func renderSection(
         spec: MeetingTemplate.SectionSpec,
         input: Input,
+        lineTokens: [Set<String>],
         humanAnchors: [String],
         expandedAnchorIndices: Set<Int>,
         tokenFrequencies: [String: Int],
         actionItems: [MeetingActionItem],
         usedIndices: inout Set<Int>,
-        usedAnchorIndices: inout Set<Int>
+        usedAnchorIndices: inout Set<Int>,
+        tagger: NLTagger
     ) -> String {
         switch spec.kind {
         case .overview:
-            return buildOverviewSentence(input: input, tokenFrequencies: tokenFrequencies)
+            return ""
 
         case .decisions:
             let decisionLines = rankedLines(
@@ -348,11 +352,13 @@ enum LocalMeetingNoteSynthesizer {
             )
             return renderMergedSpecializedSection(
                 transcriptLines: decisionLines,
+                lineTokens: lineTokens,
                 humanAnchors: humanAnchors,
                 usedIndices: &usedIndices,
                 usedAnchorIndices: &usedAnchorIndices,
                 matching: isDecisionAnchor,
                 emptyPlaceholder: "*No explicit decisions detected in transcript.*",
+                tagger: tagger,
                 formatTranscriptLine: { line in
                     "- \(conciseSentence(from: line.text, maxLength: 200)) *(\(line.speakerLabel))* \(line.formattedTimestamp)"
                 }
@@ -386,11 +392,13 @@ enum LocalMeetingNoteSynthesizer {
             )
             return renderMergedSpecializedSection(
                 transcriptLines: blockerLines,
+                lineTokens: lineTokens,
                 humanAnchors: humanAnchors,
                 usedIndices: &usedIndices,
                 usedAnchorIndices: &usedAnchorIndices,
                 matching: isBlockerAnchor,
                 emptyPlaceholder: "*No blockers raised during this session.*",
+                tagger: tagger,
                 formatTranscriptLine: { line in
                     "- *\(line.speakerLabel)*: \(conciseSentence(from: line.text, maxLength: 190)) \(line.formattedTimestamp)"
                 }
@@ -413,11 +421,13 @@ enum LocalMeetingNoteSynthesizer {
             )
             return renderMergedSpecializedSection(
                 transcriptLines: questionLines,
+                lineTokens: lineTokens,
                 humanAnchors: humanAnchors,
                 usedIndices: &usedIndices,
                 usedAnchorIndices: &usedAnchorIndices,
                 matching: isQuestionAnchor,
                 emptyPlaceholder: "*No open questions recorded.*",
+                tagger: tagger,
                 formatTranscriptLine: { line in
                     "- *\(line.speakerLabel)*: \(conciseSentence(from: line.text, maxLength: 190)) \(line.formattedTimestamp)"
                 }
@@ -428,16 +438,20 @@ enum LocalMeetingNoteSynthesizer {
             var matches = bestMatchingTranscriptLines(
                 forQuery: guidanceQuery,
                 in: input.transcriptLines,
+                lineTokens: lineTokens,
                 excluding: usedIndices,
                 limit: 4,
-                minOverlapScore: 0.08
+                minOverlapScore: 0.08,
+                tagger: tagger
             )
             if matches.isEmpty {
                 matches = salientTranscriptLines(
                     in: input.transcriptLines,
+                    lineTokens: lineTokens,
                     tokenFrequencies: tokenFrequencies,
                     excluding: usedIndices,
-                    limit: 5
+                    limit: 5,
+                    tagger: tagger
                 )
             }
 
@@ -547,30 +561,36 @@ enum LocalMeetingNoteSynthesizer {
 
     private static func isAnchorCoveredByTranscriptLines(
         _ anchor: String,
-        lines: [IndexedLineMatch]
+        lines: [IndexedLineMatch],
+        lineTokens: [Set<String>],
+        tagger: NLTagger? = nil
     ) -> Bool {
         let stripped = strippingCategoryPrefix(from: anchor)
         let coreText = stripped.isEmpty ? anchor : stripped
-        let anchorTokens = normalizedTokens(coreText)
+        let anchorTokens = normalizedTokens(coreText, using: tagger)
         guard !anchorTokens.isEmpty else { return false }
         let requiredDetails = MeetingIntelligenceService.distinguishingDetailTokens(in: coreText)
         return lines.contains { match in
             guard requiredDetails.isSubset(of: MeetingIntelligenceService.detailWordSet(in: match.line.text)) else {
                 return false
             }
-            let lineTokens = normalizedTokens(match.line.text)
-            let overlap = anchorTokens.intersection(lineTokens).count
+            let candidateTokens = match.index < lineTokens.count
+                ? lineTokens[match.index]
+                : normalizedTokens(match.line.text, using: tagger)
+            let overlap = anchorTokens.intersection(candidateTokens).count
             return overlap * 4 >= anchorTokens.count * 3
         }
     }
 
     private static func renderMergedSpecializedSection(
         transcriptLines: [IndexedLineMatch],
+        lineTokens: [Set<String>],
         humanAnchors: [String],
         usedIndices: inout Set<Int>,
         usedAnchorIndices: inout Set<Int>,
         matching: (String) -> Bool,
         emptyPlaceholder: String,
+        tagger: NLTagger,
         formatTranscriptLine: (MeetingTranscriptLine) -> String
     ) -> String {
         let matchingAnchorIdx = matchingAnchorIndices(
@@ -580,7 +600,7 @@ enum LocalMeetingNoteSynthesizer {
         )
         var uncoveredAnchorIndices: [Int] = []
         for idx in matchingAnchorIdx {
-            if isAnchorCoveredByTranscriptLines(humanAnchors[idx], lines: transcriptLines) {
+            if isAnchorCoveredByTranscriptLines(humanAnchors[idx], lines: transcriptLines, lineTokens: lineTokens, tagger: tagger) {
                 usedAnchorIndices.insert(idx)
             } else {
                 uncoveredAnchorIndices.append(idx)
@@ -662,8 +682,13 @@ enum LocalMeetingNoteSynthesizer {
     }
 
     static func normalizedTokens(_ text: String) -> Set<String> {
-        let tagger = NLTagger(tagSchemes: [.lemma])
+        normalizedTokens(text, using: nil)
+    }
+
+    private static func normalizedTokens(_ text: String, using reusedTagger: NLTagger?) -> Set<String> {
+        let tagger = reusedTagger ?? NLTagger(tagSchemes: [.lemma])
         tagger.string = text
+        defer { tagger.string = "" }
         var tokens = Set<String>()
         tagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .lemma, options: [.omitPunctuation, .omitWhitespace]) { tag, range in
             let surface = String(text[range]).lowercased()
@@ -698,16 +723,20 @@ enum LocalMeetingNoteSynthesizer {
     private static func bestMatchingTranscriptLines(
         forQuery query: String,
         in lines: [MeetingTranscriptLine],
+        lineTokens precomputedLineTokens: [Set<String>],
         excluding excludedIndices: Set<Int>,
         limit: Int,
-        minOverlapScore: Double
+        minOverlapScore: Double,
+        tagger: NLTagger
     ) -> [IndexedLineMatch] {
-        let queryTokens = normalizedTokens(query)
+        let queryTokens = normalizedTokens(query, using: tagger)
         guard !queryTokens.isEmpty else { return [] }
 
         var scored: [IndexedLineMatch] = []
         for (index, line) in lines.enumerated() where !excludedIndices.contains(index) {
-            let lineTokens = normalizedTokens(line.text)
+            let lineTokens = index < precomputedLineTokens.count
+                ? precomputedLineTokens[index]
+                : normalizedTokens(line.text, using: tagger)
             let overlap = jaccardSimilarity(queryTokens, lineTokens)
             let intersectionCount = queryTokens.intersection(lineTokens).count
             let coverage = Double(intersectionCount) / Double(max(1, queryTokens.count))
@@ -751,15 +780,19 @@ enum LocalMeetingNoteSynthesizer {
 
     private static func salientTranscriptLines(
         in lines: [MeetingTranscriptLine],
+        lineTokens precomputedLineTokens: [Set<String>],
         tokenFrequencies: [String: Int],
         excluding excludedIndices: Set<Int>,
-        limit: Int
+        limit: Int,
+        tagger: NLTagger
     ) -> [IndexedLineMatch] {
         var matches: [IndexedLineMatch] = []
         for (index, line) in lines.enumerated() where !excludedIndices.contains(index) {
             let wordCount = line.text.split(separator: " ").count
             guard wordCount >= 5 else { continue }
-            let tokens = normalizedTokens(line.text)
+            let tokens = index < precomputedLineTokens.count
+                ? precomputedLineTokens[index]
+                : normalizedTokens(line.text, using: tagger)
             guard !tokens.isEmpty else { continue }
             let freqScore = tokens.reduce(0.0) { $0 + Double(tokenFrequencies[$1] ?? 1) } / Double(tokens.count)
             let lengthBonus = min(1.5, Double(wordCount) / 14.0)
@@ -774,53 +807,14 @@ enum LocalMeetingNoteSynthesizer {
             .map { $0 }
     }
 
-    private static func buildTokenFrequencies(for lines: [MeetingTranscriptLine]) -> [String: Int] {
+    private static func buildTokenFrequencies(forLineTokens lineTokens: [Set<String>]) -> [String: Int] {
         var counts: [String: Int] = [:]
-        for line in lines {
-            for token in normalizedTokens(line.text) {
+        for tokens in lineTokens {
+            for token in tokens {
                 counts[token, default: 0] += 1
             }
         }
         return counts
-    }
-
-    private static func buildOverviewSentence(
-        input: Input,
-        tokenFrequencies: [String: Int]
-    ) -> String {
-        let speakers = Set(input.transcriptLines.map(\.speakerLabel)).sorted()
-        let topTopics = tokenFrequencies
-            .sorted { $0.value > $1.value }
-            .prefix(4)
-            .map(\.key)
-
-        var parts: [String] = []
-        let participantCount = max(speakers.count, input.attendees.count)
-        let titleDisplay = input.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if participantCount > 0 {
-            let names = (input.attendees.isEmpty ? speakers : input.attendees).prefix(4).joined(separator: ", ")
-            parts.append("**\(titleDisplay.isEmpty ? "Meeting" : titleDisplay)** with \(names)")
-        } else if !titleDisplay.isEmpty {
-            parts.append("**\(titleDisplay)**")
-        }
-
-        if input.durationSeconds >= 60 {
-            let mins = Int(input.durationSeconds / 60)
-            parts.append("(\(mins)m)")
-        }
-
-        var sentence = parts.joined(separator: " ")
-        if !topTopics.isEmpty {
-            let topicPhrase = topTopics.joined(separator: ", ")
-            sentence += sentence.isEmpty
-                ? "Discussion focused on \(topicPhrase)."
-                : " focused on \(topicPhrase)."
-        } else if !sentence.isEmpty {
-            sentence += "."
-        } else {
-            sentence = "Meeting notes captured."
-        }
-        return sentence
     }
 
     private static func nearestTranscriptLine(

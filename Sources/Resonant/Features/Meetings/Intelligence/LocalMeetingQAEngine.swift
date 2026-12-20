@@ -264,14 +264,13 @@ enum LocalMeetingQAEngine {
             ? "team"
             : context.attendees.prefix(3).compactMap { $0.split(separator: " ").first.map(String.init) }.joined(separator: ", ")
 
-        var lines: [String] = [
-            "**Subject:** Recap & Next Steps — \(context.title)",
-            "",
-            "Hi \(greetingTarget),",
-            "",
-            "Thanks for joining **\(context.title)**. Here is a quick summary:",
-            "- \(synthesis.summaryLine)",
-        ]
+        var lines = MeetingSummaryGist.recapIntroLines(
+            title: context.title,
+            greetingTarget: greetingTarget,
+            enhancedNotes: context.enhancedNotes,
+            fallbackMarkdown: synthesis.markdown,
+            anchors: anchors
+        )
 
         for anchor in anchors.prefix(3) {
             lines.append("- \(anchor)")

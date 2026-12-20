@@ -193,20 +193,27 @@ extension WebUIBridge {
 
         case "models.selectDictation":
             let id = try BridgeParams.decode(ModelIDParams.self, from: params, errorDescription: "models.selectDictation needs id").id
-            guard !appState.modelRegistry.isActivelyDownloadingFiles else {
+            guard !appState.modelRegistry.isAnyDictationDownloadInFlight else {
                 throw BridgeError(errorDescription: "Wait for the current model download to finish before switching.")
             }
-            guard appState.modelRegistry.all.contains(where: { $0.id == id }) else {
+            guard let target = appState.modelRegistry.all.first(where: { $0.id == id }) else {
                 throw BridgeError(errorDescription: "Unknown dictation model \(id)")
             }
-            appState.modelRegistry.select(id: id, persistSelection: true)
+            let hasWorkingActive = appState.modelRegistry.active.map {
+                $0.id != id && ($0.isLoaded || $0.isDownloaded)
+            } ?? false
+            if hasWorkingActive && !target.isLoaded {
+                _ = appState.modelRegistry.startStagedDownloadAndSwitch(id: id, source: .settings)
+            } else {
+                appState.modelRegistry.select(id: id, persistSelection: true)
+            }
             let snap = modelsSnapshot(appState: appState)
             push("models.changed", payload: snap)
             return snap
 
         case "models.downloadDictation":
             let id = try BridgeParams.decode(ModelIDParams.self, from: params, errorDescription: "models.downloadDictation needs id").id
-            guard !appState.modelRegistry.isActivelyDownloadingFiles else {
+            guard !appState.modelRegistry.isAnyDictationDownloadInFlight else {
                 throw BridgeError(errorDescription: "Another speech model is already downloading.")
             }
             guard appState.meetingBackendDownloader.activeKind?.sharedDictationModelID != id else {
@@ -215,10 +222,12 @@ extension WebUIBridge {
             guard appState.modelRegistry.all.contains(where: { $0.id == id }) else {
                 throw BridgeError(errorDescription: "Unknown dictation model \(id)")
             }
-            if appState.modelRegistry.active?.id != id {
-                appState.modelRegistry.select(id: id, persistSelection: true)
+            if let status = appState.notchCoordinator.activeModelStatus,
+               case .needsDownload(let modelID, _, _, _, _) = status.kind,
+               modelID == id {
+                appState.notchCoordinator.clearModelStatus()
             }
-            _ = appState.modelRegistry.ensureActivePreparationStarted(source: .settings)
+            _ = appState.modelRegistry.startStagedDownloadAndSwitch(id: id, source: .settings)
             let snap = modelsSnapshot(appState: appState)
             push("models.changed", payload: snap)
             return snap
@@ -233,7 +242,7 @@ extension WebUIBridge {
                 throw BridgeError(errorDescription: "Stop the current meeting recording before removing this model.")
             }
             do {
-                try appState.modelRegistry.deleteDownloadedModel(id: id)
+                try appState.modelRegistry.deleteDownloadedModel(id: id, persistFallbackSelection: true)
             } catch let error as ModelRegistryDeleteError {
                 throw BridgeError(errorDescription: error.localizedDescription)
             }
@@ -272,8 +281,8 @@ extension WebUIBridge {
             guard appState.meetingBackendDownloader.activeKind == nil else {
                 throw BridgeError(errorDescription: "Another meeting model is already downloading.")
             }
-            guard !(appState.modelRegistry.isDownloading
-                    && appState.modelRegistry.active?.id == kind.sharedDictationModelID) else {
+            guard !((appState.modelRegistry.isDownloading && appState.modelRegistry.active?.id == kind.sharedDictationModelID)
+                    || appState.modelRegistry.stagedDownloadModelID == kind.sharedDictationModelID) else {
                 throw BridgeError(errorDescription: "This model is already downloading in Dictation settings.")
             }
             let downloader = appState.meetingBackendDownloader
@@ -425,7 +434,7 @@ extension WebUIBridge {
         )
     }
 
-    private func startVoiceEnrollmentPolling(appState: AppState) {
+    func startVoiceEnrollmentPolling(appState: AppState) {
         voiceEnrollmentPollTask?.cancel()
         voiceEnrollmentPollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -451,6 +460,12 @@ extension WebUIBridge {
             _ = appState.modelRegistry.downloadPhase
             _ = appState.modelRegistry.downloadError
             _ = appState.modelRegistry.preparationState
+            _ = appState.modelRegistry.stagedDownloadModelID
+            _ = appState.modelRegistry.stagedDownloadProgress
+            _ = appState.modelRegistry.stagedDownloadPhase
+            _ = appState.modelRegistry.stagedDownloadIsLoading
+            _ = appState.modelRegistry.stagedDownloadErrorModelID
+            _ = appState.modelRegistry.stagedDownloadError
             _ = appState.settingsManager.meetingTranscriptionBackend
             _ = appState.meetingBackendDownloader.activeKind
             _ = appState.meetingBackendDownloader.progress
@@ -469,7 +484,32 @@ extension WebUIBridge {
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self, self.lifecycle.isCurrent(generation: generation), let appState = self.appState else { return }
-                self.push("models.changed", payload: self.modelsSnapshot(appState: appState))
+                let isDownloading = appState.modelRegistry.isDownloading
+                    || appState.meetingBackendDownloader.activeKind != nil
+                    || tracker.roomDownloading
+                    || tracker.recordingDownloading
+                    || tracker.offlineDownloading
+                let elapsedSincePush = Date().timeIntervalSince(self.lastModelPushAt)
+                if isDownloading && elapsedSincePush < 0.2 {
+                    if self.modelsThrottleTask == nil {
+                        let remainingMs = max(20, Int((0.2 - elapsedSincePush) * 1000))
+                        self.modelsThrottleTask = Task { @MainActor [weak self] in
+                            try? await Task.sleep(for: .milliseconds(remainingMs))
+                            guard !Task.isCancelled,
+                                  let self,
+                                  self.lifecycle.isCurrent(generation: generation),
+                                  let appState = self.appState else { return }
+                            self.modelsThrottleTask = nil
+                            self.lastModelPushAt = Date()
+                            self.push("models.changed", payload: self.modelsSnapshot(appState: appState))
+                        }
+                    }
+                } else {
+                    self.modelsThrottleTask?.cancel()
+                    self.modelsThrottleTask = nil
+                    self.lastModelPushAt = Date()
+                    self.push("models.changed", payload: self.modelsSnapshot(appState: appState))
+                }
                 self.observeModels(generation: generation)
             }
         }
@@ -527,17 +567,38 @@ extension WebUIBridge {
         meetingDownloadedLookup: @MainActor (MeetingBackendKind) -> Bool = { MeetingBackendDownloader.isDownloaded($0) }
     ) -> ModelsSnapshot {
         let activeID = registry.active?.id
+        let stagedID = registry.stagedDownloadModelID
         let dictationDTOs: [DictationModelDTO] = registry.all.map { model in
             let isActive = model.id == activeID
             let downloadingViaDictation = isActive && registry.isDownloading
+            let downloadingViaStaged = stagedID == model.id
             let downloadingViaMeeting = meetingDownloadingKind?.sharedDictationModelID == model.id
-            let isDownloadingThis = downloadingViaDictation || downloadingViaMeeting
-            let progress = downloadingViaDictation
-                ? max(0, min(1, registry.downloadProgress))
-                : (downloadingViaMeeting ? max(0, min(1, meetingDownloadProgress)) : (model.isDownloaded ? 1 : 0))
-            let statusText: String? = downloadingViaDictation
-                ? registry.preparationStatusText
-                : (downloadingViaMeeting ? "Downloading local model…" : nil)
+            let isDownloadingThis = downloadingViaDictation || downloadingViaStaged || downloadingViaMeeting
+            let progress: Double = if downloadingViaDictation {
+                max(0, min(1, registry.downloadProgress))
+            } else if downloadingViaStaged {
+                registry.stagedDownloadIsLoading ? 1 : max(0, min(1, registry.stagedDownloadProgress))
+            } else if downloadingViaMeeting {
+                max(0, min(1, meetingDownloadProgress))
+            } else {
+                model.isDownloaded ? 1 : 0
+            }
+            let statusText: String? = if downloadingViaDictation {
+                registry.preparationStatusText
+            } else if downloadingViaStaged {
+                registry.stagedDownloadIsLoading ? "Loading local model…" : registry.stagedDownloadPhase.statusText
+            } else if downloadingViaMeeting {
+                "Downloading local model…"
+            } else {
+                nil
+            }
+            let rowError: String? = if isActive {
+                registry.downloadError
+            } else if registry.stagedDownloadErrorModelID == model.id {
+                registry.stagedDownloadError
+            } else {
+                nil
+            }
             return DictationModelDTO(
                 id: model.id,
                 displayName: model.displayName,
@@ -550,7 +611,7 @@ extension WebUIBridge {
                 isDownloading: isDownloadingThis,
                 downloadProgress: progress,
                 statusText: statusText,
-                error: isActive ? registry.downloadError : nil,
+                error: rowError,
                 modelUrl: model.modelURL?.absoluteString,
                 supportedLanguageCount: model.supportedLanguageCodes.count,
                 supportsAutoLanguage: model.supportsAutoLanguageDetection,
@@ -568,12 +629,19 @@ extension WebUIBridge {
         let meetingDTOs: [MeetingModelDTO] = listedMeetingKinds.map { kind in
             let isActive = kind == activeMeetingBackend
             let downloadingViaMeeting = meetingDownloadingKind == kind
-            let downloadingViaDictation = registry.isActivelyDownloadingFiles && activeID != nil && kind.sharedDictationModelID == activeID
-            let isDownloadingThis = downloadingViaMeeting || downloadingViaDictation
+            let downloadingViaActiveDictation = registry.isActivelyDownloadingFiles && activeID != nil && kind.sharedDictationModelID == activeID
+            let downloadingViaStagedDictation = stagedID != nil && !registry.stagedDownloadIsLoading && kind.sharedDictationModelID == stagedID
+            let isDownloadingThis = downloadingViaMeeting || downloadingViaActiveDictation || downloadingViaStagedDictation
             let isDownloaded = meetingDownloadedLookup(kind)
-            let progress = downloadingViaMeeting
-                ? max(0, min(1, meetingDownloadProgress))
-                : (downloadingViaDictation ? max(0, min(1, registry.downloadProgress)) : (isDownloaded ? 1 : 0))
+            let progress: Double = if downloadingViaMeeting {
+                max(0, min(1, meetingDownloadProgress))
+            } else if downloadingViaActiveDictation {
+                max(0, min(1, registry.downloadProgress))
+            } else if downloadingViaStagedDictation {
+                max(0, min(1, registry.stagedDownloadProgress))
+            } else {
+                isDownloaded ? 1 : 0
+            }
             let unavailableReason: String?
             if case .requiresNewerOS(let reason) = kind.unavailability {
                 unavailableReason = reason
@@ -640,13 +708,16 @@ extension WebUIBridge {
         }
 
         let dictationSharedBusy = meetingDownloadingKind?.sharedDictationModelID != nil
-        let meetingSharedBusy = registry.isActivelyDownloadingFiles
-            && activeID != nil
-            && listedMeetingKinds.contains(where: { $0.sharedDictationModelID == activeID })
+        let meetingSharedBusy = (registry.isActivelyDownloadingFiles
+                && activeID != nil
+                && listedMeetingKinds.contains(where: { $0.sharedDictationModelID == activeID }))
+            || (stagedID != nil
+                && !registry.stagedDownloadIsLoading
+                && listedMeetingKinds.contains(where: { $0.sharedDictationModelID == stagedID }))
 
         return ModelsSnapshot(
             activeDictationModelId: activeID,
-            isDictationBusy: registry.isActivelyDownloadingFiles || dictationSharedBusy,
+            isDictationBusy: registry.isAnyDictationDownloadInFlight || dictationSharedBusy,
             dictation: dictationDTOs,
             activeMeetingBackendId: activeMeetingBackend.rawValue,
             isMeetingRecording: isMeetingRecording,
@@ -657,13 +728,7 @@ extension WebUIBridge {
     }
 
     static func formatModelSize(_ bytes: Int64) -> String {
-        guard bytes > 0 else { return "Built-in" }
-        let gb = Double(bytes) / 1_000_000_000
-        if gb >= 1.0 {
-            return String(format: "~%.1f GB", gb)
-        }
-        let mb = max(1, Int((Double(bytes) / 1_000_000).rounded()))
-        return "~\(mb) MB"
+        ModelFileManifest.formatApproximateByteSize(bytes)
     }
 
     static func meetingBackendDescription(_ kind: MeetingBackendKind) -> String {
@@ -680,6 +745,8 @@ extension WebUIBridge {
             return "14 languages with highest local accuracy on supported languages."
         case .cohere2Nano:
             return CohereTranscribe2Adapter.Variant.nano.meetingDescription
+        case .cohere2NanoANE:
+            return "14 languages with auto-detect and 10 ms word timings in ~60 MB RAM on Neural Engine."
         case .cohere2:
             return CohereTranscribe2Adapter.Variant.large.meetingDescription
         case .deepgram:
@@ -701,7 +768,7 @@ extension WebUIBridge {
         switch kind {
         case .parakeet, .parakeetUltra, .nemotron35Lite: return "nvidia"
         case .qwen3: return "qwen"
-        case .cohere, .cohere2Nano, .cohere2: return "cohere"
+        case .cohere, .cohere2Nano, .cohere2NanoANE, .cohere2: return "cohere"
         case .deepgram: return "deepgram"
         }
     }

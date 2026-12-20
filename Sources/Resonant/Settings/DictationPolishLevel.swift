@@ -44,6 +44,14 @@ struct DictationPolishSettings: Sendable, Equatable {
         }
     }
 
+    func level(for scope: WritingStyleScope) -> DictationPolishLevel {
+        switch scope {
+        case .chat: chat
+        case .email: email
+        case .other, .app: other
+        }
+    }
+
     /// True when no surface category can reach cloud cleanup. Settings can read
     /// this without a transcript; a single verbatim category cannot be resolved
     /// until the dictation picks its profile.

@@ -259,6 +259,7 @@ extension WebUIBridge {
         let count: Int
         let builtIn: Bool
         var origin: String = "user"
+        var emoji: String? = nil
         var lastAt: String? = nil
     }
 
@@ -440,94 +441,162 @@ extension WebUIBridge {
         return dates
     }
 
-    private static func aggregatedProjectMeetings(
-        folderID: String,
-        in items: [Item],
+    private static func folderSummaries(
+        for folders: [MeetingFolder],
+        in meetings: [Item],
         rules: [OrganizationStore.FilingRule],
         orgStore: OrganizationStore
-    ) -> [Item] {
-        let folderRules = rules.filter { $0.folderId == folderID }
-        var targetCompanyIDs: Set<String> = []
-        var targetPersonKeys: Set<String> = []
-        var targetSeriesIDs: Set<String> = []
-        var titleNeedles: [String] = []
+    ) -> [FolderSummary] {
+        guard !folders.isEmpty else { return [] }
 
-        for rule in folderRules {
+        var folderIndexByID: [String: Int] = [:]
+        folderIndexByID.reserveCapacity(folders.count)
+        for (idx, folder) in folders.enumerated() {
+            folderIndexByID[folder.id] = idx
+        }
+
+        var folderIndicesByCompanyID: [String: [Int]] = [:]
+        var folderIndicesByPersonKey: [String: [Int]] = [:]
+        var folderIndicesBySeriesID: [String: [Int]] = [:]
+        var titleNeedlesByFolder: [Int: [String]] = [:]
+
+        func addIndex(_ idx: Int, forKey key: String, to map: inout [String: [Int]]) {
+            if var list = map[key] {
+                if !list.contains(idx) {
+                    list.append(idx)
+                    map[key] = list
+                }
+            } else {
+                map[key] = [idx]
+            }
+        }
+
+        for rule in rules {
+            guard let folderIdx = folderIndexByID[rule.folderId] else { continue }
             let trimmed = rule.value.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
             let lower = trimmed.lowercased()
             switch rule.kind {
             case .company:
-                targetCompanyIDs.insert(lower)
+                addIndex(folderIdx, forKey: lower, to: &folderIndicesByCompanyID)
                 if lower.hasPrefix("co_dom_") {
                     let bare = String(lower.dropFirst("co_dom_".count))
-                    if !bare.isEmpty { targetCompanyIDs.insert(bare) }
+                    if !bare.isEmpty { addIndex(folderIdx, forKey: bare, to: &folderIndicesByCompanyID) }
                 } else if lower.contains("."), !lower.hasPrefix("co_") {
-                    targetCompanyIDs.insert(OrganizationStore.implicitCompanyID(forDomain: lower).lowercased())
+                    let implicit = OrganizationStore.implicitCompanyID(forDomain: lower).lowercased()
+                    addIndex(folderIdx, forKey: implicit, to: &folderIndicesByCompanyID)
                 }
                 if let record = orgStore.companyRecord(forIDOrDomain: trimmed) {
-                    targetCompanyIDs.insert(record.id.lowercased())
+                    addIndex(folderIdx, forKey: record.id.lowercased(), to: &folderIndicesByCompanyID)
                     for rawDomain in record.domains {
                         let dl = rawDomain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                         guard !dl.isEmpty else { continue }
-                        targetCompanyIDs.insert(dl)
-                        targetCompanyIDs.insert(OrganizationStore.implicitCompanyID(forDomain: dl).lowercased())
+                        addIndex(folderIdx, forKey: dl, to: &folderIndicesByCompanyID)
+                        let implicit = OrganizationStore.implicitCompanyID(forDomain: dl).lowercased()
+                        addIndex(folderIdx, forKey: implicit, to: &folderIndicesByCompanyID)
                     }
                 }
             case .person:
-                targetPersonKeys.insert(lower)
+                addIndex(folderIdx, forKey: lower, to: &folderIndicesByPersonKey)
             case .series:
-                targetSeriesIDs.insert(lower)
+                addIndex(folderIdx, forKey: lower, to: &folderIndicesBySeriesID)
             case .titleContains:
-                titleNeedles.append(lower)
+                titleNeedlesByFolder[folderIdx, default: []].append(lower)
             }
         }
 
-        return items.filter { item in
-            guard item.kind == "meeting" else { return false }
-            if item.folderIds.contains(folderID) { return true }
+        let titleRuleFolders = titleNeedlesByFolder.map { (folderIndex: $0.key, needles: $0.value) }
+        var counts = [Int](repeating: 0, count: folders.count)
+        var lastAt = [String?](repeating: nil, count: folders.count)
+        var seenGeneration = [Int](repeating: 0, count: folders.count)
+        var generation = 0
 
-            if !targetCompanyIDs.isEmpty {
-                for rawCID in item.companyIds {
-                    let cidLower = rawCID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    guard !cidLower.isEmpty else { continue }
-                    if targetCompanyIDs.contains(cidLower) { return true }
-                    if cidLower.hasPrefix("co_dom_") {
-                        let bare = String(cidLower.dropFirst("co_dom_".count))
-                        if !bare.isEmpty, targetCompanyIDs.contains(bare) { return true }
-                    }
+        for item in meetings where item.kind == "meeting" {
+            generation += 1
+            let itemDate = item.date
+
+            func recordMatch(_ idx: Int) {
+                guard seenGeneration[idx] != generation else { return }
+                seenGeneration[idx] = generation
+                counts[idx] += 1
+                if let existing = lastAt[idx] {
+                    if itemDate > existing { lastAt[idx] = itemDate }
+                } else {
+                    lastAt[idx] = itemDate
                 }
             }
 
-            if !targetPersonKeys.isEmpty {
-                for person in item.people {
-                    let key = person.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    if !key.isEmpty {
-                        let canonicalKey = orgStore.canonicalPersonKey(for: key)
-                        if targetPersonKeys.contains(key) || targetPersonKeys.contains(canonicalKey) { return true }
+            for fid in item.folderIds {
+                if let idx = folderIndexByID[fid] { recordMatch(idx) }
+            }
+
+            if !folderIndicesByCompanyID.isEmpty {
+                for rawCID in item.companyIds {
+                    let cidLower = rawCID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard !cidLower.isEmpty else { continue }
+                    if let indices = folderIndicesByCompanyID[cidLower] {
+                        for idx in indices { recordMatch(idx) }
                     }
-                    if let email = OrganizationStore.normalizeEmail(person.email) {
-                        let canonicalEmail = orgStore.canonicalPersonKey(for: email)
-                        if targetPersonKeys.contains(email) || targetPersonKeys.contains(canonicalEmail) {
-                            return true
+                    if cidLower.hasPrefix("co_dom_") {
+                        let bare = String(cidLower.dropFirst("co_dom_".count))
+                        if !bare.isEmpty, let indices = folderIndicesByCompanyID[bare] {
+                            for idx in indices { recordMatch(idx) }
                         }
                     }
                 }
             }
 
-            if !targetSeriesIDs.isEmpty,
+            if !folderIndicesByPersonKey.isEmpty {
+                for person in item.people {
+                    let key = person.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !key.isEmpty {
+                        if let indices = folderIndicesByPersonKey[key] {
+                            for idx in indices { recordMatch(idx) }
+                        }
+                        let canonicalKey = orgStore.canonicalPersonKey(for: key)
+                        if canonicalKey != key, let indices = folderIndicesByPersonKey[canonicalKey] {
+                            for idx in indices { recordMatch(idx) }
+                        }
+                    }
+                    if let email = OrganizationStore.normalizeEmail(person.email) {
+                        if let indices = folderIndicesByPersonKey[email] {
+                            for idx in indices { recordMatch(idx) }
+                        }
+                        let canonicalEmail = orgStore.canonicalPersonKey(for: email)
+                        if canonicalEmail != email, let indices = folderIndicesByPersonKey[canonicalEmail] {
+                            for idx in indices { recordMatch(idx) }
+                        }
+                    }
+                }
+            }
+
+            if !folderIndicesBySeriesID.isEmpty,
                let series = item.calendarEventID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                !series.isEmpty,
-               targetSeriesIDs.contains(series) {
-                return true
+               let indices = folderIndicesBySeriesID[series] {
+                for idx in indices { recordMatch(idx) }
             }
 
-            if !titleNeedles.isEmpty, !item.title.isEmpty {
+            if !titleRuleFolders.isEmpty && !item.title.isEmpty {
                 let titleLower = item.title.lowercased()
-                if titleNeedles.contains(where: { titleLower.contains($0) }) { return true }
+                for entry in titleRuleFolders where seenGeneration[entry.folderIndex] != generation {
+                    if entry.needles.contains(where: { titleLower.contains($0) }) {
+                        recordMatch(entry.folderIndex)
+                    }
+                }
             }
+        }
 
-            return false
+        return folders.enumerated().map { idx, folder in
+            FolderSummary(
+                id: folder.id,
+                name: folder.name,
+                count: counts[idx],
+                builtIn: folder.isBuiltIn,
+                origin: folder.origin,
+                emoji: folder.emoji,
+                lastAt: lastAt[idx]
+            )
         }
     }
 
@@ -604,49 +673,52 @@ extension WebUIBridge {
             }
         }
 
-        let peopleByItem = Dictionary(snapshot.items.map { ($0.id, $0.people) }, uniquingKeysWith: { first, _ in first })
+        var organizedMeetings: [Item] = []
+        organizedMeetings.reserveCapacity(meetingItems.count)
+        var peopleByItem: [String: [MeetingPerson]] = [:]
+        peopleByItem.reserveCapacity(meetingItems.count)
+        var itemIDsByFolderID: [String: [String]] = [:]
+        for item in snapshot.items where item.kind == "meeting" {
+            organizedMeetings.append(item)
+            peopleByItem[item.id] = item.people
+            for folderID in item.folderIds {
+                itemIDsByFolderID[folderID, default: []].append(item.id)
+            }
+        }
         let members = folders.enumerated().map { offset, folder in
             OrganizationSuggester.FolderMembers(
                 id: folder.id, name: folder.name, order: offset,
-                itemIDs: snapshot.items.filter { $0.folderIds.contains(folder.id) }.map(\.id),
+                itemIDs: itemIDsByFolderID[folder.id] ?? [],
                 origin: folder.origin
             )
         }
         let dismissed = Set(orgStore.state.dismissedFilingSuggestions)
         let excluded = orgStore.excludedEmails()
+        let suggestionIndex = OrganizationSuggester.SuggestionIndex(
+            folders: members,
+            peopleByItem: peopleByItem,
+            ownDomains: own,
+            companyByEmail: companyByEmail,
+            excludedCompanyEmails: excluded,
+            selfEmails: selfEmails,
+            templates: MeetingFolder.projectTemplates,
+            dismissedItemIDs: dismissed
+        )
         for index in snapshot.items.indices where snapshot.items[index].kind == "meeting" && snapshot.items[index].folderIds.isEmpty {
-            snapshot.items[index].suggestions = OrganizationSuggester.suggestions(
+            snapshot.items[index].suggestions = suggestionIndex.suggestions(
                 forItem: snapshot.items[index].id,
                 title: snapshot.items[index].title,
-                people: snapshot.items[index].people,
-                folders: members,
-                peopleByItem: peopleByItem,
-                ownDomains: own,
-                companyByEmail: companyByEmail,
-                excludedCompanyEmails: excluded,
-                selfEmails: selfEmails,
-                templates: MeetingFolder.projectTemplates,
-                dismissedItemIDs: dismissed
+                people: snapshot.items[index].people
             )
         }
 
         let liveRules = orgStore.state.rules.filter { liveFolderIDs.contains($0.folderId) }
-        let rawFolders = folders.map { folder in
-            let agg = aggregatedProjectMeetings(
-                folderID: folder.id,
-                in: snapshot.items,
-                rules: liveRules,
-                orgStore: orgStore
-            )
-            return FolderSummary(
-                id: folder.id,
-                name: folder.name,
-                count: agg.count,
-                builtIn: folder.isBuiltIn,
-                origin: folder.origin,
-                lastAt: agg.map(\.date).max()
-            )
-        }
+        let rawFolders = folderSummaries(
+            for: folders,
+            in: organizedMeetings,
+            rules: liveRules,
+            orgStore: orgStore
+        )
         snapshot.folders = sortSidebarItems(
             rawFolders,
             mode: sidebarOrder.sort.folders,
@@ -676,48 +748,51 @@ extension WebUIBridge {
         )
         let hiddenPeople = Set(sidebarOrder.hidden.people)
         let hiddenCompanies = Set(sidebarOrder.hidden.companies)
-        snapshot.people = people(
-            in: snapshot.items,
+        let allPersonEntries = buildPersonEntries(
+            in: organizedMeetings,
             selfEmails: selfEmails,
             companyByEmail: companyByEmail,
             orgStore: orgStore,
+            personMergeSuggestionsByKey: personMergeSuggestionsByKey
+        )
+        snapshot.people = filterAndSortPeople(
+            allPersonEntries,
             limit: peopleLimit,
             mode: sidebarOrder.sort.people,
             customOrder: sidebarOrder.customOrder.people,
             hidden: hiddenPeople,
-            personMergeSuggestionsByKey: personMergeSuggestionsByKey
+            only: nil
         )
-        snapshot.companies = companies(
-            in: snapshot.items,
+        snapshot.hiddenPeople = hiddenPeople.isEmpty ? [] : filterAndSortPeople(
+            allPersonEntries,
+            limit: Int.max,
+            mode: .az,
+            customOrder: [],
+            hidden: [],
+            only: hiddenPeople
+        )
+        let allCompanySummaries = buildCompanySummaries(
+            in: organizedMeetings,
             selfEmails: selfEmails,
             ownDomains: own,
             folders: folders,
             companyByEmail: companyByEmail,
-            orgStore: orgStore,
+            orgStore: orgStore
+        )
+        snapshot.companies = filterAndSortCompanies(
+            allCompanySummaries,
             limit: companyLimit,
             mode: sidebarOrder.sort.companies,
             customOrder: sidebarOrder.customOrder.companies,
-            hidden: hiddenCompanies
+            hidden: hiddenCompanies,
+            only: nil
         )
-        snapshot.hiddenPeople = hiddenPeople.isEmpty ? [] : people(
-            in: snapshot.items,
-            selfEmails: selfEmails,
-            companyByEmail: companyByEmail,
-            orgStore: orgStore,
-            limit: Int.max,
-            mode: .az,
-            only: hiddenPeople,
-            personMergeSuggestionsByKey: personMergeSuggestionsByKey
-        )
-        snapshot.hiddenCompanies = hiddenCompanies.isEmpty ? [] : companies(
-            in: snapshot.items,
-            selfEmails: selfEmails,
-            ownDomains: own,
-            folders: folders,
-            companyByEmail: companyByEmail,
-            orgStore: orgStore,
+        snapshot.hiddenCompanies = hiddenCompanies.isEmpty ? [] : filterAndSortCompanies(
+            allCompanySummaries,
             limit: nil,
             mode: .az,
+            customOrder: [],
+            hidden: [],
             only: hiddenCompanies
         )
         snapshot.sidebarOrder = sidebarOrder
@@ -828,6 +903,61 @@ extension WebUIBridge {
         customOrder: [String] = [],
         hidden: Set<String> = [],
         only: Set<String>? = nil
+    ) -> [CompanySummary] {
+        let summaries = buildCompanySummaries(
+            in: items,
+            selfEmails: selfEmails,
+            ownDomains: own,
+            folders: folders,
+            companyByEmail: companyByEmail,
+            orgStore: orgStore
+        )
+        return filterAndSortCompanies(
+            summaries,
+            limit: limit,
+            mode: mode,
+            customOrder: customOrder,
+            hidden: hidden,
+            only: only
+        )
+    }
+
+    private static func filterAndSortCompanies(
+        _ summaries: [CompanySummary],
+        limit: Int?,
+        mode: SidebarSortMode,
+        customOrder: [String],
+        hidden: Set<String>,
+        only: Set<String>?
+    ) -> [CompanySummary] {
+        let hiddenLower = Set(hidden.map { $0.lowercased() })
+        let onlyLower = only.map { Set($0.map { $0.lowercased() }) }
+        let filteredSummaries = summaries.filter { co in
+            if companyMatchesHiddenKeys(co, hiddenKeys: hiddenLower) { return false }
+            if let onlyLower {
+                return companyMatchesHiddenKeys(co, hiddenKeys: onlyLower)
+            }
+            return true
+        }
+        return sortSidebarItems(
+            filteredSummaries,
+            mode: mode,
+            customOrder: normalizedCustomCompanyOrder(customOrder, companies: filteredSummaries),
+            limit: limit,
+            key: { $0.id.isEmpty ? $0.domain : $0.id },
+            name: \.name,
+            count: \.count,
+            lastAt: { $0.lastAt }
+        )
+    }
+
+    private static func buildCompanySummaries(
+        in items: [Item],
+        selfEmails: Set<String>,
+        ownDomains own: Set<String>,
+        folders: [MeetingFolder],
+        companyByEmail: [String: OrganizationStore.ResolvedCompany],
+        orgStore: OrganizationStore
     ) -> [CompanySummary] {
         struct Bucket {
             var id: String
@@ -1062,25 +1192,7 @@ extension WebUIBridge {
                 linkSuggestion: bestLinkForCompany[bucket.id]
             )
         }
-        let hiddenLower = Set(hidden.map { $0.lowercased() })
-        let onlyLower = only.map { Set($0.map { $0.lowercased() }) }
-        let filteredSummaries = summaries.filter { co in
-            if companyMatchesHiddenKeys(co, hiddenKeys: hiddenLower) { return false }
-            if let onlyLower {
-                return companyMatchesHiddenKeys(co, hiddenKeys: onlyLower)
-            }
-            return true
-        }
-        return sortSidebarItems(
-            filteredSummaries,
-            mode: mode,
-            customOrder: normalizedCustomCompanyOrder(customOrder, companies: filteredSummaries),
-            limit: limit,
-            key: { $0.id.isEmpty ? $0.domain : $0.id },
-            name: \.name,
-            count: \.count,
-            lastAt: { $0.lastAt }
-        )
+        return summaries
     }
 
     /// Backwards-compatible wrapper used by unit tests.
@@ -1108,6 +1220,11 @@ extension WebUIBridge {
         )
     }
 
+    private struct IndexedPersonEntry {
+        let allKeys: Set<String>
+        let summary: PersonSummary
+    }
+
     /// Everyone you've met with (grouped by merged canonical person identity).
     static func people(
         in items: [Item],
@@ -1121,6 +1238,57 @@ extension WebUIBridge {
         only: Set<String>? = nil,
         personMergeSuggestionsByKey: [String: VoiceMergeSuggestionDTO] = [:]
     ) -> [PersonSummary] {
+        let entries = buildPersonEntries(
+            in: items,
+            selfEmails: selfEmails,
+            companyByEmail: companyByEmail,
+            orgStore: orgStore,
+            personMergeSuggestionsByKey: personMergeSuggestionsByKey
+        )
+        return filterAndSortPeople(
+            entries,
+            limit: limit,
+            mode: mode,
+            customOrder: customOrder,
+            hidden: hidden,
+            only: only
+        )
+    }
+
+    private static func filterAndSortPeople(
+        _ entries: [IndexedPersonEntry],
+        limit: Int,
+        mode: SidebarSortMode,
+        customOrder: [String],
+        hidden: Set<String>,
+        only: Set<String>?
+    ) -> [PersonSummary] {
+        let hiddenLower = Set(hidden.flatMap { OrganizationStore.personKeyVariants(for: $0) })
+        let onlyLower = only.map { Set($0.flatMap { OrganizationStore.personKeyVariants(for: $0) }) }
+        let summaries = entries.compactMap { entry -> PersonSummary? in
+            if !entry.allKeys.isDisjoint(with: hiddenLower) { return nil }
+            if let onlyLower, entry.allKeys.isDisjoint(with: onlyLower) { return nil }
+            return entry.summary
+        }
+        return sortSidebarItems(
+            summaries,
+            mode: mode,
+            customOrder: customOrder,
+            limit: limit,
+            key: \.key,
+            name: \.name,
+            count: \.count,
+            lastAt: { $0.lastAt }
+        )
+    }
+
+    private static func buildPersonEntries(
+        in items: [Item],
+        selfEmails: Set<String>,
+        companyByEmail: [String: OrganizationStore.ResolvedCompany],
+        orgStore: OrganizationStore,
+        personMergeSuggestionsByKey: [String: VoiceMergeSuggestionDTO]
+    ) -> [IndexedPersonEntry] {
         struct PersonBucket {
             let key: String
             var primaryPerson: MeetingPerson
@@ -1206,23 +1374,20 @@ extension WebUIBridge {
                 }
             }
         }
-        let hiddenLower = Set(hidden.flatMap { OrganizationStore.personKeyVariants(for: $0) })
-        let onlyLower = only.map { Set($0.flatMap { OrganizationStore.personKeyVariants(for: $0) }) }
-        let summaries = byKey.values.compactMap { entry -> PersonSummary? in
+        return byKey.values.map { entry -> IndexedPersonEntry in
             let allKeysForEntry = Set(OrganizationStore.personKeyVariants(for: entry.key))
                 .union(entry.aliasKeys.flatMap { OrganizationStore.personKeyVariants(for: $0) })
                 .union(entry.emails)
-            if !allKeysForEntry.isDisjoint(with: hiddenLower) { return nil }
-            if let onlyLower, allKeysForEntry.isDisjoint(with: onlyLower) { return nil }
 
-            let primaryEmail = entry.primaryEmail ?? entry.primaryKeyPerson?.email ?? entry.emails.sorted().first
+            let sortedEmails = entry.emails.sorted()
+            let primaryEmail = entry.primaryEmail ?? entry.primaryKeyPerson?.email ?? sortedEmails.first
             let emailNorm = OrganizationStore.normalizeEmail(primaryEmail)
             let resolved = emailNorm.flatMap { companyByEmail[$0] }
-                ?? entry.emails.sorted().compactMap { companyByEmail[$0] }.first
+                ?? sortedEmails.compactMap { companyByEmail[$0] }.first
             let orderedEmails: [String] = {
                 var list: [String] = []
                 if let emailNorm { list.append(emailNorm) }
-                for other in entry.emails.sorted() where other != emailNorm {
+                for other in sortedEmails where other != emailNorm {
                     list.append(other)
                 }
                 return list
@@ -1243,13 +1408,14 @@ extension WebUIBridge {
                 return entry.primaryPerson.displayName
             }()
             let domain = emailNorm.flatMap { MeetingPerson(name: nil, email: $0).domain } ?? entry.primaryPerson.domain
+            let sortedAliases = entry.aliasKeys.sorted()
             let suggestion: VoiceMergeSuggestionDTO? = {
                 for variant in OrganizationStore.personKeyVariants(for: entry.key) {
                     if let direct = personMergeSuggestionsByKey[variant] {
                         return direct
                     }
                 }
-                for aliasKey in entry.aliasKeys.sorted() {
+                for aliasKey in sortedAliases {
                     for variant in OrganizationStore.personKeyVariants(for: aliasKey) {
                         if let aliasMatch = personMergeSuggestionsByKey[variant] {
                             return aliasMatch
@@ -1259,13 +1425,13 @@ extension WebUIBridge {
                 return entry.emails.compactMap { personMergeSuggestionsByKey[$0] }.first
             }()
 
-            return PersonSummary(
+            let summary = PersonSummary(
                 key: entry.key,
                 name: displayName,
                 email: primaryEmail,
                 domain: domain,
                 emails: orderedEmails,
-                aliasKeys: entry.aliasKeys.sorted(),
+                aliasKeys: sortedAliases,
                 companyId: resolved?.id,
                 companyName: resolved?.name,
                 viaLink: resolved?.viaLink ?? false,
@@ -1273,17 +1439,8 @@ extension WebUIBridge {
                 lastAt: entry.last,
                 mergeSuggestion: suggestion
             )
+            return IndexedPersonEntry(allKeys: allKeysForEntry, summary: summary)
         }
-        return sortSidebarItems(
-            summaries,
-            mode: mode,
-            customOrder: customOrder,
-            limit: limit,
-            key: \.key,
-            name: \.name,
-            count: \.count,
-            lastAt: { $0.lastAt }
-        )
     }
 
     struct OrgResult: Encodable {
@@ -1777,13 +1934,15 @@ extension WebUIBridge {
             }
             let tmpl = templateId.flatMap { tid in MeetingFolder.projectTemplates.first { $0.id == tid } }
             let resolvedOrigin = tmpl.map { "template:\($0.id)" } ?? ((rawOrigin?.isEmpty == false) ? rawOrigin! : "user")
+            let emoji = MeetingFolder.normalizedEmoji(params["emoji"] as? String)
             let previousFolders = folders.folders
             let folder = try folders.addFolderOrThrow(
                 id: nil,
                 name: name,
                 origin: resolvedOrigin,
                 iconName: tmpl?.iconName ?? "folder.fill",
-                colorHex: tmpl?.colorHex ?? "#5E6AD2"
+                colorHex: tmpl?.colorHex ?? "#5E6AD2",
+                emoji: emoji
             )
             if let itemID {
                 do {
@@ -1802,7 +1961,30 @@ extension WebUIBridge {
 
         case "org.renameFolder":
             let folder = try knownFolder(string("folderId"))
-            try folders.updateFolderOrThrow(id: folder.id, name: try validName(string("name"), excluding: folder.id))
+            let emojiUpdate: MeetingFolder.EmojiUpdate
+            if params.keys.contains("emoji") {
+                if let rawString = params["emoji"] as? String {
+                    let trimmed = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.isEmpty {
+                        emojiUpdate = .set(nil)
+                    } else if let valid = MeetingFolder.normalizedEmoji(trimmed) {
+                        emojiUpdate = .set(valid)
+                    } else {
+                        emojiUpdate = .keep
+                    }
+                } else if params["emoji"] == nil || params["emoji"] is NSNull {
+                    emojiUpdate = .set(nil)
+                } else {
+                    emojiUpdate = .keep
+                }
+            } else {
+                emojiUpdate = .keep
+            }
+            try folders.updateFolderOrThrow(
+                id: folder.id,
+                name: try validName(string("name"), excluding: folder.id),
+                emoji: emojiUpdate
+            )
 
         case "org.deleteFolder":
             try folders.reloadIfLoadFailed()

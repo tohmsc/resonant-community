@@ -83,7 +83,11 @@ actor PersonalizationOutcomeStore {
         let maximumObservationAge = maximumObservationAge
         beginPersistence()
         let bootstrap = await dataStore.performBackgroundWrite { context -> BootstrapResult in
-            let models = try context.fetch(FetchDescriptor<PersonalizationOutcome>())
+            let pendingRaw = PersonalizationOutcomeStatus.pending.rawValue
+            let descriptor = FetchDescriptor<PersonalizationOutcome>(
+                predicate: #Predicate { $0.statusRaw == pendingRaw || $0.finalizedAt == nil }
+            )
+            let models = try context.fetch(descriptor)
             var records: [BootstrapRecord] = []
             records.reserveCapacity(models.count)
             var sweptExpiredCount = 0
@@ -283,8 +287,27 @@ actor PersonalizationOutcomeStore {
             createdAt = persistedCreatedAt
         case .finalizing, .terminal:
             return .alreadyFinalized
-        case .registering, nil:
+        case .registering:
             return .notFound
+        case nil:
+            // Terminal historical rows are not preloaded at setup(); check SQLite
+            // by indexed `deliveryAttemptID` so late/duplicate finalizes stay idempotent.
+            var descriptor = FetchDescriptor<PersonalizationOutcome>(
+                predicate: #Predicate { $0.deliveryAttemptID == attemptID }
+            )
+            descriptor.fetchLimit = 1
+            let found = await dataStore.fetchMappedInBackground(descriptor) { model in
+                (isPending: model.status == .pending && model.finalizedAt == nil, createdAt: model.createdAt)
+            }.first
+            guard let found else {
+                return .notFound
+            }
+            guard found.isPending else {
+                attemptStates[attemptID] = .terminal
+                return .alreadyFinalized
+            }
+            createdAt = found.createdAt
+            attemptStates[attemptID] = .pending(createdAt: createdAt)
         }
 
         attemptStates[attemptID] = .finalizing(createdAt: createdAt)

@@ -331,6 +331,103 @@ final class IndicatorVisualizationAdapterTests: XCTestCase {
         }
     }
 
+    func testSwitchingFromClassicToGlassDismissesStandaloneAndDeferredNoiseNotices() async throws {
+        try await withSavedIndicatorSettings { settings in
+            let savedLayout = settings.bottomPillLayout
+            let popover = MicSwitcherPopoverController.shared
+            let savedHover = popover.onCardHoverChanged
+            let savedNoise = popover.noiseAnchorProvider
+            let savedFallback = popover.fallbackAnchorProvider
+            defer {
+                settings.bottomPillLayout = savedLayout
+                popover.setIndicatorDragging(false)
+                popover.syncNoiseNotice(.clear, info: nil, anchor: nil)
+                popover.dismiss()
+                popover.onCardHoverChanged = savedHover
+                popover.noiseAnchorProvider = savedNoise
+                popover.fallbackAnchorProvider = savedFallback
+            }
+
+            let root = try makeTempDirectory("AdapterNoiseSurface")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let loaded = StubAdapterTranscriber(id: "loaded-model", displayName: "Loaded Model", downloaded: true, loaded: true)
+            let registry = ModelRegistry(
+                adapters: [loaded],
+                captureAnalytics: { _, _ in },
+                diskSpaceCheck: { _ in }
+            )
+            let appState = await makeIsolatedAppState(root: root, modelRegistry: registry)
+            defer { appState.shutdown() }
+
+            let notchAnchor = (CGRect(x: 600, y: 900, width: 180, height: 32), FloatingTooltipEdge.below)
+            let pillAnchor = (CGRect(x: 640, y: 40, width: 240, height: 40), FloatingTooltipEdge.above)
+            let notchSpy = SpyVisualizationAdapter(
+                style: .notch,
+                capabilities: .topNotchOwner,
+                anchor: notchAnchor,
+                handlesModelReady: true
+            )
+            let pillSpy = SpyVisualizationAdapter(
+                style: .bottomPill,
+                capabilities: .richExternalOwner,
+                anchor: pillAnchor,
+                handlesModelReady: true
+            )
+            let router = IndicatorVisualizationRouter(
+                appState: appState,
+                coordinator: appState.notchCoordinator,
+                adapters: [notchSpy, pillSpy]
+            )
+            router.setup()
+            defer { router.teardown() }
+
+            var hoverEvents: [Bool] = []
+            popover.onCardHoverChanged = { hoverEvents.append($0) }
+            let info = RecordingMicrophoneInfo(name: "Built-in Mic", reason: nil, isFallback: false)
+
+            settings.dictationIndicatorStyle = .bottomPill
+            settings.bottomPillLayout = .classic
+            popover.syncNoiseNotice(.announcing, info: info, anchor: pillAnchor)
+            router.syncNow()
+            XCTAssertTrue(popover.isPresented)
+            XCTAssertEqual(popover.anchorScreenRect, pillAnchor.0)
+
+            settings.bottomPillLayout = .glass
+            router.syncNow()
+            XCTAssertFalse(popover.isPresented)
+            XCTAssertFalse(popover.hasNoiseNotice)
+
+            popover.syncNoiseNotice(.clear, info: nil, anchor: nil)
+            settings.bottomPillLayout = .classic
+            hoverEvents.removeAll()
+            popover.beginHover(info, anchorScreenRect: pillAnchor.0, edge: pillAnchor.1, owner: UUID())
+            popover.syncNoiseNotice(.announcing, info: info, anchor: pillAnchor)
+            XCTAssertEqual(hoverEvents, [true])
+            XCTAssertTrue(popover.hasNoiseNotice)
+
+            settings.bottomPillLayout = .glass
+            router.syncNow()
+            XCTAssertFalse(popover.hasNoiseNotice)
+            XCTAssertEqual(hoverEvents, [true, false])
+            popover.dismiss()
+            XCTAssertFalse(popover.isPresented)
+
+            popover.syncNoiseNotice(.clear, info: nil, anchor: nil)
+            settings.bottomPillLayout = .classic
+            popover.syncNoiseNotice(.announcing, info: info, anchor: pillAnchor)
+            popover.toggleExpanded()
+            XCTAssertTrue(popover.isPresented)
+            XCTAssertTrue(popover.isExpanded)
+            XCTAssertTrue(popover.hasNoiseNotice)
+
+            settings.bottomPillLayout = .glass
+            router.syncNow()
+            XCTAssertFalse(popover.isPresented)
+            XCTAssertFalse(popover.isExpanded)
+            XCTAssertFalse(popover.hasNoiseNotice)
+        }
+    }
+
     // MARK: - Helpers
 
     private func makeTempDirectory(_ prefix: String) throws -> URL {

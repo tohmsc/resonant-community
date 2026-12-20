@@ -221,7 +221,7 @@ pub async fn handle(
             personalization_status_json(&state)
         }
         "personalization.reset" => {
-            state.store.clear_personalization()?;
+            state.reset_personalization_serialized()?;
             personalization_status_json(&state)
         }
 
@@ -724,11 +724,13 @@ async fn ai_status_json(state: &AppState) -> Result<Value, BridgeError> {
             "engineId": res_dict.engine_id,
             "label": res_dict.label,
             "detail": res_dict.detail,
+            "isAvailable": res_dict.is_available,
         },
         "resolvedMeetings": {
             "engineId": res_meet.engine_id,
             "label": res_meet.label,
             "detail": res_meet.detail,
+            "isAvailable": res_meet.is_available,
         },
         "appleIntelligence": {
             "available": false,

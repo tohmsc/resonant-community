@@ -1,6 +1,7 @@
 import AppKit
 import CoreText
 import Observation
+import os
 import QuartzCore
 import SwiftUI
 
@@ -56,11 +57,15 @@ private final class PillTrackingContainerView: NSView {
     }
 
     private func rebuildTrackingArea() {
-        if let trackingArea {
-            removeTrackingArea(trackingArea)
-            self.trackingArea = nil
+        let shouldBeActive = window?.isVisible == true
+        if !shouldBeActive {
+            if let trackingArea {
+                removeTrackingArea(trackingArea)
+                self.trackingArea = nil
+            }
+            return
         }
-        guard let window, window.isVisible else { return }
+        if trackingArea != nil { return }
 
         // Track the entire panel while visible so moving out of the pill into
         // transparent padding (even while another app is active) still fires
@@ -182,6 +187,7 @@ final class BottomDictationPillController {
         let startPanelOrigin: CGPoint
         let startPillOrigin: CGPoint
         let pillSize: CGSize
+        let startScreenDisplayID: CGDirectDisplayID?
         var moved = false
     }
 
@@ -248,6 +254,7 @@ final class BottomDictationPillController {
             invalidatingOn: [
                 (NotificationCenter.default, NSApplication.didChangeScreenParametersNotification),
                 (NSWorkspace.shared.notificationCenter, NSWorkspace.didWakeNotification),
+                (NSWorkspace.shared.notificationCenter, NSWorkspace.activeSpaceDidChangeNotification),
             ]
         ) { _ in
             screenTopologyProvider()
@@ -374,11 +381,7 @@ final class BottomDictationPillController {
         }
     }
 
-    func setup(externallyDriven: Bool = false) {
-        guard panel == nil else { return }
-        isExternallyDriven = externallyDriven
-        isActive = true
-
+    private func makeConfiguredPanel() -> NonActivatingPillPanel {
         let panel = NonActivatingPillPanel(
             contentRect: NSRect(origin: .zero, size: Self.panelSize),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -398,6 +401,38 @@ final class BottomDictationPillController {
         panel.onSendEvent = { [weak self] event in
             self?.handlePanelEvent(event) ?? false
         }
+        return panel
+    }
+
+    private func recreatePanelPreservingContent() {
+        guard let oldPanel = panel, let container = containerView else { return }
+        let frame = oldPanel.frame
+        let wasMouseIgnored = oldPanel.ignoresMouseEvents
+        oldPanel.onSendEvent = nil
+        oldPanel.contentView = nil
+        oldPanel.orderOut(nil)
+        oldPanel.close()
+
+        let replacement = makeConfiguredPanel()
+        replacement.contentView = container
+        replacement.setFrame(frame, display: true)
+        replacement.ignoresMouseEvents = wasMouseIgnored
+        self.panel = replacement
+        _ = IndicatorOverlayWindowSupport.presentFloatingPanel(
+            replacement,
+            level: Self.panelWindowLevel,
+            forceSpaceReattach: true
+        )
+        container.refreshTrackingArea()
+        updateTrackingRect()
+    }
+
+    func setup(externallyDriven: Bool = false) {
+        guard panel == nil else { return }
+        isExternallyDriven = externallyDriven
+        isActive = true
+
+        let panel = makeConfiguredPanel()
 
         let container = PillTrackingContainerView(frame: NSRect(origin: .zero, size: Self.panelSize))
         container.autoresizingMask = [.width, .height]
@@ -504,7 +539,7 @@ final class BottomDictationPillController {
         preferredPointerDisplayID = nil
         FloatingTooltipPresenter.shared.hideAll()
         presentation.isPresented = false
-        presentation.isDragging = false
+        setDragging(false)
         presentation.menuDirection = .above
         presentation.availableLeftOverhang = nil
         presentation.availableRightOverhang = nil
@@ -565,7 +600,8 @@ final class BottomDictationPillController {
         isRecorderPaused: Bool,
         canRetryFailedMeeting: Bool,
         lastSavedWordCount: Int? = nil,
-        alreadyOpened: Bool = false
+        alreadyOpened: Bool = false,
+        isStartCancelled: Bool = false
     ) -> GlassPillMeetingState? {
         guard hostsMeetingIndicator else { return nil }
 
@@ -585,6 +621,7 @@ final class BottomDictationPillController {
                 healthSubtype: audioHealthSubtype
             )
         case .starting:
+            guard !isStartCancelled else { return nil }
             if isRecorderRecording {
                 return .recording(
                     title: title,
@@ -615,6 +652,7 @@ final class BottomDictationPillController {
             }
             return .saved(title: title, wordCount: lastSavedWordCount ?? 0, alreadyOpened: alreadyOpened)
         case .hidden, .detecting:
+            guard !isStartCancelled else { return nil }
             if isRecorderRecording {
                 return .recording(
                     title: title,
@@ -653,7 +691,8 @@ final class BottomDictationPillController {
             isRecorderPaused: manager?.isPaused == true,
             canRetryFailedMeeting: appState.canRetryLastFailedMeeting,
             lastSavedWordCount: companion.lastSavedWordCount,
-            alreadyOpened: appState.lastSavedMeetingAutoOpened
+            alreadyOpened: appState.lastSavedMeetingAutoOpened,
+            isStartCancelled: appState.isCancellingMeetingStart
         )
     }
 
@@ -706,6 +745,7 @@ final class BottomDictationPillController {
                 _ = appState.meetingCompanionState.errorSubtype
                 _ = appState.meetingCompanionState.lastSavedWordCount
                 _ = appState.canRetryLastFailedMeeting
+                _ = appState.isCancellingMeetingStart
                 _ = appState.meetingFloatingNotesController.isVisible
                 if let meetingRecorder = appState.meetingRecorderManager {
                     _ = meetingRecorder.isRecording
@@ -870,10 +910,19 @@ final class BottomDictationPillController {
             }
 
             let wasPanelVisible = panel.isVisible
-            if !wasPanelVisible || !panel.isOnActiveSpace {
+            if !wasPanelVisible {
                 IndicatorOverlayWindowSupport.presentFloatingPanel(panel, level: Self.panelWindowLevel)
+            } else if !panel.isOnActiveSpace {
+                IndicatorOverlayWindowSupport.ensureVisiblePanelOnActiveSpace(
+                    panel,
+                    level: Self.panelWindowLevel,
+                    observer: spaceObserver,
+                    recreatePanel: { [weak self] in self?.recreatePanelPreservingContent() },
+                    retryAction: { [weak self] in self?.syncVisiblePanelScreenAndZOrder() }
+                )
             } else {
                 IndicatorOverlayWindowSupport.configureFloatingPanel(panel, level: Self.panelWindowLevel)
+                spaceObserver.resetRehomeBudget()
             }
 
             updateTrackingRect()
@@ -915,7 +964,7 @@ final class BottomDictationPillController {
                 if drag.moved {
                     finishPillDrag(drag, animated: false, restorePointerTracking: false)
                 } else {
-                    presentation.isDragging = false
+                    setDragging(false)
                 }
             }
             if isObservingEnvironment {
@@ -984,7 +1033,22 @@ final class BottomDictationPillController {
             let pinnedDisplayId = appState.settingsManager.pinnedDisplayId
             repositionPanel(panel, pinnedDisplayId: pinnedDisplayId)
         }
-        IndicatorOverlayWindowSupport.presentFloatingPanel(panel, level: Self.panelWindowLevel)
+        IndicatorOverlayWindowSupport.ensureVisiblePanelOnActiveSpace(
+            panel,
+            level: Self.panelWindowLevel,
+            observer: spaceObserver,
+            recreatePanel: { [weak self] in self?.recreatePanelPreservingContent() },
+            retryAction: { [weak self] in self?.syncVisiblePanelScreenAndZOrder() }
+        )
+    }
+
+    func handleActivationPolicyChange() {
+        guard isActive, let panel else { return }
+        IndicatorOverlayWindowSupport.reassertPanelAfterActivationPolicyChange(
+            panel,
+            level: Self.panelWindowLevel
+        )
+        syncVisiblePanelScreenAndZOrder()
     }
 
     private func hasConnectedPinnedDisplay(_ pinnedDisplayId: Int?) -> Bool {
@@ -994,6 +1058,12 @@ final class BottomDictationPillController {
     }
 
     private func targetScreenGeometry(pinnedDisplayId: Int?) -> (displayID: CGDirectDisplayID?, visibleFrame: CGRect)? {
+        if let pinnedDisplayId {
+            let cgId = CGDirectDisplayID(pinnedDisplayId)
+            if let pinned = screenTopologyCache.value(for: true).first(where: { $0.displayID == cgId }) {
+                return (pinned.displayID, pinned.visibleFrame)
+            }
+        }
         if preferPointerTarget && !hasConnectedPinnedDisplay(pinnedDisplayId) {
             let screens = screenTopologyCache.value(for: true)
             if let preferredPointerDisplayID,
@@ -1445,14 +1515,14 @@ final class BottomDictationPillController {
 
     // MARK: - Dragging
 
+    nonisolated static func squaredDistance(from point: CGPoint, to rect: CGRect) -> CGFloat {
+        let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
+        let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
+        return dx * dx + dy * dy
+    }
+
     private func resolveDragScreen(at point: CGPoint, fallbackRect: CGRect? = nil) -> ScreenTopologyEntry? {
         let screens = screenTopologyCache.value(for: true)
-        if let pinnedDisplayId = appState.settingsManager.pinnedDisplayId {
-            let cgId = CGDirectDisplayID(pinnedDisplayId)
-            if let pinned = screens.first(where: { $0.displayID == cgId }) {
-                return pinned
-            }
-        }
         if let hovered = screens.first(where: { NSMouseInRect(point, $0.frame, false) }) {
             return hovered
         }
@@ -1461,6 +1531,23 @@ final class BottomDictationPillController {
             if let matched = screens.first(where: { NSMouseInRect(center, $0.frame, false) }) {
                 return matched
             }
+            if let best = screens.max(by: { lhs, rhs in
+                let a = lhs.frame.intersection(fallbackRect)
+                let b = rhs.frame.intersection(fallbackRect)
+                let areaA = a.isNull ? 0 : a.width * a.height
+                let areaB = b.isNull ? 0 : b.width * b.height
+                return areaA < areaB
+            }) {
+                let overlap = best.frame.intersection(fallbackRect)
+                if !overlap.isNull, overlap.width * overlap.height > 0 {
+                    return best
+                }
+            }
+        }
+        if let nearest = screens.min(by: {
+            Self.squaredDistance(from: point, to: $0.frame) < Self.squaredDistance(from: point, to: $1.frame)
+        }) {
+            return nearest
         }
         if let lastScreenDisplayID,
            let matched = screens.first(where: { $0.displayID == lastScreenDisplayID }) {
@@ -1476,6 +1563,13 @@ final class BottomDictationPillController {
         )
     }
 
+    private func setDragging(_ dragging: Bool) {
+        if presentation.isDragging != dragging {
+            presentation.isDragging = dragging
+        }
+        MicSwitcherPopoverController.shared.setIndicatorDragging(dragging)
+    }
+
     private func handlePanelEvent(_ event: NSEvent) -> Bool {
         if isDispatchingSyntheticCancel {
             return false
@@ -1485,7 +1579,7 @@ final class BottomDictationPillController {
         case .leftMouseDown:
             if pillDrag != nil {
                 pillDrag = nil
-                presentation.isDragging = false
+                setDragging(false)
                 NSCursor.arrow.set()
             }
             guard let panel, let containerView,
@@ -1508,14 +1602,21 @@ final class BottomDictationPillController {
             guard !bodyRect.isEmpty, bodyRect.contains(event.locationInWindow) else {
                 return false
             }
+            let startMouse = eventScreenLocation(event, in: panel)
+            let startPillOrigin = CGPoint(
+                x: panel.frame.minX + bodyRect.minX,
+                y: panel.frame.minY + bodyRect.minY
+            )
+            let startDisplayID = lastScreenDisplayID ?? resolveDragScreen(
+                at: startMouse,
+                fallbackRect: CGRect(origin: startPillOrigin, size: bodyRect.size)
+            )?.displayID
             pillDrag = PillDrag(
-                startMouse: eventScreenLocation(event, in: panel),
+                startMouse: startMouse,
                 startPanelOrigin: panel.frame.origin,
-                startPillOrigin: CGPoint(
-                    x: panel.frame.minX + bodyRect.minX,
-                    y: panel.frame.minY + bodyRect.minY
-                ),
-                pillSize: bodyRect.size
+                startPillOrigin: startPillOrigin,
+                pillSize: bodyRect.size,
+                startScreenDisplayID: startDisplayID
             )
             return false
 
@@ -1533,7 +1634,7 @@ final class BottomDictationPillController {
                 pillDrag = drag
                 cancelInFlightPanelAnimation(on: panel)
                 cancelPendingPressedControl(on: panel)
-                presentation.isDragging = true
+                setDragging(true)
                 presentation.glassHover.close(immediately: true)
                 FloatingTooltipPresenter.shared.hideAll()
                 NSCursor.closedHand.set()
@@ -1547,10 +1648,17 @@ final class BottomDictationPillController {
             )
             let desiredPillRect = CGRect(origin: desiredPillOrigin, size: drag.pillSize)
             if let dragScreen = resolveDragScreen(at: liveMouse, fallbackRect: desiredPillRect) {
+                let allBounds = screenTopologyCache.value(for: true).map {
+                    BottomPillGeometry.DragScreenBounds(frame: $0.frame, visibleFrame: $0.visibleFrame)
+                }
                 let clampedPillOrigin = BottomPillGeometry.clampedDragPillOrigin(
                     desiredPillOrigin,
                     pillSize: drag.pillSize,
-                    visibleFrame: dragScreen.visibleFrame
+                    screen: BottomPillGeometry.DragScreenBounds(
+                        frame: dragScreen.frame,
+                        visibleFrame: dragScreen.visibleFrame
+                    ),
+                    allScreens: allBounds
                 )
                 let newPanelOrigin = CGPoint(
                     x: drag.startPanelOrigin.x + (clampedPillOrigin.x - drag.startPillOrigin.x),
@@ -1606,7 +1714,7 @@ final class BottomDictationPillController {
         animated: Bool,
         restorePointerTracking: Bool = true
     ) {
-        presentation.isDragging = false
+        setDragging(false)
         NSCursor.arrow.set()
         guard let panel else { return }
 
@@ -1618,7 +1726,18 @@ final class BottomDictationPillController {
             ?? CGRect(origin: fallbackOrigin, size: drag.pillSize)
         let currentPillCenter = CGPoint(x: currentPillRect.midX, y: currentPillRect.midY)
 
-        guard let dropScreen = resolveDragScreen(at: currentPillCenter, fallbackRect: currentPillRect) else {
+        let wasPinnedToConnectedDisplay = hasConnectedPinnedDisplay(appState.settingsManager.pinnedDisplayId)
+        let pointerDropScreen: ScreenTopologyEntry?
+        if !wasPinnedToConnectedDisplay {
+            let livePointer = pointerLocationProvider()
+            pointerDropScreen = screenTopologyCache.value(for: true).first {
+                NSMouseInRect(livePointer, $0.frame, false)
+            }
+        } else {
+            pointerDropScreen = nil
+        }
+        guard let dropScreen = pointerDropScreen
+            ?? resolveDragScreen(at: currentPillCenter, fallbackRect: currentPillRect) else {
             if restorePointerTracking {
                 containerView?.refreshTrackingArea()
                 handlePointerMoved()
@@ -1626,10 +1745,23 @@ final class BottomDictationPillController {
             return
         }
 
+        let crossedDisplay = drag.startScreenDisplayID != nil && dropScreen.displayID != drag.startScreenDisplayID
+        var repinnedDisplay = false
         lastScreenDisplayID = dropScreen.displayID
-        if !hasConnectedPinnedDisplay(appState.settingsManager.pinnedDisplayId) {
+        if crossedDisplay && wasPinnedToConnectedDisplay {
+            let targetPinnedID = Int(dropScreen.displayID)
+            lastPinnedDisplayId = targetPinnedID
+            preferPointerTarget = false
+            preferredPointerDisplayID = nil
+            targetScreenCache.invalidate()
+            if appState.settingsManager.pinnedDisplayId != targetPinnedID {
+                appState.settingsManager.pinnedDisplayId = targetPinnedID
+                repinnedDisplay = true
+            }
+        } else if !wasPinnedToConnectedDisplay {
             preferPointerTarget = true
             preferredPointerDisplayID = dropScreen.displayID
+            targetScreenCache.invalidate()
         }
 
         let refSize = referencePillSize()
@@ -1666,6 +1798,12 @@ final class BottomDictationPillController {
             currentPillRectForFlip: currentPillRect,
             animated: animated
         )
+        if crossedDisplay {
+            IndicatorOverlayWindowSupport.presentFloatingPanel(panel, level: Self.panelWindowLevel)
+        }
+        if repinnedDisplay {
+            appState.repositionCompanionSurfacesForDisplayChange()
+        }
 
         if restorePointerTracking {
             containerView?.refreshTrackingArea()
@@ -1799,17 +1937,17 @@ private struct BottomPillElapsedTimerView: View {
     @Environment(\.glassPillPalette) private var palette
 
     var body: some View {
-        let elapsed = coordinator.recordingElapsed
-        if isLocked || (isToggleMode && elapsed >= 1) {
-            Text(formatElapsed(elapsed))
+        let elapsedSeconds = coordinator.liveMeter.recordingElapsedSeconds
+        if isLocked || (isToggleMode && elapsedSeconds >= 1) {
+            Text(formatElapsedSeconds(elapsedSeconds))
                 .font(.system(size: 11, weight: .medium))
                 .monospacedDigit()
                 .foregroundStyle(palette.timer)
         }
     }
 
-    private func formatElapsed(_ timeInterval: TimeInterval) -> String {
-        let totalSeconds = max(0, Int(timeInterval.rounded(.down)))
+    private func formatElapsedSeconds(_ rawSeconds: Int) -> String {
+        let totalSeconds = max(0, rawSeconds)
         let minutes = totalSeconds / 60
         let seconds = totalSeconds % 60
         return String(format: "%d:%02d", minutes, seconds)
@@ -1947,7 +2085,8 @@ struct BottomDictationPill: View {
             isRecorderPaused: manager?.isPaused == true,
             canRetryFailedMeeting: appState.canRetryLastFailedMeeting,
             lastSavedWordCount: companion.lastSavedWordCount,
-            alreadyOpened: appState.lastSavedMeetingAutoOpened
+            alreadyOpened: appState.lastSavedMeetingAutoOpened,
+            isStartCancelled: appState.isCancellingMeetingStart
         )
     }
 
@@ -2118,33 +2257,34 @@ struct BottomDictationPill: View {
                             )
                         )
                         .background {
-                            let pillShape = RoundedRectangle(cornerRadius: surfaceCornerRadius, style: .continuous)
-                            let bleed = BottomDictationPillController.shadowBleed
                             // Liquid Glass casts its own shadow.
                             let castsShadow = !(isGlass && GlassPillSurface.usesSystemGlass)
-                            ZStack {
-                                pillShape
-                                    .fill(Color.black)
-                                    .shadow(
-                                        color: .black.opacity(0.26),
-                                        radius: BottomDictationPillController.shadowRadius,
-                                        x: 0,
-                                        y: BottomDictationPillController.shadowOffsetY
-                                    )
-                                    .padding(bleed)
-                            }
-                            .mask {
+                            if castsShadow {
+                                let pillShape = RoundedRectangle(cornerRadius: surfaceCornerRadius, style: .continuous)
+                                let bleed = BottomDictationPillController.shadowBleed
                                 ZStack {
-                                    Color.white
                                     pillShape
+                                        .fill(Color.black)
+                                        .shadow(
+                                            color: .black.opacity(0.26),
+                                            radius: BottomDictationPillController.shadowRadius,
+                                            x: 0,
+                                            y: BottomDictationPillController.shadowOffsetY
+                                        )
                                         .padding(bleed)
-                                        .blendMode(.destinationOut)
                                 }
-                                .compositingGroup()
+                                .mask {
+                                    ZStack {
+                                        Color.white
+                                        pillShape
+                                            .padding(bleed)
+                                            .blendMode(.destinationOut)
+                                    }
+                                    .compositingGroup()
+                                }
+                                .padding(-bleed)
+                                .allowsHitTesting(false)
                             }
-                            .padding(-bleed)
-                            .opacity(castsShadow ? 1 : 0)
-                            .allowsHitTesting(false)
                         }
                         .background {
                             if isGlass {
@@ -2287,6 +2427,7 @@ struct BottomDictationPill: View {
                     // glass and ink follow the system's appearance.
                     .environment(\.colorScheme, glassSurfaceStyle == .clear ? systemColorScheme : .dark)
                     .environment(\.glassPillPalette, glassPalette)
+                    .environment(coordinator.noiseWarning)
                     .transition(pillTransition)
                 }
                 if isBelow {
@@ -2622,6 +2763,22 @@ struct BottomDictationPill: View {
     /// Returns the normalized text untouched when it already fits; otherwise trims from the
     /// start at a word boundary and prefixes `"…"` so multi-line live text never depends on
     /// single-line head truncation or loses the latest words.
+    private struct VisibleLiveTextCacheKey: Hashable {
+        let text: String
+        let widthQuarterPoints: Int
+        let maxLines: Int
+        let fontSizeQuarterPoints: Int
+        let weightRawValue: CGFloat
+    }
+
+    private struct VisibleLiveTextCache {
+        var entries: [(key: VisibleLiveTextCacheKey, value: String)] = []
+    }
+
+    private static let visibleLiveTextCache = OSAllocatedUnfairLock<VisibleLiveTextCache>(
+        uncheckedState: VisibleLiveTextCache()
+    )
+
     static func visibleLiveText(
         _ text: String,
         maxWidth: CGFloat,
@@ -2629,6 +2786,48 @@ struct BottomDictationPill: View {
         font: NSFont? = nil
     ) -> String {
         let resolvedFont = font ?? NSFont.systemFont(ofSize: 12, weight: .medium)
+        let cacheKey = VisibleLiveTextCacheKey(
+            text: text,
+            widthQuarterPoints: Int((maxWidth * 4).rounded()),
+            maxLines: maxLines,
+            fontSizeQuarterPoints: Int((resolvedFont.pointSize * 4).rounded()),
+            weightRawValue: (resolvedFont.fontDescriptor.object(forKey: .traits) as? [NSFontDescriptor.TraitKey: Any])?[.weight] as? CGFloat ?? 0
+        )
+        if let cached = visibleLiveTextCache.withLock({ state -> String? in
+            if let hit = state.entries.firstIndex(where: { $0.key == cacheKey }) {
+                let entry = state.entries[hit]
+                if hit != state.entries.count - 1 {
+                    state.entries.remove(at: hit)
+                    state.entries.append(entry)
+                }
+                return entry.value
+            }
+            return nil
+        }) {
+            return cached
+        }
+
+        let computed = computeVisibleLiveText(
+            text,
+            maxWidth: maxWidth,
+            maxLines: maxLines,
+            font: resolvedFont
+        )
+        visibleLiveTextCache.withLock { state in
+            if state.entries.count >= 64 {
+                state.entries.removeFirst()
+            }
+            state.entries.append((cacheKey, computed))
+        }
+        return computed
+    }
+
+    private static func computeVisibleLiveText(
+        _ text: String,
+        maxWidth: CGFloat,
+        maxLines: Int,
+        font resolvedFont: NSFont
+    ) -> String {
         let normalized = text
             .components(separatedBy: .whitespacesAndNewlines)
             .filter { !$0.isEmpty }
@@ -2890,7 +3089,9 @@ struct BottomDictationPill: View {
                 return "learning:\(learningPrompt.id):\(phase)"
             }
             if let downloadState {
-                let hasFallback = appState.meetingBackendDownloader.activeKind == nil && appState.fallbackDictationModelOption() != nil
+                let hasFallback = appState.meetingBackendDownloader.activeKind == nil
+                    && appState.modelRegistry.stagedDownloadModelID == nil
+                    && appState.fallbackDictationModelOption() != nil
                 return "download:\(downloadState.modelName):\(downloadState.isLoading):\(hasFallback)"
             }
             if let meetingState {
@@ -3373,9 +3574,9 @@ struct BottomDictationPill: View {
                     Image(systemName: "arrow.up.forward")
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(glassRowPalette.detail)
-                        .padding(.trailing, 3)
                 }
             }
+            .padding(.trailing, GlassPillMetrics.textTrailingPadding)
             .accessibilityElement(children: .combine)
             .accessibilityLabel(label)
             .accessibilityHint("Opens meeting in Resonant")
@@ -3638,6 +3839,8 @@ struct BottomDictationPill: View {
                coordinator.activeModelStatus != nil {
                 return .waveform
             }
+            // A loud room: said over the waveform for a moment, then gone.
+            if rowKind == .listening, coordinator.noiseWarning.isAnnouncing { return .waveform }
             if rowKind == nil,
                !NotchCoordinator.isDictationFlowState(state),
                coordinator.activeModelStatus != nil,
@@ -3764,7 +3967,16 @@ struct BottomDictationPill: View {
                 if kind == .issue { return glassIssue(for: state).map { .issue($0) } }
                 guard kind == .listening else { return nil }
                 let options = MicSwitcherPopoverController.shared.optionsProvider?() ?? []
-                return options.isEmpty ? nil : .mics(options, pendingName: glassPendingMicName)
+                let liveNoisy = coordinator.noiseWarning.isActive
+                let reservesNoise = glassHover.micMenuShowsNoise(liveIsNoisy: liveNoisy)
+                return options.isEmpty
+                    ? nil
+                    : .mics(
+                        options,
+                        pendingName: glassPendingMicName,
+                        isNoisy: reservesNoise && liveNoisy,
+                        reservesNoteSpace: reservesNoise
+                    )
 
             case .waveform:
                 if kind == .listening || kind == .working,
@@ -3778,6 +3990,7 @@ struct BottomDictationPill: View {
                    let live = Self.trimmedNonEmpty(coordinator.recordingLiveText) {
                     return .words(Self.streamingTail(live), isHint: false)
                 }
+                if coordinator.noiseWarning.isAnnouncing || glassHover.isReturning(.noise) { return .noise }
                 let mode: DictationMode = if case .recording(let mode, _, _) = state { mode } else { .command }
                 let hold = Self.recordingHoldLabel(
                     mode: mode,
@@ -3843,7 +4056,7 @@ struct BottomDictationPill: View {
     ) -> GlassPillMenuGeometry? {
         guard let content, let zone = glassHover.zone else { return nil }
         let centred: Bool = switch content {
-        case .issue, .words, .whisper: true
+        case .issue, .words, .noise, .whisper: true
         case .models, .meetingQuickBar, .mics, .meetingMics: false
         }
         let trailingOffset: CGFloat = (!centred && meetingState?.showsTrailingStop == true)
@@ -3924,7 +4137,7 @@ struct BottomDictationPill: View {
                             onPickMic: { option in
                                 let micOptions: [MicSwitcherOption]
                                 switch content {
-                                case .mics(let options, _):
+                                case .mics(let options, _, _, _):
                                     micOptions = options
                                 case .meetingMics(let options, _):
                                     micOptions = options
@@ -4092,6 +4305,32 @@ struct BottomDictationPill: View {
             )
         }
         .glassPillZone(.mic, in: Self.pillLocalSpace)
+        .onChange(of: glassHover.interactiveZone, initial: true) { _, zone in
+            syncGlassNoiseInteraction(zone: zone)
+        }
+        .onChange(of: glassPendingMicName) { _, _ in
+            syncGlassNoiseInteraction(zone: glassHover.interactiveZone)
+        }
+    }
+
+    private func syncGlassNoiseInteraction(zone: GlassPillZone?) {
+        let micShowsNoise: Bool
+        if zone == .mic {
+            let options = MicSwitcherPopoverController.shared.optionsProvider?() ?? []
+            let liveNoisy = coordinator.noiseWarning.isActive
+            let reserves = glassHover.micMenuShowsNoise(liveIsNoisy: liveNoisy)
+            micShowsNoise = GlassPillMenuContent.micsShowsNoiseFooter(
+                options: options,
+                pendingName: glassPendingMicName,
+                isNoisy: reserves && liveNoisy
+            )
+        } else {
+            micShowsNoise = false
+        }
+        coordinator.noiseWarning.syncGlassInteraction(
+            activeZone: zone,
+            micMenuShowsNoise: micShowsNoise
+        )
     }
 
     @ViewBuilder
@@ -4250,7 +4489,9 @@ struct BottomDictationPill: View {
     ) -> some View {
         let metrics = Self.metrics(for: appState.settingsManager.bottomPillLayout)
         let caption = showWaitHint ? "Wait for setup to finish to dictate" : download.detailText
-        let fallback = (!showWaitHint && appState.meetingBackendDownloader.activeKind == nil)
+        let fallback = (!showWaitHint
+                && appState.meetingBackendDownloader.activeKind == nil
+                && appState.modelRegistry.stagedDownloadModelID == nil)
             ? appState.fallbackDictationModelOption()
             : nil
         return HStack(alignment: .center, spacing: metrics.rowSpacing) {

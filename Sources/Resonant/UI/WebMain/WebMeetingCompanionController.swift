@@ -46,11 +46,13 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
     // them to cancel a pending snap and unregister the message handler.
     nonisolated(unsafe) private var dragSnapWorkItem: DispatchWorkItem?
     nonisolated(unsafe) private var registeredContentController: WKUserContentController?
+    nonisolated(unsafe) private var idleTeardownTask: Task<Void, Never>?
 
     var mode: Mode { modeMachine.mode }
     var isVisible: Bool { panel?.isVisible ?? false }
 
     deinit {
+        idleTeardownTask?.cancel()
         dragSnapWorkItem?.cancel()
         if let registeredContentController {
             WebHostTeardown.removeScriptMessageHandler(named: WebMainWindow.scriptMessageHandlerName, from: registeredContentController)
@@ -64,6 +66,8 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
         onOpenMain: (() -> Void)? = nil,
         onUserExpandedChoice: ((Bool) -> Void)? = nil
     ) {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
         self.appState = appState
         if panel == nil { build(appState: appState, mode: mode) }
         bridge?.onCompanionMode = { [weak self] raw in
@@ -86,6 +90,8 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
                     onUserExpandedChoice?(expanded)
                 }
                 self.setMode(transition.mode, animated: transition.shouldAnimate)
+            case .replayCurrentMode:
+                self.pushMode()
             }
         }
         cancelDragSnap()
@@ -168,11 +174,14 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
         guard modeMachine.mode.isTab, let appState else { return false }
         if appState.hostsMeetingIndicatorInBottomPill {
             let phase = appState.meetingCompanionState.phase
+            let activeCapture = !appState.isCancellingMeetingStart && (
+                appState.meetingRecorderManager?.isRecording == true
+                    || appState.meetingRecorderManager?.isStartingSession == true
+            )
             if phase == .starting
                 || phase == .recording
                 || phase == .error
-                || appState.meetingRecorderManager?.isRecording == true
-                || appState.meetingRecorderManager?.isStartingSession == true {
+                || activeCapture {
                 return true
             }
         }
@@ -194,10 +203,13 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
         modeMachine.applyHide()
         bridge?.setVisible(false)
         panel?.orderOut(nil)
+        scheduleIdleTeardown()
     }
 
     /// Releases the panel, web view and bridge; the next `show` builds fresh ones.
     func tearDown() {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
         cancelDragSnap()
         isTabSuppressed = false
         modeMachine.applyHide()
@@ -215,12 +227,32 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
         messageProxy = nil
     }
 
+    func tearDownIfHidden() {
+        guard panel?.isVisible != true,
+              appState == nil || appState?.meetingCompanionState.phase == .hidden else {
+            return
+        }
+        tearDown()
+    }
+
+    private func scheduleIdleTeardown() {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(90))
+            guard !Task.isCancelled, let self else { return }
+            self.tearDownIfHidden()
+        }
+    }
+
     /// Mirrors the host's rule for "close": while a meeting is being captured
     /// the companion docks instead of hiding.
     private var isCapturingMeeting: Bool {
         guard let appState else { return false }
         let phase = appState.meetingCompanionState.phase
-        return phase == .recording || phase == .starting || appState.meetingRecorderManager?.isRecording == true
+        return phase == .recording
+            || phase == .starting
+            || appState.meetingRecorderManager?.isRecording == true
+            || appState.meetingRecorderManager?.isStartingSession == true
     }
 
     private var hasConnectedPinnedDisplay: Bool {
@@ -307,6 +339,7 @@ final class WebMeetingCompanionController: NSObject, NSWindowDelegate {
         bridge.onReady = { [weak self] in self?.pushMode() }
         let proxy = WeakScriptMessageHandlerProxy(target: bridge)
         let config = WKWebViewConfiguration()
+        config.processPool = WebMainWindow.sharedProcessPool
         config.userContentController.addScriptMessageHandler(proxy, contentWorld: .page, name: WebMainWindow.scriptMessageHandlerName)
 
         let webView = FirstClickWebView(frame: .zero, configuration: config)

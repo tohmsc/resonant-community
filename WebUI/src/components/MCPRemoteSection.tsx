@@ -9,26 +9,8 @@ import {
 } from "../bridge";
 import { byPlatform } from "../platform";
 import { Icons } from "./Icons";
-import {
-  MCPRemoteClients,
-  MCPRemoteConnectSnippets,
-  MCPRemoteCopyButton,
-  MCPRemoteCredentials,
-} from "./MCPRemoteSnippets";
-
-interface ModeOption {
-  id: RemoteMCPMode;
-  label: string;
-  hint: string;
-}
-
-const MODE_OPTIONS: ModeOption[] = [
-  { id: "cloudflare_quick", label: "Quick Tunnel", hint: "Instant HTTPS URL, no account" },
-  { id: "cloudflare_named", label: "Custom Domain", hint: "Your own Cloudflare hostname" },
-  { id: "tailscale_funnel", label: "Tailscale Funnel", hint: "Public *.ts.net HTTPS URL" },
-  { id: "tailscale_serve", label: "Tailscale Serve", hint: "Private to your tailnet" },
-  { id: "local", label: "Local HTTP", hint: "Loopback only or own reverse proxy" },
-];
+import { MCPRemoteAddresses, MCPRemoteModePicker, remoteDescription } from "./MCPRemoteModes";
+import { MCPRemoteAccess } from "./MCPRemoteSnippets";
 
 export function isRemoteMCPStatus(value: unknown): value is RemoteMCPStatus {
   if (typeof value !== "object" || value === null) return false;
@@ -180,7 +162,7 @@ function CustomConfigForm({
   if (mode !== "cloudflare_named" && mode !== "local") return null;
 
   const isNamed = mode === "cloudflare_named";
-  const urlLabel = isNamed ? "Public HTTPS hostname or URL" : "Optional reverse-proxy HTTPS URL";
+  const urlLabel = isNamed ? "Public HTTPS hostname or URL" : "Optional reverse-proxy URL";
 
   return (
     <div className="mcp-remote-form">
@@ -241,6 +223,20 @@ interface ActiveBodyProps {
   onRevokeAll: () => void;
 }
 
+function isRemoteEndpointReady(remote: RemoteMCPStatus): boolean {
+  return remote.enabled && !remote.hipaaBlocked && remote.tunnelState === "ready" && Boolean(remote.activeUrl);
+}
+
+function CleanupWarningAlert({ warning }: { warning?: string | null }) {
+  if (!warning) return null;
+  return (
+    <p className="mcp-alert" role="alert">
+      <span className="mcp-light bad" aria-hidden="true" />
+      <span>{warning}</span>
+    </p>
+  );
+}
+
 function MCPRemoteActiveBody({
   remote,
   mode,
@@ -262,31 +258,14 @@ function MCPRemoteActiveBody({
   onRevokeOne,
   onRevokeAll,
 }: ActiveBodyProps) {
-  const modeHint = MODE_OPTIONS.find((m) => m.id === mode)?.hint ?? "";
-  const alertText = errorMsg ?? (remote.enabled ? remote.tunnelDetail : null);
+  // When it is live, the badge and the address note already say so.
+  const statusDetail = remote.enabled && remote.tunnelState !== "ready" ? remote.tunnelDetail : null;
+  const alertText = errorMsg ?? statusDetail;
+  const endpointReady = isRemoteEndpointReady(remote);
 
   return (
     <>
-      <div className="mcp-remote-modes" role="radiogroup" aria-label="Remote MCP tunnel mode">
-        {MODE_OPTIONS.map((option) => {
-          const selected = mode === option.id;
-          return (
-            <button
-              key={option.id}
-              type="button"
-              role="radio"
-              aria-checked={selected}
-              disabled={busy}
-              data-tip={option.hint}
-              className={`mcp-remote-mode-btn${selected ? " active" : ""}`}
-              onClick={() => onSelectMode(option.id)}
-            >
-              {option.label}
-            </button>
-          );
-        })}
-      </div>
-      {modeHint && <p className="mcp-remote-hint">{modeHint}</p>}
+      <MCPRemoteModePicker remote={remote} mode={mode} busy={busy} onSelectMode={onSelectMode} />
 
       <BinaryRequirementHint mode={mode} remote={remote} />
 
@@ -311,41 +290,18 @@ function MCPRemoteActiveBody({
 
       {remote.enabled && (
         <>
-          <div className="mcp-remote-field">
-            <span className="mcp-remote-label">
-              {remote.publicUrl ? "Remote HTTPS MCP URL" : "Local HTTP MCP URL"}
-            </span>
-            <div className="mcp-remote-urlbox">
-              <code>{remote.activeUrl}</code>
-              <MCPRemoteCopyButton
-                copied={copiedKey === "active-url"}
-                label="Copy MCP URL"
-                onCopy={() => onCopy("active-url", remote.activeUrl)}
-              />
-            </div>
-          </div>
-
-          <MCPRemoteCredentials
+          {endpointReady && <MCPRemoteAddresses remote={remote} copiedKey={copiedKey} onCopy={onCopy} />}
+          <MCPRemoteAccess
             remote={remote}
+            endpointReady={endpointReady}
             busy={busy}
             copiedKey={copiedKey}
             onCopy={onCopy}
             onRotateToken={onRotateToken}
             onRotatePairingCode={onRotatePairingCode}
             onToggleSecretPath={onToggleSecretPath}
-          />
-
-          <MCPRemoteClients
-            clients={remote.oauthClients}
-            busy={busy}
             onRevokeOne={onRevokeOne}
             onRevokeAll={onRevokeAll}
-          />
-
-          <MCPRemoteConnectSnippets
-            remote={remote}
-            copiedKey={copiedKey}
-            onCopy={onCopy}
           />
         </>
       )}
@@ -418,7 +374,7 @@ export function MCPRemoteSection({ active = true }: { active?: boolean }) {
   }, []);
 
   const runConfigure = useCallback(
-    async (params: RemoteMCPConfigureParams) => {
+    async (params: RemoteMCPConfigureParams): Promise<boolean> => {
       setBusy(true);
       setErrorMsg(null);
       try {
@@ -427,8 +383,10 @@ export function MCPRemoteSection({ active = true }: { active?: boolean }) {
           applySnapshot(next);
           if (params.cloudflareTunnelToken) setCfToken("");
         }
+        return true;
       } catch (err) {
         setErrorMsg(toErrorMessage(err, "Could not update remote MCP configuration."));
+        return false;
       } finally {
         setBusy(false);
       }
@@ -464,17 +422,19 @@ export function MCPRemoteSection({ active = true }: { active?: boolean }) {
   }
 
   const badge = statusBadgeInfo(remote);
-  const handleSelectMode = (nextMode: RemoteMCPMode) => {
+  const handleSelectMode = async (nextMode: RemoteMCPMode) => {
     setSelectedMode(nextMode);
     if (nextMode === "cloudflare_named" && !remote.hasCloudflareTunnelToken && !customUrl.trim()) {
       return;
     }
-    void runConfigure({
+    const applied = await runConfigure({
       enabled: remote.enabled,
       mode: nextMode,
       customPublicUrl: customUrl,
       secretPathEnabled: remote.secretPathEnabled,
     });
+    // Keep the picker on the mode that is really running.
+    if (!applied) setSelectedMode(remote.mode);
   };
 
   return (
@@ -491,15 +451,16 @@ export function MCPRemoteSection({ active = true }: { active?: boolean }) {
           <Switch.Root
             className="sw"
             checked={remote.enabled}
-            disabled={busy || remote.hipaaBlocked}
-            onCheckedChange={(checked) =>
+            disabled={busy || (remote.hipaaBlocked && !remote.enabled)}
+            onCheckedChange={(checked) => {
+              if (remote.hipaaBlocked && checked) return;
               void runConfigure({
                 enabled: checked,
                 mode: selectedMode,
                 customPublicUrl: customUrl,
                 secretPathEnabled: remote.secretPathEnabled,
-              })
-            }
+              });
+            }}
             aria-label="Enable Remote MCP URL"
           >
             <Switch.Thumb className="sw-th" />
@@ -507,14 +468,20 @@ export function MCPRemoteSection({ active = true }: { active?: boolean }) {
         </span>
       </div>
 
-      <p className="mcp-remote-desc">
-        Expose an OAuth-protected HTTPS MCP URL so cloud agents (Claude.ai, ChatGPT, remote Claude Code or Codex, and VPS workflows) can query your vault.
-      </p>
+      <p className="mcp-remote-desc">{remoteDescription()}</p>
+
+      <CleanupWarningAlert warning={remote.cleanupWarning} />
 
       {remote.hipaaBlocked ? (
         <div className="mcp-remote-notice bad">
           <Icons.shield />
-          <span>Remote MCP URLs and external tunnels are disabled while HIPAA mode is on.</span>
+          <span>
+            {remote.enabled ? (
+              <>Remote MCP URLs and tunnels are paused while HIPAA mode is on. Turn this switch off to keep it off, or turn HIPAA mode off in <b>Settings → Privacy</b> to resume.</>
+            ) : (
+              <>Remote MCP URLs and tunnels are disabled while HIPAA mode is on. Turn it off in <b>Settings → Privacy</b>.</>
+            )}
+          </span>
         </div>
       ) : (
         <MCPRemoteActiveBody
@@ -526,7 +493,7 @@ export function MCPRemoteSection({ active = true }: { active?: boolean }) {
           errorMsg={errorMsg}
           copiedKey={copiedKey}
           badgeTone={badge.tone}
-          onSelectMode={handleSelectMode}
+          onSelectMode={(next) => void handleSelectMode(next)}
           onCustomUrlChange={setCustomUrl}
           onCfTokenChange={setCfToken}
           onSaveConfig={() =>

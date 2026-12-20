@@ -1,36 +1,43 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   call,
-  onPush,
   type AIEngineResolution,
   type AIProcessingMode,
   type AIStatus,
   type AISubscriptionCLI,
   type AIUpdate,
 } from "../bridge";
+import { createBridgeCache } from "../bridgeCache";
 import { isWindowsPlatform } from "../platform";
 import { ProviderLogo } from "./BrandLogos";
 import { Icons } from "./Icons";
 import "./ai-status.css";
 
 const AI_CHANGED_EVENT = "resonant:ai-changed";
+const AI_STATUS_CACHE_TTL_MS = 5_000;
+const aiStatusCache = createBridgeCache<AIStatus>(AI_STATUS_CACHE_TTL_MS);
+
+function fetchAIStatusCached(force = false): Promise<AIStatus> {
+  return aiStatusCache.fetch(force, () => call("ai.status", force ? { forceRefresh: true } : undefined));
+}
 
 export function notifyAIChanged(): void {
+  aiStatusCache.invalidate();
   window.dispatchEvent(new CustomEvent(AI_CHANGED_EVENT));
 }
 
 export function useAIStatus(enabled = true) {
-  const [status, setStatus] = useState<AIStatus | null>(null);
-  const [loading, setLoading] = useState(enabled);
+  const [status, setStatus] = useState<AIStatus | null>(() => (enabled ? aiStatusCache.peek() : null));
+  const [loading, setLoading] = useState(enabled && !aiStatusCache.peek());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const seqRef = useRef(0);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (force = false) => {
     if (!enabled) return;
     const seq = ++seqRef.current;
     try {
-      const next = await call("ai.status");
+      const next = await fetchAIStatusCached(force);
       if (seq === seqRef.current) {
         setStatus(next);
         setError(null);
@@ -49,15 +56,11 @@ export function useAIStatus(enabled = true) {
       setLoading(false);
       return;
     }
-    void refresh();
-    const onChanged = () => void refresh();
+    void refresh(false);
+    const onChanged = () => void refresh(true);
     window.addEventListener(AI_CHANGED_EVENT, onChanged);
-    const unpush = onPush((ev) => {
-      if (ev.name === "meeting.changed") onChanged();
-    });
     return () => {
       window.removeEventListener(AI_CHANGED_EVENT, onChanged);
-      unpush();
     };
   }, [enabled, refresh]);
 
@@ -67,8 +70,9 @@ export function useAIStatus(enabled = true) {
     setError(null);
     try {
       const next = await call("ai.update", patch);
+      aiStatusCache.prime(next);
       if (seq === seqRef.current) setStatus(next);
-      notifyAIChanged();
+      window.dispatchEvent(new CustomEvent(AI_CHANGED_EVENT));
       return next;
     } catch (e) {
       if (seq === seqRef.current) {
@@ -80,7 +84,7 @@ export function useAIStatus(enabled = true) {
     }
   }, []);
 
-  return { status, loading, busy, error, refresh, switchAI };
+  return { status, loading, busy, error, refresh: () => refresh(true), switchAI };
 }
 
 export function engineLogoIdFromInfo(engineId?: string | null, label?: string | null, status?: AIStatus | null): string {

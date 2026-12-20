@@ -272,12 +272,37 @@ struct MeetingVoiceprintVault: Sendable {
         case corrupt
     }
 
+    private struct FileStatKey: Equatable, Sendable {
+        let dev: dev_t
+        let ino: UInt64
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let ctimeSec: Int
+        let ctimeNsec: Int
+
+        static func capture(path: String) -> FileStatKey? {
+            var st = stat()
+            guard stat(path, &st) == 0 else { return nil }
+            return FileStatKey(
+                dev: st.st_dev,
+                ino: st.st_ino,
+                size: st.st_size,
+                mtimeSec: st.st_mtimespec.tv_sec,
+                mtimeNsec: st.st_mtimespec.tv_nsec,
+                ctimeSec: st.st_ctimespec.tv_sec,
+                ctimeNsec: st.st_ctimespec.tv_nsec
+            )
+        }
+    }
+
     /// Process-wide serializer + monotonic clear generation tracker keyed by standardized vault path.
     private final class CoordinatorRegistry: @unchecked Sendable {
         final class RootCoordinator: @unchecked Sendable {
             private let lock = NSRecursiveLock()
             private var clearGeneration: UInt64 = 0
             private var mutationRevision: UInt64 = 0
+            private var cachedSnapshot: (stat: FileStatKey, snapshot: VoiceprintSnapshot)?
 
             func withLock<T>(
                 expectedClearGeneration: UInt64? = nil,
@@ -295,13 +320,28 @@ struct MeetingVoiceprintVault: Sendable {
                 lock.lock()
                 clearGeneration &+= 1
                 mutationRevision &+= 1
+                cachedSnapshot = nil
                 lock.unlock()
             }
 
             func bumpMutationRevision() {
                 lock.lock()
                 mutationRevision &+= 1
+                cachedSnapshot = nil
                 lock.unlock()
+            }
+
+            func cachedVoiceprintSnapshot(for statKey: FileStatKey) -> VoiceprintSnapshot? {
+                guard let cachedSnapshot, cachedSnapshot.stat == statKey else { return nil }
+                return cachedSnapshot.snapshot
+            }
+
+            func storeVoiceprintSnapshot(_ snapshot: VoiceprintSnapshot, for statKey: FileStatKey) {
+                cachedSnapshot = (statKey, snapshot)
+            }
+
+            func clearVoiceprintSnapshotCache() {
+                cachedSnapshot = nil
             }
 
             func currentGeneration() -> UInt64 {
@@ -420,14 +460,223 @@ struct MeetingVoiceprintVault: Sendable {
         return false
     }
 
+    /// Point-in-time decoded & pre-indexed snapshot of the voiceprint vault.
+    /// Load once per meeting-detail or speaker-fusion pass to avoid repeated
+    /// file locks, disk reads, and JSON decodes.
+    struct VoiceprintSnapshot: Sendable {
+        let allVoiceprints: [SpeakerVoiceprint]
+        private let sanitizedByKey: [String: SpeakerVoiceprint]
+        private let sanitizedByAliasKey: [String: (order: Int, voiceprint: SpeakerVoiceprint)]
+        private let uniqueByLowerName: [String: SpeakerVoiceprint]
+
+        static let empty = VoiceprintSnapshot(voiceprints: [:])
+
+        init(voiceprints: [String: SpeakerVoiceprint]) {
+            self.allVoiceprints = voiceprints.values.sorted {
+                $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
+            }
+            var byKey: [String: SpeakerVoiceprint] = [:]
+            var byAlias: [String: (order: Int, voiceprint: SpeakerVoiceprint)] = [:]
+            var byName: [String: SpeakerVoiceprint] = [:]
+            var ambiguousNames: Set<String> = []
+
+            for (order, entry) in voiceprints.sorted(by: { $0.key < $1.key }).enumerated() {
+                guard let vp = MeetingVoiceprintVault.sanitizedVoiceprint(entry.value) else { continue }
+                byKey[entry.key] = vp
+                for aliasKey in vp.allPersonKeys where byAlias[aliasKey] == nil {
+                    byAlias[aliasKey] = (order, vp)
+                }
+                let foldedName = MeetingVoiceprintVault.foldedDisplayName(vp.displayName)
+                if ambiguousNames.contains(foldedName) {
+                    continue
+                }
+                if byName[foldedName] == nil {
+                    byName[foldedName] = vp
+                } else {
+                    byName.removeValue(forKey: foldedName)
+                    ambiguousNames.insert(foldedName)
+                }
+            }
+            self.sanitizedByKey = byKey
+            self.sanitizedByAliasKey = byAlias
+            self.uniqueByLowerName = byName
+        }
+
+        var isEmpty: Bool { allVoiceprints.isEmpty }
+
+        func voiceprint(for candidate: CandidatePerson) -> SpeakerVoiceprint? {
+            if let direct = sanitizedByKey[candidate.personKey] {
+                return direct
+            }
+            var bestAlias: (order: Int, voiceprint: SpeakerVoiceprint)?
+            for variant in MeetingVoiceprintVault.personKeyVariants(for: candidate.personKey) {
+                if let hit = sanitizedByAliasKey[variant],
+                   bestAlias == nil || hit.order < bestAlias!.order {
+                    bestAlias = hit
+                }
+            }
+            if let candidateEmail = candidate.email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !candidateEmail.isEmpty,
+               let hit = sanitizedByAliasKey[candidateEmail],
+               bestAlias == nil || hit.order < bestAlias!.order {
+                bestAlias = hit
+            }
+            if let bestAlias {
+                return bestAlias.voiceprint
+            }
+            let lowerTrimmed = candidate.displayName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !lowerTrimmed.isEmpty && !lowerTrimmed.contains("@") {
+                if let byNameKey = sanitizedByKey["name:\(lowerTrimmed)"] {
+                    return byNameKey
+                }
+                if let byPlainKey = sanitizedByKey[lowerTrimmed] {
+                    return byPlainKey
+                }
+            }
+            return uniqueByLowerName[MeetingVoiceprintVault.foldedDisplayName(candidate.displayName)]
+        }
+
+        func similarityMatrix(
+            clusterEmbeddings: [String: [Float]],
+            candidates: [CandidatePerson]
+        ) -> [String: [String: Float]] {
+            guard !clusterEmbeddings.isEmpty, !candidates.isEmpty, !sanitizedByKey.isEmpty else {
+                return [:]
+            }
+            var matchedVoiceprints: [(personKey: String, vp: SpeakerVoiceprint)] = []
+            matchedVoiceprints.reserveCapacity(min(candidates.count, sanitizedByKey.count + 4))
+            for candidate in candidates {
+                if let vp = voiceprint(for: candidate) {
+                    matchedVoiceprints.append((candidate.personKey, vp))
+                }
+            }
+            guard !matchedVoiceprints.isEmpty else { return [:] }
+
+            var scores: [String: [String: Float]] = [:]
+            for (clusterKey, rawEmbedding) in clusterEmbeddings {
+                guard let embedding = MeetingVoiceprintVault.l2Normalize(rawEmbedding) else { continue }
+                var row: [String: Float] = [:]
+                for item in matchedVoiceprints {
+                    row[item.personKey] = MeetingVoiceprintVault.similarity(embedding: embedding, to: item.vp)
+                }
+                if !row.isEmpty {
+                    scores[clusterKey] = row
+                }
+            }
+            return scores
+        }
+
+        func matchClusters(
+            clusterEmbeddings: [String: [Float]],
+            calendarCandidates: [CandidatePerson],
+            allowGlobalFallback: Bool = false
+        ) -> [String: VoiceprintMatch] {
+            guard !clusterEmbeddings.isEmpty, !allVoiceprints.isEmpty else { return [:] }
+
+            let activeCandidates: [CandidatePerson]
+            let isGlobalFallback: Bool
+            if !calendarCandidates.isEmpty {
+                activeCandidates = calendarCandidates
+                isGlobalFallback = false
+            } else if allowGlobalFallback {
+                activeCandidates = allVoiceprints.map {
+                    CandidatePerson(personKey: $0.personKey, displayName: $0.displayName, email: $0.email)
+                }
+                isGlobalFallback = true
+            } else {
+                return [:]
+            }
+
+            var enrolledEntries: [(candidate: CandidatePerson, voiceprint: SpeakerVoiceprint)] = []
+            var entryIndexByVoiceprintKey: [String: Int] = [:]
+            for candidate in activeCandidates {
+                guard let vp = voiceprint(for: candidate) else { continue }
+                if let existingIndex = entryIndexByVoiceprintKey[vp.personKey] {
+                    let existing = enrolledEntries[existingIndex].candidate
+                    let existingIsCanonical = existing.personKey == vp.personKey
+                        || (vp.email != nil && existing.email?.lowercased() == vp.email?.lowercased())
+                    let candidateIsCanonical = candidate.personKey == vp.personKey
+                        || (vp.email != nil && candidate.email?.lowercased() == vp.email?.lowercased())
+                    if candidateIsCanonical && !existingIsCanonical {
+                        enrolledEntries[existingIndex] = (candidate, vp)
+                    }
+                    continue
+                }
+                entryIndexByVoiceprintKey[vp.personKey] = enrolledEntries.count
+                enrolledEntries.append((candidate, vp))
+            }
+            guard !enrolledEntries.isEmpty else { return [:] }
+
+            let clusterKeys = clusterEmbeddings.keys.sorted()
+            let autoThreshold = isGlobalFallback
+                ? MeetingVoiceprintVault.globalAutoAssignThreshold
+                : MeetingVoiceprintVault.calendarAutoAssignThreshold
+            let autoMargin = isGlobalFallback
+                ? MeetingVoiceprintVault.globalAutoAssignMargin
+                : MeetingVoiceprintVault.calendarAutoAssignMargin
+            let suggestThreshold = isGlobalFallback
+                ? MeetingVoiceprintVault.globalSuggestThreshold
+                : MeetingVoiceprintVault.calendarSuggestThreshold
+
+            var matrix: [[Double]] = []
+            matrix.reserveCapacity(clusterKeys.count)
+            for clusterKey in clusterKeys {
+                guard let embedding = MeetingVoiceprintVault.l2Normalize(clusterEmbeddings[clusterKey] ?? []) else {
+                    matrix.append(Array(repeating: 0, count: enrolledEntries.count))
+                    continue
+                }
+                let row = enrolledEntries.map { entry -> Double in
+                    Double(MeetingVoiceprintVault.similarity(embedding: embedding, to: entry.voiceprint))
+                }
+                matrix.append(row)
+            }
+
+            let assignment = HungarianSolver.maxScoreAssignment(scores: matrix)
+            var matches: [String: VoiceprintMatch] = [:]
+            for (rowIndex, colIndex) in assignment.enumerated() where colIndex >= 0 {
+                let similarity = Float(matrix[rowIndex][colIndex])
+                guard similarity >= suggestThreshold else { continue }
+
+                let runnerUp = matrix[rowIndex].enumerated()
+                    .filter { $0.offset != colIndex }
+                    .map { Float($0.element) }
+                    .max() ?? 0
+                let hasMargin = enrolledEntries.count < 2 || (similarity - runnerUp) >= autoMargin
+                let isAuto = similarity >= autoThreshold && hasMargin
+
+                matches[clusterKeys[rowIndex]] = VoiceprintMatch(
+                    candidate: enrolledEntries[colIndex].candidate,
+                    similarity: similarity,
+                    isAutoAssignable: isAuto
+                )
+            }
+            return matches
+        }
+    }
+
+    func loadVoiceprintSnapshot() -> VoiceprintSnapshot {
+        let coord = coordinator
+        let (_, snapshot) = coord.withLock { _ -> VoiceprintSnapshot in
+            guard let statKey = FileStatKey.capture(path: vaultURL.path) else {
+                coord.clearVoiceprintSnapshotCache()
+                return .empty
+            }
+            if let cached = coord.cachedVoiceprintSnapshot(for: statKey) {
+                return cached
+            }
+            guard let payload = readValidPayloadOrNil() else {
+                coord.clearVoiceprintSnapshotCache()
+                return .empty
+            }
+            let built = VoiceprintSnapshot(voiceprints: payload.voiceprints)
+            coord.storeVoiceprintSnapshot(built, for: statKey)
+            return built
+        }
+        return snapshot ?? .empty
+    }
+
     func loadAllVoiceprints() -> [SpeakerVoiceprint] {
-        let (_, payload) = coordinator.withLock { _ in
-            readValidPayloadOrNil()
-        }
-        guard let payload = payload ?? nil else { return [] }
-        return payload.voiceprints.values.sorted {
-            $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
-        }
+        loadVoiceprintSnapshot().allVoiceprints
     }
 
     func voiceprint(forPersonKey personKey: String) -> SpeakerVoiceprint? {
@@ -451,11 +700,7 @@ struct MeetingVoiceprintVault: Sendable {
 
     /// Resolves a stored voiceprint for `candidate` using personKey, email, or unique display-name match.
     func voiceprint(for candidate: CandidatePerson) -> SpeakerVoiceprint? {
-        let (_, match) = coordinator.withLock { _ -> SpeakerVoiceprint? in
-            guard let payload = readValidPayloadOrNil() else { return nil }
-            return resolveVoiceprint(for: candidate, in: payload.voiceprints)
-        }
-        return match ?? nil
+        loadVoiceprintSnapshot().voiceprint(for: candidate)
     }
 
     @discardableResult
@@ -1482,65 +1727,10 @@ struct MeetingVoiceprintVault: Sendable {
         guard !clusterEmbeddings.isEmpty, !candidates.isEmpty else {
             return [:]
         }
-        let (_, payload) = coordinator.withLock { _ in
-            readValidPayloadOrNil()
-        }
-        guard let payload = payload ?? nil, !payload.voiceprints.isEmpty else {
-            return [:]
-        }
-
-        // Pre-index stored voiceprints by canonical key, alias keys/emails, and unique
-        // lowercase displayName so large calendar candidate lists resolve in O(N + M).
-        var sanitizedByKey: [String: SpeakerVoiceprint] = [:]
-        var sanitizedByAliasKey: [String: SpeakerVoiceprint] = [:]
-        var byLowerName: [String: SpeakerVoiceprint?] = [:]
-        for (key, rawVP) in payload.voiceprints {
-            guard let vp = Self.sanitizedVoiceprint(rawVP) else { continue }
-            sanitizedByKey[key] = vp
-            for aliasKey in vp.allPersonKeys {
-                sanitizedByAliasKey[aliasKey] = sanitizedByAliasKey[aliasKey] ?? vp
-            }
-            let lowerName = vp.displayName.lowercased()
-            if byLowerName.index(forKey: lowerName) == nil {
-                byLowerName[lowerName] = vp
-            } else {
-                byLowerName[lowerName] = .some(nil)
-            }
-        }
-
-        var matchedVoiceprints: [(personKey: String, vp: SpeakerVoiceprint)] = []
-        matchedVoiceprints.reserveCapacity(min(candidates.count, sanitizedByKey.count + 4))
-        for candidate in candidates {
-            if let direct = sanitizedByKey[candidate.personKey] {
-                matchedVoiceprints.append((candidate.personKey, direct))
-            } else if let byAlias = sanitizedByAliasKey[candidate.personKey]
-                        ?? candidate.email.flatMap({ sanitizedByAliasKey[$0.lowercased()] }) {
-                matchedVoiceprints.append((candidate.personKey, byAlias))
-            } else {
-                let lowerName = candidate.displayName.lowercased()
-                if !lowerName.isEmpty,
-                   !lowerName.contains("@"),
-                   let byNameKey = sanitizedByKey["name:\(lowerName)"] ?? sanitizedByKey[lowerName] {
-                    matchedVoiceprints.append((candidate.personKey, byNameKey))
-                } else if let entry = byLowerName[lowerName], let unique = entry {
-                    matchedVoiceprints.append((candidate.personKey, unique))
-                }
-            }
-        }
-        guard !matchedVoiceprints.isEmpty else { return [:] }
-
-        var scores: [String: [String: Float]] = [:]
-        for (clusterKey, rawEmbedding) in clusterEmbeddings {
-            guard let embedding = Self.l2Normalize(rawEmbedding) else { continue }
-            var row: [String: Float] = [:]
-            for item in matchedVoiceprints {
-                row[item.personKey] = Self.similarity(embedding: embedding, to: item.vp)
-            }
-            if !row.isEmpty {
-                scores[clusterKey] = row
-            }
-        }
-        return scores
+        return loadVoiceprintSnapshot().similarityMatrix(
+            clusterEmbeddings: clusterEmbeddings,
+            candidates: candidates
+        )
     }
 
     /// Matches acoustic clusters to candidate people 1:1 via the Hungarian solver.
@@ -1550,88 +1740,11 @@ struct MeetingVoiceprintVault: Sendable {
         allowGlobalFallback: Bool = false
     ) -> [String: VoiceprintMatch] {
         guard !clusterEmbeddings.isEmpty else { return [:] }
-        let (_, payload) = coordinator.withLock { _ in
-            readValidPayloadOrNil()
-        }
-        guard let payload = payload ?? nil, !payload.voiceprints.isEmpty else { return [:] }
-
-        let activeCandidates: [CandidatePerson]
-        let isGlobalFallback: Bool
-        if !calendarCandidates.isEmpty {
-            activeCandidates = calendarCandidates
-            isGlobalFallback = false
-        } else if allowGlobalFallback {
-            activeCandidates = payload.voiceprints.values.map {
-                CandidatePerson(personKey: $0.personKey, displayName: $0.displayName, email: $0.email)
-            }
-            isGlobalFallback = true
-        } else {
-            return [:]
-        }
-
-        // Deduplicate candidates resolving to the same merged voiceprint so Hungarian
-        // assignment cannot assign one person to multiple clusters or suppress margins.
-        var enrolledEntries: [(candidate: CandidatePerson, voiceprint: SpeakerVoiceprint)] = []
-        var entryIndexByVoiceprintKey: [String: Int] = [:]
-        for candidate in activeCandidates {
-            guard let vp = resolveVoiceprint(for: candidate, in: payload.voiceprints) else { continue }
-            if let existingIndex = entryIndexByVoiceprintKey[vp.personKey] {
-                let existing = enrolledEntries[existingIndex].candidate
-                let existingIsCanonical = existing.personKey == vp.personKey
-                    || (vp.email != nil && existing.email?.lowercased() == vp.email?.lowercased())
-                let candidateIsCanonical = candidate.personKey == vp.personKey
-                    || (vp.email != nil && candidate.email?.lowercased() == vp.email?.lowercased())
-                if candidateIsCanonical && !existingIsCanonical {
-                    enrolledEntries[existingIndex] = (candidate, vp)
-                }
-                continue
-            }
-            entryIndexByVoiceprintKey[vp.personKey] = enrolledEntries.count
-            enrolledEntries.append((candidate, vp))
-        }
-        guard !enrolledEntries.isEmpty else { return [:] }
-
-        let clusterKeys = clusterEmbeddings.keys.sorted()
-        let autoThreshold = isGlobalFallback ? Self.globalAutoAssignThreshold : Self.calendarAutoAssignThreshold
-        let autoMargin = isGlobalFallback ? Self.globalAutoAssignMargin : Self.calendarAutoAssignMargin
-        let suggestThreshold = isGlobalFallback ? Self.globalSuggestThreshold : Self.calendarSuggestThreshold
-
-        var matrix: [[Double]] = []
-        matrix.reserveCapacity(clusterKeys.count)
-        for clusterKey in clusterKeys {
-            guard let embedding = Self.l2Normalize(clusterEmbeddings[clusterKey] ?? []) else {
-                matrix.append(Array(repeating: 0, count: enrolledEntries.count))
-                continue
-            }
-            let row = enrolledEntries.map { entry -> Double in
-                Double(Self.similarity(embedding: embedding, to: entry.voiceprint))
-            }
-            matrix.append(row)
-        }
-
-        let assignment = HungarianSolver.maxScoreAssignment(scores: matrix)
-        var matches: [String: VoiceprintMatch] = [:]
-
-        for (rowIndex, colIndex) in assignment.enumerated() where colIndex >= 0 {
-            let similarity = Float(matrix[rowIndex][colIndex])
-            guard similarity >= suggestThreshold else { continue }
-
-            // Check margin against runner-up candidate in the row.
-            let runnerUp = matrix[rowIndex].enumerated()
-                .filter { $0.offset != colIndex }
-                .map { Float($0.element) }
-                .max() ?? 0
-            let hasMargin = enrolledEntries.count < 2 || (similarity - runnerUp) >= autoMargin
-            let isAuto = similarity >= autoThreshold && hasMargin
-
-            matches[clusterKeys[rowIndex]] = VoiceprintMatch(
-                candidate: enrolledEntries[colIndex].candidate,
-                similarity: similarity,
-                isAutoAssignable: isAuto
-            )
-        }
-
-        return matches
+        return loadVoiceprintSnapshot().matchClusters(
+            clusterEmbeddings: clusterEmbeddings,
+            calendarCandidates: calendarCandidates,
+            allowGlobalFallback: allowGlobalFallback
+        )
     }
 
     // MARK: - Meeting Cluster Cache (for retroactive manual-rename enrollment)
@@ -2611,13 +2724,18 @@ struct MeetingVoiceprintVault: Sendable {
                 }
             }
         }
+        let targetFoldedName = Self.foldedDisplayName(candidate.displayName)
         let matchingByName = voiceprints.values.compactMap { vp -> SpeakerVoiceprint? in
-            guard vp.displayName.caseInsensitiveCompare(candidate.displayName) == .orderedSame else {
+            guard Self.foldedDisplayName(vp.displayName) == targetFoldedName else {
                 return nil
             }
             return Self.sanitizedVoiceprint(vp)
         }
         return matchingByName.count == 1 ? matchingByName.first : nil
+    }
+
+    private static func foldedDisplayName(_ name: String) -> String {
+        name.folding(options: .caseInsensitive, locale: nil)
     }
 
     private func readValidPayloadOrNil() -> VaultPayload? {

@@ -331,7 +331,7 @@ enum MemoryWhisperCaretRouting {
         guard base == .glassCircle || (base == .bottomPill && isGlassLayout) else { return base }
         guard prompt.isPassive else { return base }
         switch prompt.whisper.signal {
-        case .wordLearned, .formatHabit:
+        case .wordLearned, .editLearned, .formatHabit:
             break
         case .wordSuggestion, .recipientMatch, .voiceprint:
             return base

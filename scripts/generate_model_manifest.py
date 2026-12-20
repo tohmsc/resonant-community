@@ -10,11 +10,13 @@ The app asks the R2 mirror for these files before HuggingFace. After a new pin,
 copy its files there with `scripts/mirror_models.py sync`. release.sh also runs
 it, so a release cannot ship a pin the mirror lacks.
 
-Usage: generate_model_manifest.py [parakeetV3|qwen3AsrF32 ...]  (default: all)
+Usage: generate_model_manifest.py [parakeetV3|qwen3AsrF32|cohereTranscribe2Nano|cohereTranscribe2Large|cohereTranscribe2NanoANE ...]  (default: all)
 """
 import hashlib
 import json
 import pathlib
+import posixpath
+import re
 import sys
 import urllib.request
 
@@ -42,7 +44,48 @@ MANIFESTS = {
         "root_files": lambda name: False,
         "output": MODELS_DIR / "Qwen3AsrManifest.swift",
     },
+    "cohereTranscribe2Nano": {
+        "repo": "handy-computer/cohere-transcribe-2.0-nano-gguf",
+        "required": {"cohere-transcribe-2.0-nano-Q8_0.gguf"},
+        "root_files": lambda name: False,
+        "output": MODELS_DIR / "CohereTranscribe2NanoManifest.swift",
+    },
+    "cohereTranscribe2Large": {
+        "repo": "handy-computer/cohere-transcribe-2.0-gguf",
+        "required": {"cohere-transcribe-2.0-Q8_0.gguf"},
+        "root_files": lambda name: False,
+        "output": MODELS_DIR / "CohereTranscribe2LargeManifest.swift",
+    },
+    "cohereTranscribe2NanoANE": {
+        "repo": "FluidInference/cohere-transcribe-2.0-nano-coreml",
+        # Mirrors FluidAudio 0.18.7 ModelNames.CohereTranscribe.requiredModelsWithWordTimestamps
+        # (x*x ANE encoder_v3 + decoder_v4 + 10 ms word-timestamp alignment head + vocab).
+        "required": {
+            "q8/cohere_encoder_v3.mlmodelc",
+            "q8/cohere_decoder_cache_external_v4.mlmodelc",
+            "q8/cohere_alignment_head.mlmodelc",
+            "q8/vocab.json",
+            "q8/alignment_tokenizer.json",
+        },
+        "root_files": lambda name: False,
+        "output": MODELS_DIR / "CohereTranscribe2NanoANEManifest.swift",
+    },
 }
+
+_REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def validate_manifest_entry(path, size, digest):
+    if not path or path.startswith("/") or "\\" in path or any(ord(ch) < 32 or ch == '"' for ch in path):
+        raise ValueError(f"Unsafe manifest path: {path!r}")
+    normalized = posixpath.normpath(path)
+    if normalized != path or normalized.startswith("..") or "/../" in f"/{normalized}/":
+        raise ValueError(f"Non-canonical manifest path: {path!r}")
+    if not isinstance(size, int) or size <= 0:
+        raise ValueError(f"Invalid size for {path}: {size!r}")
+    if not isinstance(digest, str) or not _SHA256_RE.match(digest):
+        raise ValueError(f"Invalid sha256 for {path}: {digest!r}")
 
 
 def get(url):
@@ -60,6 +103,8 @@ def is_ancestor(path, required):
 def generate(name, spec):
     repo, required = spec["repo"], spec["required"]
     revision = json.load(get(f"https://huggingface.co/api/models/{repo}"))["sha"]
+    if not _REVISION_RE.match(revision):
+        raise ValueError(f"Invalid revision for {repo}: {revision!r}")
     files = []
 
     def walk(path):
@@ -92,6 +137,7 @@ def generate(name, spec):
         "        files: [",
     ]
     for path, size, digest in entries:
+        validate_manifest_entry(path, size, digest)
         lines.append(f'            .init(path: "{path}", size: {size}, sha256: "{digest}"),')
     lines += ["        ]", "    )", "}", ""]
     spec["output"].write_text("\n".join(lines))

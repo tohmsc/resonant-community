@@ -419,13 +419,38 @@ struct PillPasteAndModelStatusTests {
         let downloadingNext = GlassPillIssue.makeModelStatus(
             PillModelStatus(
                 id: UUID(),
-                kind: .downloadingForNext(modelID: "qwen", modelName: "Qwen3 ASR", progress: 0.35, currentModelName: "Parakeet v3")
+                kind: .downloadingForNext(
+                    modelID: "qwen",
+                    modelName: "Qwen3 ASR",
+                    isLoading: false,
+                    progress: 0.35,
+                    currentModelName: "Parakeet v3"
+                )
             )
         )
         #expect(downloadingNext.message == "Downloading Qwen3 ASR for next")
         #expect(downloadingNext.detail == "Continuing with Parakeet v3")
         #expect(downloadingNext.progress == 0.35)
+        #expect(!downloadingNext.isIndeterminateProgress)
         #expect(!downloadingNext.staysOpen)
+
+        let loadingNext = GlassPillIssue.makeModelStatus(
+            PillModelStatus(
+                id: UUID(),
+                kind: .downloadingForNext(
+                    modelID: "qwen",
+                    modelName: "Qwen3 ASR",
+                    isLoading: true,
+                    progress: nil,
+                    currentModelName: "Parakeet v3"
+                )
+            )
+        )
+        #expect(loadingNext.message == "Loading Qwen3 ASR for next")
+        #expect(loadingNext.detail == "Continuing with Parakeet v3")
+        #expect(loadingNext.progress == nil)
+        #expect(loadingNext.isIndeterminateProgress)
+        #expect(!loadingNext.staysOpen)
 
         // Error-card model issues offer fallback + retry or download confirmation.
         let modelErrorWithRetry = GlassPillIssue.make(

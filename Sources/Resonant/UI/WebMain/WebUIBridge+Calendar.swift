@@ -23,7 +23,8 @@ extension WebUIBridge {
     }
 
     func calendarState() async throws -> CalendarState {
-        let source = try requireAppState().calendarHintSource
+        let appState = try requireAppState()
+        let source = appState.calendarHintSource
         let status: String
         switch source.authorizationStatus {
         case .authorized: status = "authorized"
@@ -34,7 +35,9 @@ extension WebUIBridge {
         let accounts = await Task.detached(priority: .userInitiated) { Self.calendarAccounts() }.value
         let start = Calendar.current.startOfDay(for: Date())
         let end = Calendar.current.date(byAdding: .day, value: 1, to: start) ?? start.addingTimeInterval(86_400)
+        let hidden = Set(appState.settingsManager.meetingTimelineHiddenEventIDs)
         let events = await source.calendarEvents(from: start, to: end)
+            .filter { !$0.isHidden(in: hidden) && $0.endDate > $0.startDate }
         return CalendarState(status: status, accounts: accounts, eventsToday: events.count)
     }
 

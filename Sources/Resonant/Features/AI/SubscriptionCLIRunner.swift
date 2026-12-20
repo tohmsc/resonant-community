@@ -143,10 +143,27 @@ enum SubscriptionCLIRunner {
         func get() -> Data { lock.withLock { $0 } }
     }
 
+    private struct CachedDetectedCLIs {
+        let key: String
+        let detectedAt: ContinuousClock.Instant
+        let clis: [DetectedCLI]
+    }
+
+    private static let detectCache = OSAllocatedUnfairLock<CachedDetectedCLIs?>(initialState: nil)
+    private static let detectCacheTTL: Duration = .seconds(30)
+
     static func detectInstalled(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) -> [DetectedCLI] {
+        let pathValue = environment["PATH"] ?? ""
+        let cacheKey = "\(homeDirectory)|\(pathValue)"
+        let now = ContinuousClock.now
+        if let cached = detectCache.withLock({ $0 }),
+           cached.key == cacheKey,
+           now - cached.detectedAt < detectCacheTTL {
+            return cached.clis
+        }
         var searchDirs = [
             "\(homeDirectory)/.local/bin",
             "/opt/homebrew/bin",
@@ -181,6 +198,9 @@ enum SubscriptionCLIRunner {
                     break
                 }
             }
+        }
+        detectCache.withLock {
+            $0 = CachedDetectedCLIs(key: cacheKey, detectedAt: now, clis: detected)
         }
         return detected
     }

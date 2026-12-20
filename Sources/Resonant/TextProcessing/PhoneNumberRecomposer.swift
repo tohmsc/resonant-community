@@ -32,7 +32,7 @@ enum PhoneNumberRecomposer {
     }
 
     static func recompose(_ text: String, style: PhoneStyle = .hyphenated) -> String {
-        guard !text.isEmpty else { return text }
+        guard !text.isEmpty, text.utf8.contains(where: { $0 >= 48 && $0 <= 57 }) else { return text }
 
         var result = text
         let matches = candidatePattern

@@ -3,10 +3,16 @@ import Observation
 
 /// Organizational project for categorizing meeting notes (`meeting-folders.json`).
 struct MeetingFolder: Identifiable, Codable, Sendable, Equatable {
+    enum EmojiUpdate: Equatable, Sendable {
+        case keep
+        case set(String?)
+    }
+
     let id: String
     var name: String
     var iconName: String
     var colorHex: String
+    var emoji: String?
     var isBuiltIn: Bool
     var origin: String
 
@@ -15,6 +21,7 @@ struct MeetingFolder: Identifiable, Codable, Sendable, Equatable {
         name: String,
         iconName: String = "folder.fill",
         colorHex: String = "#5E6AD2",
+        emoji: String? = nil,
         isBuiltIn: Bool = false,
         origin: String? = nil
     ) {
@@ -22,12 +29,13 @@ struct MeetingFolder: Identifiable, Codable, Sendable, Equatable {
         self.name = name
         self.iconName = iconName
         self.colorHex = colorHex
+        self.emoji = Self.normalizedEmoji(emoji)
         self.isBuiltIn = isBuiltIn
         self.origin = origin ?? (isBuiltIn ? "template" : "user")
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, iconName, colorHex, isBuiltIn, origin
+        case id, name, iconName, colorHex, emoji, isBuiltIn, origin
     }
 
     init(from decoder: Decoder) throws {
@@ -36,9 +44,41 @@ struct MeetingFolder: Identifiable, Codable, Sendable, Equatable {
         name = try c.decode(String.self, forKey: .name)
         iconName = try c.decodeIfPresent(String.self, forKey: .iconName) ?? "folder.fill"
         colorHex = try c.decodeIfPresent(String.self, forKey: .colorHex) ?? "#5E6AD2"
+        emoji = Self.normalizedEmoji(try c.decodeIfPresent(String.self, forKey: .emoji))
         let legacyBuiltIn = try c.decodeIfPresent(Bool.self, forKey: .isBuiltIn) ?? false
         isBuiltIn = legacyBuiltIn
         origin = try c.decodeIfPresent(String.self, forKey: .origin) ?? (legacyBuiltIn ? "template" : "user")
+    }
+
+    /// Normalizes a user-supplied custom folder emoji to a single valid emoji
+    /// grapheme cluster, rejecting plain text, whitespace, lone variation
+    /// selectors/regional indicators, and oversized strings.
+    static func normalizedEmoji(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let firstChar = trimmed.first else { return nil }
+        let cluster = String(firstChar)
+        guard cluster.utf8.count <= 40 else { return nil }
+        let scalars = Array(cluster.unicodeScalars)
+        guard let firstScalar = scalars.first else { return nil }
+        let isRegionalIndicator: (UnicodeScalar) -> Bool = {
+            (0x1F1E6...0x1F1FF).contains($0.value)
+        }
+        if scalars.contains(where: { $0.value == 0x20E3 }) {
+            let isKeycapBase = firstScalar == "#" || firstScalar == "*" || ("0"..."9").contains(firstScalar)
+            let isValidKeycapSequence = (scalars.count == 2 && scalars[1].value == 0x20E3)
+                || (scalars.count == 3 && scalars[1].value == 0xFE0F && scalars[2].value == 0x20E3)
+            return (isKeycapBase && isValidKeycapSequence) ? cluster : nil
+        }
+        if scalars.allSatisfy(isRegionalIndicator) {
+            return scalars.count == 2 ? cluster : nil
+        }
+        let isSkinToneModifier = (0x1F3FB...0x1F3FF).contains(firstScalar.value)
+        let isLeadingPictographic = !firstScalar.isASCII
+            && firstScalar.properties.isEmoji
+            && !isRegionalIndicator(firstScalar)
+            && !isSkinToneModifier
+        return isLeadingPictographic ? cluster : nil
     }
 
     struct ProjectTemplate: Identifiable, Codable, Sendable, Equatable {
@@ -203,7 +243,8 @@ final class MeetingFolderStore {
         name: String,
         origin: String = "user",
         iconName: String = "folder.fill",
-        colorHex: String = "#5E6AD2"
+        colorHex: String = "#5E6AD2",
+        emoji: String? = nil
     ) -> MeetingFolder {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName = trimmed.isEmpty ? "Untitled Project" : trimmed
@@ -218,6 +259,7 @@ final class MeetingFolderStore {
             name: resolvedName,
             iconName: iconName,
             colorHex: colorHex,
+            emoji: emoji,
             isBuiltIn: false,
             origin: origin
         )
@@ -229,10 +271,11 @@ final class MeetingFolderStore {
         name: String,
         origin: String = "user",
         iconName: String = "folder.fill",
-        colorHex: String = "#5E6AD2"
+        colorHex: String = "#5E6AD2",
+        emoji: String? = nil
     ) -> MeetingFolder {
         let canWrite = (try? ensureLoadedForWrite()) != nil
-        let folder = makeFolder(id: id, name: name, origin: origin, iconName: iconName, colorHex: colorHex)
+        let folder = makeFolder(id: id, name: name, origin: origin, iconName: iconName, colorHex: colorHex, emoji: emoji)
         guard canWrite else { return folder }
         var next = folders
         next.append(folder)
@@ -249,10 +292,11 @@ final class MeetingFolderStore {
         name: String,
         origin: String = "user",
         iconName: String = "folder.fill",
-        colorHex: String = "#5E6AD2"
+        colorHex: String = "#5E6AD2",
+        emoji: String? = nil
     ) throws -> MeetingFolder {
         try ensureLoadedForWrite()
-        let folder = makeFolder(id: id, name: name, origin: origin, iconName: iconName, colorHex: colorHex)
+        let folder = makeFolder(id: id, name: name, origin: origin, iconName: iconName, colorHex: colorHex, emoji: emoji)
         var next = folders
         next.append(folder)
         try persist(next)
@@ -280,12 +324,24 @@ final class MeetingFolderStore {
         return folder
     }
 
-    func updateFolder(id: String, name: String, iconName: String? = nil, colorHex: String? = nil) {
-        try? updateFolderOrThrow(id: id, name: name, iconName: iconName, colorHex: colorHex)
+    func updateFolder(
+        id: String,
+        name: String,
+        iconName: String? = nil,
+        colorHex: String? = nil,
+        emoji: MeetingFolder.EmojiUpdate = .keep
+    ) {
+        try? updateFolderOrThrow(id: id, name: name, iconName: iconName, colorHex: colorHex, emoji: emoji)
     }
 
     /// Stages renaming/styling a folder and persists before publishing in-memory state.
-    func updateFolderOrThrow(id: String, name: String, iconName: String? = nil, colorHex: String? = nil) throws {
+    func updateFolderOrThrow(
+        id: String,
+        name: String,
+        iconName: String? = nil,
+        colorHex: String? = nil,
+        emoji: MeetingFolder.EmojiUpdate = .keep
+    ) throws {
         try ensureLoadedForWrite()
         guard let index = folders.firstIndex(where: { $0.id == id }) else { return }
         var next = folders
@@ -298,6 +354,9 @@ final class MeetingFolderStore {
         }
         if let colorHex {
             next[index].colorHex = colorHex
+        }
+        if case .set(let rawEmoji) = emoji {
+            next[index].emoji = MeetingFolder.normalizedEmoji(rawEmoji)
         }
         guard next != folders else { return }
         try persist(next)

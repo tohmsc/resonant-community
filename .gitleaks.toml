@@ -15,4 +15,5 @@ regexes = [
     '''^rmcp_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef$''',
     '''^rmcp_fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210$''',
     '''^rmcp_9a4c6e2f8b0d4e1a3c5f7b9d1e3a5c7f9b0d2e4a6c8e0f1a2b3c4d5e6f7a8b9c$''',
+    '''^sk_live_abc1234567890$''',
 ]

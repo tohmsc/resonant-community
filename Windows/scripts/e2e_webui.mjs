@@ -50,12 +50,19 @@ if (!fs.existsSync(indicatorPath)) {
 
 const bundleHtml = fs.readFileSync(bundlePath, "utf8");
 const indicatorHtml = fs.readFileSync(indicatorPath, "utf8");
+const geistFont = fs.readFileSync(path.join(repoRoot, "Windows", "assets", "geist-latin.woff2"));
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url || "/", "http://127.0.0.1");
   if (url.pathname === "/indicator.html") {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     res.end(indicatorHtml);
+    return;
+  }
+  // The host serves the pill's font too; without it every indicator capture is in Segoe UI.
+  if (url.pathname === "/geist-latin.woff2") {
+    res.writeHead(200, { "Content-Type": "font/woff2" });
+    res.end(geistFont);
     return;
   }
   res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -194,6 +201,7 @@ function windowsBridgeInitScript() {
     polishLevelChat: "clean",
     polishLevelEmail: "clean",
     polishLevelOther: "clean",
+    writingStyleRules: [],
     dictationFinishingMode: "balanced",
     selectionTransformEnabled: true,
     emailSignoffName: "Alex",
@@ -732,6 +740,29 @@ try {
   await page.waitForTimeout(350);
   await page.screenshot({ path: path.join(outDir, "webui_08_insights.png") });
 
+  // Writing style rules: Windows wording, and text fields that keep an edge in high contrast.
+  await page.evaluate(() => window.__resonantPush?.("nav.open", { screen: "settings", section: "dictation" }));
+  await page.waitForSelector("#sec-advanced");
+  await page.evaluate(() => { document.querySelector("#sec-advanced").open = true; });
+  await page.locator(".wsr-toggle").first().click();
+  const rulesText = await page.locator("#sec-advanced").innerText();
+  await page.locator("#wsr-add").click();
+  const matchField = page.locator(".wsr-form input").first();
+  const macWords = `${rulesText} ${await matchField.getAttribute("placeholder")}`.match(/bundle ID|iMessage|menu bar|\bMac\b|⌘/gi);
+  if (macWords) throw new Error(`Found Mac wording in Windows writing style rules: ${macWords.join(", ")}`);
+  if ((await page.locator(".wsr-toggle[aria-expanded='true']").count()) !== 1) {
+    throw new Error("Writing style rules: expected one open rule");
+  }
+  await page.setViewportSize({ width: 1200, height: 1400 });
+  const rulesSection = page.locator("#personalization");
+  await rulesSection.screenshot({ path: path.join(outDir, "webui_16_writing_style_rules.png") });
+  await page.emulateMedia({ forcedColors: "active" });
+  const fieldEdge = await matchField.evaluate((el) => getComputedStyle(el).borderTopWidth);
+  if (fieldEdge !== "1px") throw new Error(`Writing style rules: text field has no edge in high contrast (${fieldEdge})`);
+  await rulesSection.screenshot({ path: path.join(outDir, "webui_17_writing_style_rules_hc.png") });
+  await page.emulateMedia({ forcedColors: "none" });
+  await page.setViewportSize({ width: 1200, height: 800 });
+
   const compPage = await context.newPage();
   await compPage.setViewportSize({ width: 392, height: 620 });
   await compPage.addInitScript(windowsBridgeInitScript);
@@ -817,14 +848,15 @@ try {
   gp.expect("menu stays shut under a resting pointer", await indPage.isHidden("#gp-menu"), true);
   gp.expect("menu messages after Esc", (await gp.sent("indicatorMenuOpen")).at(-1), false);
 
-  // A model that isn't downloaded is listed, but can't pull the user out of their app.
+  // A model that isn't downloaded can be picked, and says what it costs first.
   await indPage.hover("#gp-disc");
   await indPage.evaluate(() => window.__resonantIndicatorModels([
     { id: "x", name: "Parakeet v3", maker: "nvidia", isActive: true, isDownloaded: true },
     { id: "y", name: "Cohere Transcribe 2", maker: "cohere", isDownloaded: false, sizeLabel: "1.9 GB" },
   ]));
   await indPage.waitForTimeout(600);
-  gp.expect("undownloaded model row", await indPage.locator(".gp-opt").nth(1).isDisabled(), true);
+  const modelDetail = () => indPage.locator(".gp-opt").nth(1).locator(".d").allTextContents();
+  gp.expect("undownloaded model row", await modelDetail(), ["↓ 1.9 GB"]);
   // Deleting a model in Settings reaches a menu that is already showing it.
   const modelRows = (isDownloaded) => indPage.evaluate((isDownloaded) => window.__resonantIndicatorModels([
     { id: "x", name: "Parakeet v3", maker: "nvidia", isActive: true, isDownloaded: true },
@@ -833,7 +865,7 @@ try {
   for (const isDownloaded of [true, false]) {
     await modelRows(isDownloaded);
     await indPage.waitForTimeout(200);
-    gp.expect(`model row, downloaded: ${isDownloaded}`, await indPage.locator(".gp-opt").nth(1).isDisabled(), !isDownloaded);
+    gp.expect(`model row, downloaded: ${isDownloaded}`, await modelDetail(), isDownloaded ? [] : ["↓ 1.9 GB"]);
   }
 
   // A running agent can be stopped from the pill.
@@ -899,6 +931,98 @@ try {
     await indPage.screenshot({ path: path.join(outDir, file), omitBackground: false });
   }
   await indPage.close();
+
+  // Something Resonant learned: the Glass Pill's drop, and the card every other style uses.
+  const learnPage = await context.newPage();
+  learnPage.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+  await learnPage.setViewportSize({ width: 520, height: 220 });
+  await learnPage.goto(`${baseUrl}/indicator.html`, { waitUntil: "networkidle" });
+  await learnPage.evaluate(() => {
+    window.__sent = [];
+    window.chrome = { ...window.chrome, webview: { postMessage: (m) => window.__sent.push(JSON.parse(m)) } };
+  });
+  const learnExpect = (what, got, want) => {
+    if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`Learned, ${what}: expected ${JSON.stringify(want)}, got ${JSON.stringify(got)}`);
+  };
+  const shortEdit = { wordLearnKind: "editLearned", spoken: "I will send it", written: "I’ll send it", wordLearnAppName: "Slack", wordLearnId: "short" };
+  const longEdit = { wordLearnKind: "editLearned", spoken: "I will send the deck over tomorrow", written: "I’ll send the deck over tomorrow morning", wordLearnAppName: "Microsoft Teams", wordLearnId: "long" };
+  const confirm = { wordLearnKind: "confirm", spoken: "resonance", written: "Resonant", count: 3 };
+  const learnShot = (file) => learnPage.screenshot({ path: path.join(outDir, file) });
+  const learn = async (style, state) => {
+    await learnPage.mouse.move(2, 2);
+    await learnPage.evaluate((s) => window.__resonantIndicatorUpdate?.({ kind: "wordLearn", bottomPillLayout: "glass", wordLearnDurationMs: 60000, ...s }), { style, ...state });
+    if (style === "bottomPill") {
+      await learnPage.waitForFunction((w) => document.querySelector("#gp-menu .gp-learn:not(.heard) .w")?.textContent === w, state.written);
+    }
+    await learnPage.waitForTimeout(500);
+  };
+  const dropHeight = () => learnPage.evaluate(() => Math.round(document.getElementById("gp-menu").getBoundingClientRect().height));
+
+  await learn("bottomPill", shortEdit);
+  learnExpect("short edit drop height", await dropHeight(), 55);
+  learnExpect("short edit label", await learnPage.textContent(".gp-learn .k"), "Learned edit");
+  await learnShot("webui_18_learned_edit_glass.png");
+  await learn("bottomPill", longEdit);
+  learnExpect("long edit drop height", await dropHeight(), 76);
+  await learnShot("webui_19_learned_edit_tall_glass.png");
+  await learnPage.click(".gp-learn [data-action='wordLearn.undoEdit']");
+  learnExpect("Undo message", await learnPage.evaluate(() => window.__sent.filter((m) => m.indicatorAction === "wordLearn.undoEdit").map((m) => m.eventId)), ["long"]);
+  await learn("bottomPill", confirm);
+  learnExpect("confirm buttons", await learnPage.locator(".gp-learn button").allTextContents(), ["Keep", "Skip"]);
+  await learnPage.keyboard.press("Tab");
+  // A ring in the tile's own color has to sit outside it to be seen.
+  learnExpect("Keep focus ring", await learnPage.evaluate(() => [document.activeElement.textContent, parseFloat(getComputedStyle(document.activeElement).outlineOffset) > 0]), ["Keep", true]);
+  await learnShot("webui_20_learned_confirm_glass.png");
+  await learnPage.evaluate(() => document.activeElement.blur());
+
+  await learn("notch", shortEdit);
+  learnExpect("card weight", await learnPage.evaluate(() => getComputedStyle(document.querySelector("#learn .written")).fontWeight), "600");
+  await learnShot("webui_21_learned_edit_card.png");
+  await learn("notch", longEdit);
+  await learnShot("webui_22_learned_edit_tall_card.png");
+  // Reaching for a button must not move another one under the pointer.
+  await learn("notch", confirm);
+  for (const [id, label] of [["#learn-dismiss", "Skip"], ["#learn-save", "Keep"]]) {
+    await learnPage.mouse.move(2, 2);
+    await learnPage.waitForTimeout(300);
+    const box = await learnPage.locator(id).boundingBox();
+    const at = [box.x + box.width / 2, box.y + box.height / 2];
+    await learnPage.mouse.move(...at);
+    await learnPage.waitForTimeout(300);
+    learnExpect(`button under the pointer aimed at ${label}`, await learnPage.evaluate(([x, y]) => document.elementFromPoint(x, y)?.closest("button")?.textContent, at), label);
+  }
+  await learnShot("webui_23_learned_confirm_card.png");
+
+  // High contrast: the button under the pointer is Highlight, readable, and not the same as the filled Keep.
+  await learnPage.emulateMedia({ forcedColors: "active" });
+  for (const [style, keep, skip] of [["bottomPill", ".gp-act.yes", ".gp-act:not(.yes)"], ["notch", "#learn-save", "#learn-dismiss"]]) {
+    await learn(style, confirm);
+    await learnPage.hover(skip);
+    await learnPage.waitForTimeout(250);
+    const seen = await learnPage.evaluate(([keepSel, skipSel]) => {
+      const probe = document.createElement("i");
+      probe.style.cssText = "forced-color-adjust:none;background:Highlight;color:HighlightText";
+      document.body.append(probe);
+      const look = (el) => { const c = getComputedStyle(el); return [c.backgroundColor, c.color]; };
+      const out = { keep: look(document.querySelector(keepSel)), skip: look(document.querySelector(skipSel)), highlight: look(probe) };
+      probe.remove();
+      return out;
+    }, [keep, skip]);
+    learnExpect(`high contrast ${style}, hovered Skip`, seen.skip, seen.highlight);
+    if (seen.keep[0] === seen.skip[0]) throw new Error(`Learned, high contrast ${style}: Keep and hovered Skip share a fill (${seen.keep[0]})`);
+  }
+  await learnPage.keyboard.press("Tab");
+  const ring = await learnPage.evaluate(() => {
+    const probe = document.createElement("i");
+    probe.style.color = "CanvasText";
+    document.body.append(probe);
+    const out = [document.activeElement.id, getComputedStyle(document.activeElement).outlineColor === getComputedStyle(probe).color];
+    probe.remove();
+    return out;
+  });
+  learnExpect("high contrast card, Keep focus ring in CanvasText", ring, ["learn-save", true]);
+  await learnShot("webui_24_learned_confirm_card_hc.png");
+  await learnPage.close();
 
   if (errors.length > 0) {
     throw new Error(`Browser errors detected:\n${errors.join("\n")}`);

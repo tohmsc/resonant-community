@@ -82,7 +82,7 @@ impl PunctuationSpacing {
 }
 
 const TERMINAL_PUNCTUATION: &[char] = &[
-    '.', '!', '?', ',', ':', ';', '…', ')', ']', '"', '\'', '—', '-',
+    '.', '!', '?', ',', ':', ';', '…', ')', ']', '"', '\'', '”', '’', '—', '-',
 ];
 
 const CONTINUATION_WORDS: &[&str] = &[
@@ -125,6 +125,24 @@ impl TextFormatter {
         capitalize_leading_letters: bool,
         language: Option<&str>,
     ) -> String {
+        Self::finalize_for_sender(
+            text,
+            bullet_points_enabled,
+            ensure_trailing_punctuation,
+            capitalize_leading_letters,
+            language,
+            None,
+        )
+    }
+
+    pub fn finalize_for_sender(
+        text: &str,
+        bullet_points_enabled: bool,
+        ensure_trailing_punctuation: bool,
+        capitalize_leading_letters: bool,
+        language: Option<&str>,
+        known_sender: Option<&str>,
+    ) -> String {
         let spacing = PunctuationSpacing::from_language(language);
         let normalized = normalized_spacing(text, spacing);
         if normalized.is_empty() {
@@ -139,13 +157,13 @@ impl TextFormatter {
                 normalized
             };
             if ensure_trailing_punctuation {
-                result = ensured_trailing_punctuation(&result);
+                result = ensured_trailing_punctuation_for_sender(&result, known_sender);
             }
             return result;
         }
 
         if bullet_points_enabled {
-            if let Some(list) = smart_bullet_list(&normalized, spacing) {
+            if let Some(list) = smart_bullet_list(&normalized, spacing, capitalize_leading_letters) {
                 return list;
             }
         }
@@ -157,7 +175,7 @@ impl TextFormatter {
         };
 
         if ensure_trailing_punctuation {
-            result = ensured_trailing_punctuation(&result);
+            result = ensured_trailing_punctuation_for_sender(&result, known_sender);
         }
 
         result
@@ -248,19 +266,19 @@ impl TextFormatter {
     }
 }
 
-fn line_has_list_marker(line: &str) -> bool {
+pub(crate) fn line_has_list_marker(line: &str) -> bool {
     strip_list_marker(line).len() < line.trim_start_matches([' ', '\t']).len()
 }
 
 pub(crate) fn strip_list_marker(line: &str) -> &str {
     let trimmed = line.trim_start_matches([' ', '\t']);
-    // Unordered bullet: `- `, `* `, `• `
-    for prefix in ["- ", "* ", "• "] {
+    // Unordered bullet: `- `, `* `, `+ `, `• `, `· `
+    for prefix in ["- ", "* ", "+ ", "• ", "· "] {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
             return rest.trim_start_matches([' ', '\t']);
         }
     }
-    if let Some(rest) = trimmed.strip_prefix(['-', '*', '•']) {
+    if let Some(rest) = trimmed.strip_prefix(['-', '*', '+', '•', '·']) {
         if rest.starts_with('\t') {
             return rest.trim_start_matches([' ', '\t']);
         }
@@ -281,34 +299,35 @@ pub(crate) fn strip_list_marker(line: &str) -> &str {
     line
 }
 
-fn smart_bullet_list(text: &str, spacing: PunctuationSpacing) -> Option<String> {
+fn smart_bullet_list(
+    text: &str,
+    spacing: PunctuationSpacing,
+    capitalize_leading_letters: bool,
+) -> Option<String> {
     let detection = smart_list_items(text)?;
+    let format_lead = |segment: &str| -> String {
+        if capitalize_leading_letters {
+            capitalized_leading_letter(segment)
+        } else {
+            segment.to_string()
+        }
+    };
     let lines: Vec<String> = if let Some(numbers) = detection.numbers {
         numbers
             .into_iter()
             .zip(detection.items)
-            .map(|(num, item)| {
-                format!(
-                    "{num}. {}",
-                    capitalized_leading_letter(&normalized_spacing(&item, spacing))
-                )
-            })
+            .map(|(num, item)| format!("{num}. {}", format_lead(&normalized_spacing(&item, spacing))))
             .collect()
     } else {
         detection
             .items
             .into_iter()
-            .map(|item| {
-                format!(
-                    "- {}",
-                    capitalized_leading_letter(&normalized_spacing(&item, spacing))
-                )
-            })
+            .map(|item| format!("- {}", format_lead(&normalized_spacing(&item, spacing))))
             .collect()
     };
     let body = lines.join("\n");
     if let Some(preamble) = detection.preamble {
-        Some(format!("{}\n{}", capitalized_leading_letter(&preamble), body))
+        Some(format!("{}\n{}", format_lead(&preamble), body))
     } else {
         Some(body)
     }
@@ -402,6 +421,9 @@ fn ordinal_sequence_items(text: &str) -> Option<ListDetection> {
     let matches: Vec<(Range<usize>, usize, String)> = spans
         .into_iter()
         .filter_map(|(r, lower)| ordinal_value(&lower).map(|v| (r, v, lower)))
+        .filter(|(r, _, _)| {
+            !crate::text_processing::itn::ITNProcessor::is_calendar_date_ordinal(r.clone(), text)
+        })
         .collect();
 
     if matches.len() < 2 {
@@ -656,24 +678,34 @@ fn fix_opening_bracket_spacing(line: &str) -> String {
     out
 }
 
-fn ensured_trailing_punctuation(text: &str) -> String {
-    let Some(last_char) = text.chars().last() else {
+pub(crate) fn ensured_trailing_punctuation_for_sender(
+    text: &str,
+    known_sender: Option<&str>,
+) -> String {
+    let trimmed = text.trim_end();
+    let Some(last_char) = trimmed.chars().last() else {
         return text.to_string();
     };
     if TERMINAL_PUNCTUATION.contains(&last_char) {
         return text.to_string();
     }
-    if let Some(last_line) = text.split('\n').last() {
-        if last_line.starts_with("- ") {
+    if let Some(last_line) = trimmed.split('\n').last() {
+        if line_has_list_marker(last_line) {
             return text.to_string();
         }
     }
-    if let Some(last_word) = text.split(' ').last() {
+    if crate::text_processing::writing_style::ends_with_email_closing_block_for_sender(
+        trimmed,
+        known_sender,
+    ) {
+        return text.to_string();
+    }
+    if let Some(last_word) = trimmed.split_whitespace().last() {
         if TextFormatter::is_continuation_word(last_word) {
             return text.to_string();
         }
     }
-    format!("{text}.")
+    format!("{trimmed}.")
 }
 
 fn capitalized_line_leads(text: &str) -> String {
@@ -690,6 +722,9 @@ fn capitalized_line_leads(text: &str) -> String {
 }
 
 pub(crate) fn capitalized_leading_letter(text: &str) -> String {
+    if crate::text_processing::writing_style::should_skip_sentence_case_opening(text) {
+        return text.to_string();
+    }
     let mut chars = text.chars();
     let Some(first) = chars.next() else {
         return String::new();
@@ -707,9 +742,9 @@ pub(crate) fn capitalized_leading_letter(text: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct QToken {
-    value: String,
-    begins_with_uppercase: bool,
+pub(crate) struct QToken {
+    pub(crate) value: String,
+    pub(crate) begins_with_uppercase: bool,
 }
 
 const WH_OPENERS: &[&str] = &[
@@ -826,9 +861,21 @@ impl QuestionInference {
             return true;
         }
         if WH_OPENERS.contains(&first) {
-            return is_wh_question(&tokens);
+            return is_wh_question(body, &tokens);
         }
         is_auxiliary_question(&tokens)
+    }
+
+    pub(crate) fn question_tokens(sentence: &str) -> Vec<QToken> {
+        question_tokens(sentence)
+    }
+
+    pub(crate) fn is_ambiguous_bare_do_question_candidate(sentence: &str) -> bool {
+        super::question_guard::is_ambiguous_bare_do_question_candidate(sentence)
+    }
+
+    pub(crate) fn is_narrative_did_statement(sentence: &str) -> bool {
+        super::question_guard::is_narrative_did_statement(sentence)
     }
 }
 
@@ -859,25 +906,23 @@ fn is_auxiliary_question(tokens: &[QToken]) -> bool {
         }
         return true;
     }
-    if NEGATIVE_DO_AUXILIARIES.contains(&first) {
-        if first == "don't" || tokens.len() < 3 {
+    if matches!(first, "doesn't" | "didn't" | "has") {
+        // "Don't you forget..." is commonly an emphatic imperative and falls through;
+        // "doesn't"/"didn't"/"has" with subject + predicate are clearer inversions.
+        if tokens.len() < 3 {
             return false;
         }
         return has_subject_evidence(second, tokens.len(), first);
+    }
+    if first == "do" {
+        // Bare "do" opens everyday imperatives ("Do the work.", "Do that.", "Do it now.").
+        return super::question_guard::BARE_DO_SUBJECT_PRONOUNS.contains(&second.value.as_str());
     }
     if DO_AUXILIARIES.contains(&first) {
-        if second.value == "it" {
-            return false;
-        }
-        return has_subject_evidence(second, tokens.len(), first);
+        return super::question_guard::is_non_bare_do_question(tokens);
     }
-    if HAVE_AUXILIARIES.contains(&first) {
-        if first == "has" {
-            if tokens.len() < 3 {
-                return false;
-            }
-            return has_subject_evidence(second, tokens.len(), first);
-        }
+    if matches!(first, "have" | "had") {
+        // Keeps "Have you tried..." while rejecting fragments like "Had the meeting earlier."
         return SUBJECT_PRONOUNS.contains(&second.value.as_str()) && second.value != "it";
     }
     if OTHER_NEGATIVE_AUXILIARIES.contains(&first) || DIRECT_AUXILIARIES.contains(&first) {
@@ -886,7 +931,7 @@ fn is_auxiliary_question(tokens: &[QToken]) -> bool {
     false
 }
 
-fn is_wh_question(tokens: &[QToken]) -> bool {
+fn is_wh_question(body: &str, tokens: &[QToken]) -> bool {
     if tokens.len() < 2 {
         return false;
     }
@@ -906,6 +951,9 @@ fn is_wh_question(tokens: &[QToken]) -> bool {
             if tokens.len() < min_count || !has_subject_evidence(&tokens[2], tokens.len(), second) {
                 return false;
             }
+        } else if first == "which" {
+            return super::question_guard::is_inverted_which_question(body, tokens, second)
+                && !has_embedded_main_predicate(tokens, 3);
         } else if WH_SUBJECT_OPENERS.contains(&first)
             && !has_subject_evidence(&tokens[2], tokens.len(), second)
             && has_plausible_embedded_matrix_predicate(tokens, 3)
@@ -975,7 +1023,7 @@ fn has_plausible_embedded_matrix_predicate(tokens: &[QToken], start: usize) -> b
     false
 }
 
-fn has_subject_evidence(token: &QToken, token_count: usize, auxiliary: &str) -> bool {
+pub(crate) fn has_subject_evidence(token: &QToken, token_count: usize, auxiliary: &str) -> bool {
     if SUBJECT_STARTERS.contains(&token.value.as_str()) {
         return true;
     }
@@ -1000,7 +1048,7 @@ fn is_tag_question(body: &str, tokens: &[QToken]) -> bool {
     before_tag.trim_end().ends_with(',')
 }
 
-fn sentence_body(sentence: &str) -> &str {
+pub(crate) fn sentence_body(sentence: &str) -> &str {
     let mut body = sentence.trim();
     if let Some(last) = body.chars().last() {
         if matches!(last, '.' | '!' | '?') {
@@ -1010,7 +1058,7 @@ fn sentence_body(sentence: &str) -> &str {
     body
 }
 
-fn question_tokens(sentence: &str) -> Vec<QToken> {
+pub(crate) fn question_tokens(sentence: &str) -> Vec<QToken> {
     sentence
         .split_whitespace()
         .filter_map(|raw| {
@@ -1148,7 +1196,11 @@ fn is_nonterminal_period(idx: usize, text: &str) -> bool {
             .iter()
             .all(|p| p.chars().count() == 1 && p.chars().next().is_some_and(|c| c.is_alphabetic()))
     {
-        return !following_begins_question();
+        let following_word: String = text[following..]
+            .chars()
+            .take_while(|c| c.is_alphabetic())
+            .collect();
+        return following_word != "Do" && !following_begins_question();
     }
 
     false
@@ -1291,5 +1343,142 @@ mod tests {
             QuestionInference::apply("Who can attend gets priority.", false),
             "Who can attend gets priority."
         );
+    }
+
+    #[test]
+    fn bare_do_imperatives_stay_statements() {
+        let imperatives = [
+            "Do that.",
+            "Do this first.",
+            "Do the latest sync.",
+            "Do that for the WKO.",
+            "Do that thing where you help them define their boundaries.",
+            "Do that pass as a design engineer with a subagent for that bit.",
+            "Do the exact same thing for the highlights on slide number 2.",
+            "Do the work.",
+            "Do the same thing when they open the skills page.",
+            "Do both email accounts.",
+            "Do all that stuff.",
+            "Do all of it.",
+            "Do some deep research.",
+            "Do your homework.",
+            "Do our best.",
+            "Do Sam a favor.",
+            "Do not touch that.",
+            "Does it.",
+            "Did it.",
+            "Did that.",
+            "Did it yesterday.",
+            "Did it myself.",
+            "Did it last week.",
+            "Did it quickly.",
+            "Did that yesterday.",
+        ];
+        for imperative in imperatives {
+            assert_eq!(
+                QuestionInference::apply(imperative, false),
+                imperative,
+                "{imperative}"
+            );
+            assert!(!QuestionInference::is_question(imperative), "{imperative}");
+        }
+        assert_eq!(
+            QuestionInference::apply("Do the latest sync", true),
+            "Do the latest sync"
+        );
+        assert_eq!(
+            QuestionInference::apply("Are you in the U.S. Do the work.", false),
+            "Are you in the U.S.? Do the work."
+        );
+    }
+
+    #[test]
+    fn do_does_did_inverted_questions_remain_supported() {
+        let questions = [
+            ("Do I need to restart.", "Do I need to restart?"),
+            ("Do you want me to send it.", "Do you want me to send it?"),
+            ("Do we have time.", "Do we have time?"),
+            ("Do they support it.", "Do they support it?"),
+            ("Do you.", "Do you?"),
+            ("Does it work.", "Does it work?"),
+            ("Does that make sense.", "Does that make sense?"),
+            ("Does the build pass.", "Does the build pass?"),
+            ("Did it work.", "Did it work?"),
+            ("Did it actually work.", "Did it actually work?"),
+            ("Did it just crash.", "Did it just crash?"),
+            ("Did it already finish.", "Did it already finish?"),
+            ("Did that help.", "Did that help?"),
+            ("Did the build pass.", "Did the build pass?"),
+        ];
+        for (input, expected) in questions {
+            assert_eq!(QuestionInference::apply(input, false), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn non_restrictive_which_relative_fragments_stay_statements() {
+        let fragments = [
+            "Which could be a decent ticket.",
+            "Which might be a problem.",
+            "Which is proprietary to them.",
+            "Which is always much easier from the old side.",
+            "Which is essentially AI transformation.",
+            "Which is the right type of booking.",
+            "Which should be automated as a solution.",
+            "Which would become effective blog posts.",
+            "Which can happen as background tasks.",
+            "Which can happen as background tasks or intent related tasks.",
+            "Which is useful, especially for teams or individuals.",
+            "Which is a problem, or at least a risk.",
+            "Which doesn't make sense.",
+            "Which did the trick.",
+            "Which does the job.",
+            "Which does it automatically.",
+            "Which did it yesterday.",
+            "Which did it.",
+            "Which has it built in.",
+            "Which has you covered.",
+            "Which is you.",
+            "It allows organizations to produce their own intelligence. Which is proprietary to them.",
+        ];
+        for fragment in fragments {
+            assert_eq!(
+                QuestionInference::apply(fragment, false),
+                fragment,
+                "{fragment}"
+            );
+        }
+    }
+
+    #[test]
+    fn inverted_which_questions_remain_supported() {
+        let questions = [
+            ("Which is it.", "Which is it?"),
+            ("Which was it.", "Which was it?"),
+            ("Which isn't it.", "Which isn't it?"),
+            ("Which could it be.", "Which could it be?"),
+            (
+                "Which does it use by default, Wi-Fi or Bluetooth.",
+                "Which does it use by default, Wi-Fi or Bluetooth?",
+            ),
+            ("Which does it support.", "Which does it support?"),
+            ("Which did it break.", "Which did it break?"),
+            (
+                "Which is faster, the train or the bus.",
+                "Which is faster, the train or the bus?",
+            ),
+            ("Which do you prefer.", "Which do you prefer?"),
+            ("Which did you pick.", "Which did you pick?"),
+            ("Which should we use.", "Which should we use?"),
+            ("Which can they support.", "Which can they support?"),
+            ("Which are you using.", "Which are you using?"),
+            ("Which does he want.", "Which does he want?"),
+            ("Which am I missing.", "Which am I missing?"),
+            ("Which failed.", "Which failed?"),
+            ("Which build did fail.", "Which build did fail?"),
+        ];
+        for (input, expected) in questions {
+            assert_eq!(QuestionInference::apply(input, false), expected, "{input}");
+        }
     }
 }

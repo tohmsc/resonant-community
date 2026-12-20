@@ -961,6 +961,7 @@ mod tests {
             .insert_folder(&FolderRecord {
                 id: "f-vip".into(),
                 name: "VIP".into(),
+                emoji: None,
                 built_in: false,
                 created_at: "2026-12-01T00:00:00Z".into(),
             })
@@ -1123,6 +1124,7 @@ mod tests {
             .insert_folder(&FolderRecord {
                 id: "f-vip".into(),
                 name: "VIP".into(),
+                emoji: None,
                 built_in: false,
                 created_at: "2026-12-01T00:00:00Z".into(),
             })
@@ -1182,6 +1184,7 @@ mod tests {
             .insert_folder(&FolderRecord {
                 id: "f-other".into(),
                 name: "Other".into(),
+                emoji: None,
                 built_in: false,
                 created_at: "2026-12-01T00:00:00Z".into(),
             })
@@ -1342,6 +1345,7 @@ mod tests {
             .insert_folder(&FolderRecord {
                 id: "f-ops".into(),
                 name: "Ops".into(),
+                emoji: None,
                 built_in: false,
                 created_at: "2026-12-01T00:00:00Z".into(),
             })

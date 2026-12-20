@@ -66,9 +66,8 @@ final class MeetingTranscriptionEngine {
     /// Called when the engine detects a fatal audio failure it cannot recover from.
     var onFatalError: ((String) -> Void)?
 
-    /// Called when the system-audio silence watchdog trips — i.e. the mic has been active
-    /// for `systemSilenceTripSeconds` but the system channel has delivered zero level.
-    var onSystemAudioSilent: (() -> Void)?
+    /// Called when the system-audio silence watchdog trips or capture fails mid-session.
+    var onSystemAudioSilent: ((MeetingSystemAudioIssueReason) -> Void)?
 
     /// Called when system audio returns after a silence trip within the same session.
     var onSystemAudioRecovered: (() -> Void)?
@@ -324,22 +323,47 @@ final class MeetingTranscriptionEngine {
         let sys = captureMode == .onlineCall
             ? MeetingBackendFactory.make(backendKind, deepgramCredentialsProvider: deepgramCredentialsProvider)
             : nil
-        // Loads alongside the ASR backends; awaited just before its channel starts.
-        let nemotronLoad = Task { await Self.loadNemotronDiarizer() }
+        // In Room Mode with Offline VBx installed and an active stem recorder,
+        // live speaker labels come from Sortformer and post-meeting diarization is
+        // replaced by Offline VBx, so skip loading Nemotron (~190 MB RAM + inference).
+        let skipRoomNemotron = captureMode.usesRoomMicrophoneDiarization
+            && audioRecorder != nil
+            && MeetingOfflineDiarizer.isDownloaded()
+        let nemotronLoad: Task<MeetingNemotronDiarizer?, Never>? = skipRoomNemotron
+            ? nil
+            : Task { await Self.loadNemotronDiarizer() }
         micBackend = mic
         systemBackend = sys
         nemotronChannel = captureMode.usesRoomMicrophoneDiarization ? .mic : .system
-        try await mic.prepare { [weak self] status in
-            self?.log.info("Mic backend: \(status)")
+        let vadLoadTask = Task {
+            try await MeetingSharedModelStore.shared.acquireVadManager()
         }
-        if let sys {
-            try await sys.prepare { [weak self] status in
-                self?.log.info("System backend: \(status)")
+        let sharedVad: VadManager
+        do {
+            sharedVad = try await withTaskCancellationHandler {
+                try await mic.prepare { [weak self] status in
+                    self?.log.info("Mic backend: \(status)")
+                }
+                if let sys {
+                    try await sys.prepare { [weak self] status in
+                        self?.log.info("System backend: \(status)")
+                    }
+                }
+                try Task.checkCancellation()
+                let loaded = try await vadLoadTask.value
+                try Task.checkCancellation()
+                return loaded
+            } onCancel: {
+                vadLoadTask.cancel()
             }
+            heldSharedVad = true
+        } catch {
+            vadLoadTask.cancel()
+            if case .success = await vadLoadTask.result {
+                await MeetingSharedModelStore.shared.releaseVadManager()
+            }
+            throw error
         }
-
-        let sharedVad = try await MeetingSharedModelStore.shared.acquireVadManager()
-        heldSharedVad = true
         let micVad = sharedVad
         let sysVad: VadManager? = sys != nil ? sharedVad : nil
 
@@ -373,7 +397,6 @@ final class MeetingTranscriptionEngine {
                 micDiarizer = nil
                 roomDiarizer = nil
                 log.warning("Room speaker diarization unavailable: \(error.localizedDescription)")
-                onWarning?(MeetingSpeakerDiarizer.unavailableWarningMessage())
             }
         } else {
             micDiarizer = nil
@@ -503,8 +526,9 @@ final class MeetingTranscriptionEngine {
             processResolver = nil
             if let sys = systemBackend { await sys.tearDown() }
             systemBackend = nil
+            systemSilenceTracker.markTripped()
             onWarning?(error.localizedDescription)
-            onSystemAudioSilent?()
+            onSystemAudioSilent?(.captureFailed)
             return
         }
         guard !isTornDown, !Task.isCancelled, lifecycleGeneration == startGeneration else {
@@ -751,8 +775,9 @@ final class MeetingTranscriptionEngine {
     }
 
     private func adoptNemotronDiarizer(
-        from load: Task<MeetingNemotronDiarizer?, Never>
+        from load: Task<MeetingNemotronDiarizer?, Never>?
     ) async -> MeetingNemotronDiarizer? {
+        guard let load else { return nil }
         let diarizer = await load.value
         guard !isTornDown else {
             diarizer?.cleanup()
@@ -806,19 +831,24 @@ final class MeetingTranscriptionEngine {
 
     private func tickSystemSilenceWatchdog() {
         let receivedBuffers: Int
+        let hasNonZeroAudio: Bool
         if #available(macOS 14.2, *),
            let capture = systemCapture as? any MeetingSystemCaptureControlling {
             receivedBuffers = capture.receivedBufferCount
+            hasNonZeroAudio = capture.hasReceivedNonZeroAudio
         } else {
             receivedBuffers = 0
+            hasNonZeroAudio = false
         }
 
         switch systemSilenceTracker.tick(
             dt: 1.0,
             isPaused: isPaused,
+            isRestarting: isSystemCaptureRestarting,
             micLevel: micLevel,
             systemLevel: systemLevel,
-            receivedBufferCount: receivedBuffers
+            receivedBufferCount: receivedBuffers,
+            hasReceivedNonZeroAudio: hasNonZeroAudio
         ) {
         case .healthy:
             break
@@ -827,12 +857,15 @@ final class MeetingTranscriptionEngine {
             if #available(macOS 14.2, *) {
                 Task { @MainActor [weak self] in
                     guard let self, !self.isTornDown else { return }
-                    await self.restartSystemCapture(scope: self.resolveInitialCaptureScope())
+                    await self.restartSystemCapture(
+                        scope: self.resolveInitialCaptureScope(),
+                        isDeviceSwitch: false
+                    )
                 }
             }
         case .tripSilentSystem:
             log.warning("System audio silent past threshold with active mic — tripping watchdog")
-            onSystemAudioSilent?()
+            onSystemAudioSilent?(.noAudioDetected)
         case .recovered:
             log.info("System audio recovered after silence trip")
             onSystemAudioRecovered?()
@@ -866,9 +899,15 @@ final class MeetingTranscriptionEngine {
             return .bundleIDs(MeetingAudioProcessResolver.knownMeetingBundleIDs)
         }
 
-        let resolver = MeetingAudioProcessResolver()
-        resolver.start()
-        processResolver = resolver
+        let resolver: MeetingAudioProcessResolver
+        if let existing = processResolver {
+            resolver = existing
+        } else {
+            let created = MeetingAudioProcessResolver()
+            created.start()
+            processResolver = created
+            resolver = created
+        }
 
         let initialIDs = resolver.current.ids
         guard !initialIDs.isEmpty else {
@@ -999,7 +1038,10 @@ final class MeetingTranscriptionEngine {
     /// upgrades. Tears down the existing system capture and re-spawns against the
     /// requested scope without touching the mic, backend, or VAD.
     @available(macOS 14.2, *)
-    private func restartSystemCapture(scope: SystemAudioCapture.CaptureScope) async {
+    private func restartSystemCapture(
+        scope: SystemAudioCapture.CaptureScope,
+        isDeviceSwitch: Bool = true
+    ) async {
         guard !isTornDown, !isSystemCaptureRestarting, activeSystemRestartTask == nil else { return }
         guard systemBackend != nil, storedSystemVadProvider != nil else {
             log.debug("Scope restart ignored — no active system backend")
@@ -1014,7 +1056,8 @@ final class MeetingTranscriptionEngine {
             await self.performSystemCaptureRestart(
                 scope: scope,
                 generation: generation,
-                restartGeneration: restartGeneration
+                restartGeneration: restartGeneration,
+                isDeviceSwitch: isDeviceSwitch
             )
         }
         activeSystemRestartTask = task
@@ -1025,7 +1068,8 @@ final class MeetingTranscriptionEngine {
     private func performSystemCaptureRestart(
         scope: SystemAudioCapture.CaptureScope,
         generation: UInt64,
-        restartGeneration: UInt64
+        restartGeneration: UInt64,
+        isDeviceSwitch: Bool
     ) async {
         defer {
             isSystemCaptureRestarting = false
@@ -1086,8 +1130,9 @@ final class MeetingTranscriptionEngine {
             if !drain.allTasksExited {
                 lingeringSystemTranscriberTasks.append(oldSystemTranscriberTask)
                 log.error("Previous system transcriber task outlived restart drain; retaining ownership and refusing backend reuse until teardown")
+                systemSilenceTracker.markTripped()
                 onWarning?("System audio could not restart because the previous transcription task is still finishing.")
-                onSystemAudioSilent?()
+                onSystemAudioSilent?(.captureFailed)
                 return
             }
         } else {
@@ -1138,7 +1183,8 @@ final class MeetingTranscriptionEngine {
                 return
             }
             log.error("Scope restart failed: \(error.localizedDescription)")
-            onSystemAudioSilent?()
+            systemSilenceTracker.markTripped()
+            onSystemAudioSilent?(.captureFailed)
             return
         }
 
@@ -1205,7 +1251,7 @@ final class MeetingTranscriptionEngine {
             await systemTranscriber.run(eventStream: newStreams.systemAudio)
         }
 
-        systemSilenceTracker.resetForTapRestart()
+        systemSilenceTracker.resetForTapRestart(isDeviceSwitch: isDeviceSwitch)
 
         if newStreams.isDeviceScoped,
            let boundUID = newStreams.boundDeviceUID,
@@ -1419,7 +1465,6 @@ final class MeetingTranscriptionEngine {
             retriedMicWithSystemDefault = true
             storedInputDeviceUID = nil
             log.error("Mic \(reason, privacy: .public) on selected input — retrying with system default microphone")
-            onWarning?("Selected microphone is not delivering audio. Retrying with the system default microphone.")
         } else {
             log.error("Mic \(reason, privacy: .public) — attempting restart")
         }
@@ -1798,7 +1843,7 @@ final class MeetingTranscriptionEngine {
             let resolvedUID = fallback.resolvedDeviceUID ?? fallbackDevice.id
             storedInputDeviceUID = resolvedUID
             retriedMicWithSystemDefault = fallback.usesSystemDefault
-            onWarning?("Microphone unavailable. Using \(fallbackDevice.name). Your preference is saved.")
+            log.notice("Preferred microphone unavailable; switched to \(fallbackDevice.name, privacy: .private(mask: .hash))")
             onMicrophoneInputChanged?(resolvedUID, fallback.displayName, fallback.usesSystemDefault)
         }
     }

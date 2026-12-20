@@ -434,8 +434,8 @@ actor MemoryStore {
         let selfEmail = selfEmailProvider()
 
         let (didMutate, legacyExtractorVersion) = try db.inWriteTransaction { () -> (Bool, Int?) in
-            let mutated = try Self.upsertSourceUnlocked(payload, into: db)
-            if mutated {
+            let outcome = try Self.upsertSourceUnlocked(payload, into: db)
+            if outcome.mutated && outcome.identityAffected {
                 try MemoryIdentityResolver.materializeUnlocked(
                     into: db,
                     voiceprints: voiceprints,
@@ -444,7 +444,7 @@ actor MemoryStore {
                 )
             }
             let legacyVer = try Self.fenceLegacyExtractorStateIfNeededUnlocked(into: db)
-            return (mutated, legacyVer)
+            return (outcome.mutated, legacyVer)
         }
         if let legacyExtractorVersion {
             try fenceSidecarAsStaleForLegacySourcesIfNeeded(
@@ -546,7 +546,8 @@ actor MemoryStore {
         _ payloads: [MemoryIndexedSourcePayload],
         capturedAtSequence: UInt64? = nil,
         capturedAt: Date? = nil,
-        allowDuringRebuild: Bool = false
+        allowDuringRebuild: Bool = false,
+        deferIdentityMaterialization: Bool = false
     ) throws -> Int {
         guard !isSuspendedForWorkspaceClear else { return 0 }
         let currentControl = try requireControlStateForMutation()
@@ -571,18 +572,31 @@ actor MemoryStore {
 
         let (count, legacyExtractorVersion) = try db.inWriteTransaction { () -> (Int, Int?) in
             var updated = 0
+            var anyIdentityAffected = false
             for payload in eligible {
-                if try Self.upsertSourceUnlocked(payload, into: db) {
+                let outcome = try Self.upsertSourceUnlocked(payload, into: db)
+                if outcome.mutated {
                     updated += 1
+                    if outcome.identityAffected {
+                        anyIdentityAffected = true
+                    }
                 }
             }
-            if updated > 0 {
-                try MemoryIdentityResolver.materializeUnlocked(
-                    into: db,
-                    voiceprints: voiceprints,
-                    overrides: overrides,
-                    selfEmail: selfEmail
-                )
+            if anyIdentityAffected {
+                if deferIdentityMaterialization {
+                    try db.writeMetaValue("1", forKey: "identity_refresh_required")
+                    let currentState = try db.readMetaValue(forKey: "state")
+                    if currentState == nil || currentState == MemoryIndexState.ready.rawValue {
+                        try db.writeMetaValue(MemoryIndexState.stale.rawValue, forKey: "state")
+                    }
+                } else {
+                    try MemoryIdentityResolver.materializeUnlocked(
+                        into: db,
+                        voiceprints: voiceprints,
+                        overrides: overrides,
+                        selfEmail: selfEmail
+                    )
+                }
             }
             let legacyVer = try Self.fenceLegacyExtractorStateIfNeededUnlocked(into: db)
             return (updated, legacyVer)
@@ -1967,7 +1981,7 @@ actor MemoryStore {
     private static func upsertSourceUnlocked(
         _ payload: MemoryIndexedSourcePayload,
         into db: MemorySQLiteDatabase
-    ) throws -> Bool {
+    ) throws -> (mutated: Bool, identityAffected: Bool) {
         let existing = try db.querySingle(
             "SELECT revision_hash, extractor_version FROM sources WHERE source_type = ? AND source_id = ?;",
             bindings: [.text(payload.sourceType.rawValue), .text(payload.sourceID)]
@@ -1981,14 +1995,29 @@ actor MemoryStore {
         if let existing,
            existing.0 == payload.revisionHash,
            existing.1 == payload.extractorVersion {
-            return false
+            return (false, false)
         }
 
+        let existingHadIdentityRows: Bool
         if existing != nil {
+            let hadMention = (try db.querySingle(
+                "SELECT EXISTS(SELECT 1 FROM source_mentions WHERE source_type = ? AND source_id = ? LIMIT 1);",
+                bindings: [.text(payload.sourceType.rawValue), .text(payload.sourceID)]
+            ) { MemorySQLiteDatabase.columnInt64($0, 0) != 0 && MemorySQLiteDatabase.columnInt64($0, 0) != nil }) == true
+            if hadMention {
+                existingHadIdentityRows = true
+            } else {
+                existingHadIdentityRows = (try db.querySingle(
+                    "SELECT EXISTS(SELECT 1 FROM claim_observations WHERE source_type = ? AND source_id = ? LIMIT 1);",
+                    bindings: [.text(payload.sourceType.rawValue), .text(payload.sourceID)]
+                ) { MemorySQLiteDatabase.columnInt64($0, 0) != 0 && MemorySQLiteDatabase.columnInt64($0, 0) != nil }) == true
+            }
             try db.execute(
                 "DELETE FROM sources WHERE source_type = ? AND source_id = ?;",
                 bindings: [.text(payload.sourceType.rawValue), .text(payload.sourceID)]
             )
+        } else {
+            existingHadIdentityRows = false
         }
 
         try db.execute(
@@ -2101,7 +2130,8 @@ actor MemoryStore {
             )
         }
 
-        return true
+        let identityAffected = existingHadIdentityRows || !payload.mentions.isEmpty || !payload.claims.isEmpty
+        return (true, identityAffected)
     }
 
     private static func isoString(_ date: Date) -> String {

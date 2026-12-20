@@ -656,7 +656,7 @@ enum ExpressionType: Sendable {
 
 // MARK: - Feed
 
-enum FeedItemKind: String, Codable {
+enum FeedItemKind: String, Codable, Sendable {
     case dictation
     case command
     case memo
@@ -665,7 +665,7 @@ enum FeedItemKind: String, Codable {
     case meeting
 }
 
-struct FeedItem: Identifiable {
+struct FeedItem: Identifiable, Sendable {
     let id: UUID
     let kind: FeedItemKind
     let text: String

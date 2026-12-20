@@ -7,6 +7,7 @@ import {
   type PersonalizationStatus,
 } from "../bridge";
 import { Icons } from "../components/Icons";
+import { ResetLearned } from "../components/ResetLearned";
 import { SettingsHead } from "./Settings";
 import "../screens.css";
 import { SettingsSection } from "../components/SettingsLayout";
@@ -135,15 +136,6 @@ function TurnedOff({
   );
 }
 
-function TrashGlyph() {
-  return (
-    <svg className="ico" viewBox="0 0 16 16" width={14} height={14} fill="none" stroke="currentColor"
-      strokeWidth={1.4} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M2.8 4.5h10.4M6 4.5V3a.8.8 0 0 1 .8-.8h2.4a.8.8 0 0 1 .8.8v1.5M4.5 4.5l.6 8.3a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.3" />
-    </svg>
-  );
-}
-
 /** Settings › Vocabulary. */
 export function VocabularyScreen({
   onBack,
@@ -170,18 +162,22 @@ export function VocabularyScreen({
   const [error, setError] = useState<string | null>(null);
   const [settingsError, setSettingsError] = useState(false);
   const persRequestSeqRef = useRef(0);
+  const resettingRef = useRef(false);
+  const pendingToggleCountRef = useRef(0);
+  const persMutationChainRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingRowKeysRef = useRef<Set<string>>(new Set());
 
   const load = useCallback(() => {
-    const seq = ++persRequestSeqRef.current;
+    const seq = pendingToggleCountRef.current === 0 && !resettingRef.current ? ++persRequestSeqRef.current : -1;
     return Promise.all([call("dictionary.list"), call("personalization.status")])
       .then(([list, personalization]) => {
         setEntries(list);
-        if (seq !== persRequestSeqRef.current) return;
+        if (seq !== persRequestSeqRef.current || pendingToggleCountRef.current > 0 || resettingRef.current) return;
         setPers(personalization);
         setError(null);
       })
       .catch((e) => {
-        if (seq !== persRequestSeqRef.current) return;
+        if (seq !== persRequestSeqRef.current || pendingToggleCountRef.current > 0 || resettingRef.current) return;
         setError(errorText(e));
       });
   }, []);
@@ -261,39 +257,55 @@ export function VocabularyScreen({
   };
 
   const runPersonalizationToggle = async (
+    key: string,
     id: string,
     setPendingIds: Dispatch<SetStateAction<Set<string>>>,
     request: () => Promise<PersonalizationStatus>,
     onApplied?: () => void,
-  ) => {
-    const seq = ++persRequestSeqRef.current;
+  ): Promise<void> => {
+    if (resettingRef.current || pendingRowKeysRef.current.has(key)) return;
+    const startingFreshBatch = pendingToggleCountRef.current === 0;
+    pendingRowKeysRef.current.add(key);
+    pendingToggleCountRef.current += 1;
     setPendingIds((prev) => {
       const next = new Set(prev);
       next.add(id);
       return next;
     });
-    setError(null);
-    try {
-      const next = await request();
-      if (seq !== persRequestSeqRef.current) return;
-      setPers(next);
-      onApplied?.();
-    } catch (err) {
-      if (seq === persRequestSeqRef.current) {
-        setError(errorText(err));
-      }
-    } finally {
-      setPendingIds((prev) => {
-        if (!prev.has(id)) return prev;
-        const next = new Set(prev);
-        next.delete(id);
-        return next;
-      });
+    if (startingFreshBatch) {
+      setError(null);
     }
+    const run = async () => {
+      const seq = ++persRequestSeqRef.current;
+      try {
+        const next = await request();
+        if (seq === persRequestSeqRef.current) {
+          setPers(next);
+          onApplied?.();
+        }
+      } catch (err) {
+        if (seq === persRequestSeqRef.current) {
+          setError(errorText(err));
+        }
+      } finally {
+        pendingRowKeysRef.current.delete(key);
+        pendingToggleCountRef.current = Math.max(0, pendingToggleCountRef.current - 1);
+        setPendingIds((prev) => {
+          if (!prev.has(id)) return prev;
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
+      }
+    };
+    const chained = persMutationChainRef.current.then(run, run);
+    persMutationChainRef.current = chained;
+    await chained;
   };
 
   const handleToggleLearned = (id: string, isSuppressed: boolean) =>
     runPersonalizationToggle(
+      `entity:${id}`,
       id,
       setTogglingLearnedIds,
       () =>
@@ -307,6 +319,7 @@ export function VocabularyScreen({
 
   const handleToggleFormatRule = (id: string, isSuppressed: boolean) =>
     runPersonalizationToggle(
+      `rule:${id}`,
       id,
       setTogglingRuleIds,
       () =>
@@ -316,6 +329,47 @@ export function VocabularyScreen({
         }),
       isSuppressed ? () => setShowTurnedOffRules(true) : undefined,
     );
+
+  const handleReset = async () => {
+    if (resettingRef.current || pendingToggleCountRef.current > 0) return;
+    resettingRef.current = true;
+    const seq = ++persRequestSeqRef.current;
+    setTogglingLearnedIds((prev) => new Set(prev).add("reset"));
+    setError(null);
+    let resetFailed = false;
+    try {
+      const next = await call("personalization.reset");
+      if (seq === persRequestSeqRef.current) {
+        setPers(next);
+      }
+    } catch (err) {
+      resetFailed = true;
+      if (seq === persRequestSeqRef.current) {
+        setError(errorText(err));
+      }
+    }
+    try {
+      const refreshed = await call("personalization.status");
+      if (seq === persRequestSeqRef.current) {
+        setPers(refreshed);
+      }
+    } catch (refreshErr) {
+      if (!resetFailed && seq === persRequestSeqRef.current) {
+        setError(errorText(refreshErr));
+      }
+    } finally {
+      resettingRef.current = false;
+      setTogglingLearnedIds((prev) => {
+        if (!prev.has("reset")) return prev;
+        const next = new Set(prev);
+        next.delete("reset");
+        return next;
+      });
+    }
+  };
+
+  const isResetting = togglingLearnedIds.has("reset");
+  const hasPendingPersonalizationMutation = togglingLearnedIds.size > 0 || togglingRuleIds.size > 0;
 
   const filtered = useMemo(() => {
     const list = entries ?? [];
@@ -357,6 +411,14 @@ export function VocabularyScreen({
   const totalCount = entries?.length ?? 0;
   const learnedTermsTotal = pers?.entities.length ?? 0;
   const learnedRulesTotal = pers?.formatPreferences.length ?? 0;
+  // Correction events and style profiles live in personalization too, and reset clears them.
+  const hasLearned =
+    learnedTermsTotal
+    + learnedRulesTotal
+    + (pers?.eligibleHabitsCount ?? 0)
+    + (pers?.correctionEventsCount ?? 0)
+    + (pers?.styles.length ?? 0)
+    > 0;
   const q = query.trim();
   const showFilter = Boolean(q) || totalCount + learnedTermsTotal + learnedRulesTotal > FILTER_THRESHOLD;
   const wordsLabel = (n: number) => `${n} ${n === 1 ? "word" : "words"}`;
@@ -461,7 +523,7 @@ export function VocabularyScreen({
                       aria-label={`Remove ${entry.written}`}
                       title={`Remove ${entry.written}`}
                     >
-                      <TrashGlyph />
+                      <Icons.trash />
                     </button>
                   </div>
                 );
@@ -493,8 +555,11 @@ export function VocabularyScreen({
           )}
 
           {pers === null && !error && <p className="vocab-empty">Loading…</p>}
-          {pers !== null && learnedTermsTotal + learnedRulesTotal === 0 && (
+          {pers !== null && !hasLearned && (
             <p className="vocab-empty">Nothing learned yet.</p>
+          )}
+          {pers !== null && learnedTermsTotal + learnedRulesTotal === 0 && hasLearned && (
+            <p className="vocab-empty">No learned words or formatting rules yet. Saved edit history can still be cleared below.</p>
           )}
 
           {learnedTermsTotal > 0 && (
@@ -519,7 +584,7 @@ export function VocabularyScreen({
                       <button
                         type="button"
                         className="btn g sm"
-                        disabled={togglingLearnedIds.has(ent.id)}
+                        disabled={isResetting || togglingLearnedIds.has(ent.id)}
                         onClick={() => handleToggleLearned(ent.id, true)}
                       >
                         Turn off
@@ -539,7 +604,7 @@ export function VocabularyScreen({
                       <button
                         type="button"
                         className="btn s sm"
-                        disabled={togglingLearnedIds.has(ent.id)}
+                        disabled={isResetting || togglingLearnedIds.has(ent.id)}
                         onClick={() => handleToggleLearned(ent.id, false)}
                       >
                         Restore
@@ -572,7 +637,7 @@ export function VocabularyScreen({
                       <button
                         type="button"
                         className="btn g sm"
-                        disabled={togglingRuleIds.has(fp.id)}
+                        disabled={isResetting || togglingRuleIds.has(fp.id)}
                         onClick={() => handleToggleFormatRule(fp.id, true)}
                       >
                         Turn off
@@ -596,7 +661,7 @@ export function VocabularyScreen({
                       <button
                         type="button"
                         className="btn s sm"
-                        disabled={togglingRuleIds.has(fp.id)}
+                        disabled={isResetting || togglingRuleIds.has(fp.id)}
                         onClick={() => handleToggleFormatRule(fp.id, false)}
                       >
                         Restore
@@ -607,6 +672,8 @@ export function VocabularyScreen({
               </TurnedOff>
             </div>
           )}
+
+          {hasLearned && <ResetLearned onReset={handleReset} disabled={hasPendingPersonalizationMutation} />}
         </SettingsSection>
       </div>
     </section>

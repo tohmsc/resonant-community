@@ -275,38 +275,70 @@ struct InsightsMetricsSnapshot: Equatable, Sendable {
 
         // Last 7 days daily talking activity (always shows the trailing 7 days for trend context).
         let startOfToday = calendar.startOfDay(for: now)
-        let dayFormatter = DateFormatter()
-        dayFormatter.calendar = calendar
-        dayFormatter.dateFormat = "EEE"
 
-        var dailyPoints: [DailyActivity] = []
-        dailyPoints.reserveCapacity(7)
+        struct MutableDayBucket {
+            let dayStart: Date
+            let dayEnd: Date
+            let label: String
+            var speakingSeconds: TimeInterval = 0
+            var words: Int = 0
+            var dictations: Int = 0
+            var meetings: Int = 0
+        }
+
+        var dailyBuckets: [MutableDayBucket] = []
+        dailyBuckets.reserveCapacity(7)
         for dayOffset in stride(from: -6, through: 0, by: 1) {
             guard let dayStart = calendar.date(byAdding: .day, value: dayOffset, to: startOfToday),
                   let dayEnd = calendar.date(byAdding: .day, value: 1, to: dayStart) else {
                 continue
             }
-
-            let dayDictations = dictations.filter { $0.date >= dayStart && $0.date < dayEnd }
-            let dayMemos = memos.filter { $0.date >= dayStart && $0.date < dayEnd }
-            let dayMeetings = meetings.filter { !$0.isActive && $0.startedAt >= dayStart && $0.startedAt < dayEnd }
-
-            let daySpeakingSeconds =
-                dayDictations.reduce(0.0) { $0 + max(0, $1.duration) }
-                + dayMemos.reduce(0.0) { $0 + max(0, $1.duration) }
-            let dayWords =
-                dayDictations.reduce(0) { $0 + max(0, $1.wordCount) }
-                + dayMemos.reduce(0) { $0 + max(0, $1.wordCount) }
-
-            dailyPoints.append(DailyActivity(
-                id: dayStart,
-                day: dayStart,
-                label: dayFormatter.string(from: dayStart),
-                speakingSeconds: daySpeakingSeconds,
-                words: dayWords,
-                dictations: dayDictations.count,
-                meetings: dayMeetings.count
+            dailyBuckets.append(MutableDayBucket(
+                dayStart: dayStart,
+                dayEnd: dayEnd,
+                label: Self.dayLabel(for: dayStart, calendar: calendar)
             ))
+        }
+
+        if let windowStart = dailyBuckets.first?.dayStart,
+           let windowEnd = dailyBuckets.last?.dayEnd {
+            func bucketIndex(for date: Date) -> Int? {
+                guard date >= windowStart, date < windowEnd else { return nil }
+                for index in dailyBuckets.indices {
+                    if date >= dailyBuckets[index].dayStart && date < dailyBuckets[index].dayEnd {
+                        return index
+                    }
+                }
+                return nil
+            }
+
+            for entry in dictations {
+                guard let idx = bucketIndex(for: entry.date) else { continue }
+                dailyBuckets[idx].speakingSeconds += max(0, entry.duration)
+                dailyBuckets[idx].words += max(0, entry.wordCount)
+                dailyBuckets[idx].dictations += 1
+            }
+            for entry in memos {
+                guard let idx = bucketIndex(for: entry.date) else { continue }
+                dailyBuckets[idx].speakingSeconds += max(0, entry.duration)
+                dailyBuckets[idx].words += max(0, entry.wordCount)
+            }
+            for entry in meetings where !entry.isActive {
+                guard let idx = bucketIndex(for: entry.startedAt) else { continue }
+                dailyBuckets[idx].meetings += 1
+            }
+        }
+
+        let dailyPoints: [DailyActivity] = dailyBuckets.map { bucket in
+            DailyActivity(
+                id: bucket.dayStart,
+                day: bucket.dayStart,
+                label: bucket.label,
+                speakingSeconds: bucket.speakingSeconds,
+                words: bucket.words,
+                dictations: bucket.dictations,
+                meetings: bucket.meetings
+            )
         }
 
         return InsightsMetricsSnapshot(
@@ -326,6 +358,29 @@ struct InsightsMetricsSnapshot: Equatable, Sendable {
             meetingApps: meetingApps,
             dailyActivity: dailyPoints
         )
+    }
+
+    private static let dayFormatterLock = NSLock()
+    private nonisolated(unsafe) static var cachedDayFormatters: [String: DateFormatter] = [:]
+
+    private static func dayLabel(for date: Date, calendar: Calendar) -> String {
+        let key = "\(calendar.identifier)|\(calendar.timeZone.identifier)|\(calendar.locale?.identifier ?? "")"
+        return dayFormatterLock.withLock {
+            let formatter: DateFormatter
+            if let existing = cachedDayFormatters[key] {
+                formatter = existing
+            } else {
+                let created = DateFormatter()
+                created.calendar = calendar
+                created.dateFormat = "EEE"
+                if cachedDayFormatters.count >= 8 {
+                    cachedDayFormatters.removeAll()
+                }
+                cachedDayFormatters[key] = created
+                formatter = created
+            }
+            return formatter.string(from: date)
+        }
     }
 
     static func formatDuration(_ seconds: TimeInterval) -> String {

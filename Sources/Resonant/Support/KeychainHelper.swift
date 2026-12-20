@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Security
 
 struct KeychainAuthSession: Codable, Equatable {
@@ -13,10 +14,35 @@ struct KeychainAuthSession: Codable, Equatable {
 
 enum KeychainHelper {
 
+    enum ReadResult: Equatable, Sendable {
+        case found(String)
+        case notFound
+        case error(OSStatus)
+    }
+
+    private enum DataReadResult {
+        case found(Data)
+        case notFound
+        case error(OSStatus)
+    }
+
     private static let authSessionKey = "authSession"
+    private static let readCache = OSAllocatedUnfairLock<[String: Data?]>(initialState: [:])
 
     private static var service: String {
         AppRuntime.keychainServiceName
+    }
+
+    private static var isRunningUnderTests: Bool {
+        let info = ProcessInfo.processInfo
+        return info.environment["XCTestConfigurationFilePath"] != nil
+            || info.environment["XCTestSessionIdentifier"] != nil
+            || NSClassFromString("XCTestCase") != nil
+            || info.processName == "swiftpm-testing-helper"
+    }
+
+    private static func cacheKey(for key: String) -> String {
+        "\(service)|\(key)"
     }
 
     @discardableResult
@@ -46,11 +72,17 @@ enum KeychainHelper {
             kSecAttrAccount as String: key,
         ]
 
+        let cacheEntryKey = cacheKey(for: key)
+        if isRunningUnderTests {
+            readCache.withLock { $0[cacheEntryKey] = data }
+            return true
+        }
         let updateStatus = SecItemUpdate(
             query as CFDictionary,
             [kSecValueData as String: data] as CFDictionary
         )
         if updateStatus == errSecSuccess {
+            readCache.withLock { $0[cacheEntryKey] = data }
             return true
         }
         guard updateStatus == errSecItemNotFound else {
@@ -59,20 +91,45 @@ enum KeychainHelper {
 
         var add = query
         add[kSecValueData as String] = data
-        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+        let added = SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+        if added {
+            readCache.withLock { $0[cacheEntryKey] = data }
+        }
+        return added
     }
 
     static func read(key: String) -> String? {
-        guard let data = readData(key: key) else { return nil }
-        return String(data: data, encoding: .utf8)
+        guard case .found(let value) = readResult(key: key) else { return nil }
+        return value
+    }
+
+    static func readResult(key: String) -> ReadResult {
+        switch readDataResult(key: key) {
+        case .found(let data):
+            guard let value = String(data: data, encoding: .utf8) else {
+                return .error(errSecDecode)
+            }
+            return .found(value)
+        case .notFound:
+            return .notFound
+        case .error(let status):
+            return .error(status)
+        }
     }
 
     static func readAuthSession() -> KeychainAuthSession? {
-        guard let data = readData(key: authSessionKey) else { return nil }
+        guard case .found(let data) = readDataResult(key: authSessionKey) else { return nil }
         return try? JSONDecoder().decode(KeychainAuthSession.self, from: data)
     }
 
-    private static func readData(key: String) -> Data? {
+    private static func readDataResult(key: String) -> DataReadResult {
+        let cacheEntryKey = cacheKey(for: key)
+        if let cached = readCache.withLock({ $0[cacheEntryKey] }) {
+            return cached.map(DataReadResult.found) ?? .notFound
+        }
+        if isRunningUnderTests {
+            return .notFound
+        }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -82,16 +139,26 @@ enum KeychainHelper {
         ]
 
         var result: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data else {
-            return nil
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecSuccess, let data = result as? Data {
+            readCache.withLock { $0[cacheEntryKey] = data }
+            return .found(data)
         }
-
-        return data
+        if status == errSecItemNotFound {
+            // Only cache confirmed absence; transient failures (e.g. locked Keychain) must retry.
+            readCache.withLock { $0[cacheEntryKey] = .some(nil) }
+            return .notFound
+        }
+        return .error(status == errSecSuccess ? errSecDecode : status)
     }
 
     @discardableResult
     static func delete(key: String) -> Bool {
+        let cacheEntryKey = cacheKey(for: key)
+        if isRunningUnderTests {
+            readCache.withLock { $0[cacheEntryKey] = .some(nil) }
+            return true
+        }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -99,6 +166,14 @@ enum KeychainHelper {
         ]
 
         let status = SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
+        let succeeded = status == errSecSuccess || status == errSecItemNotFound
+        readCache.withLock {
+            if succeeded {
+                $0[cacheEntryKey] = .some(nil)
+            } else {
+                $0.removeValue(forKey: cacheEntryKey)
+            }
+        }
+        return succeeded
     }
 }

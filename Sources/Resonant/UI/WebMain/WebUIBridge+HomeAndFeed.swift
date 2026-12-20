@@ -208,12 +208,10 @@ extension WebUIBridge {
             return OK(ok: NSWorkspace.shared.open(AppRuntime.communityURL))
         case .appReady:
             isWebReady = true
+            deliverSurfaceVisibility(lifecycle.isVisible)
             onReady?()
             syncAudioFacts()
-            if let route = pendingNavigation {
-                pendingNavigation = nil
-                push("nav.open", payload: route)
-            }
+            flushPendingNavigation()
             return OK(ok: true)
         case .appUpdateState:
             return appUpdateState(appState: appState)
@@ -276,14 +274,20 @@ extension WebUIBridge {
     /// command, so folders, people, and the Meetings/Memos/Commands filters
     /// reach your full history even after hundreds of newer dictations.
     static func items(from feed: [FeedItem], limit: Int = 120) -> [Item] {
-        mapped(feed).enumerated()
-            .filter {
-                $0.offset < limit
-                    || $0.element.kind == "meeting"
-                    || $0.element.kind == "memo"
-                    || $0.element.kind == "command"
+        var prefiltered: [FeedItem] = []
+        prefiltered.reserveCapacity(min(feed.count, max(0, limit)))
+        var visibleIndex = 0
+        for item in feed {
+            if item.kind == .achievement || item.kind == .journal { continue }
+            if visibleIndex < limit
+                || item.kind == .meeting
+                || item.kind == .memo
+                || item.kind == .command {
+                prefiltered.append(item)
             }
-            .map { $0.element }
+            visibleIndex += 1
+        }
+        return mapped(prefiltered)
     }
 
     private static func mapped(_ feed: [FeedItem]) -> [Item] {
@@ -936,10 +940,13 @@ extension WebUIBridge {
     private func nativeIcons(for bundleIds: [String]) -> [String: String] {
         var out: [String: String] = [:]
         for id in bundleIds {
-            if iconCache[id] == nil {
-                iconCache[id] = Self.iconDataURL(bundleId: id)
+            if !Self.sharedIconCache.keys.contains(id) {
+                if Self.sharedIconCache.count >= 256 {
+                    Self.sharedIconCache.removeAll(keepingCapacity: true)
+                }
+                Self.sharedIconCache.updateValue(Self.iconDataURL(bundleId: id), forKey: id)
             }
-            if let url = iconCache[id] ?? nil { out[id] = url }
+            if let url = Self.sharedIconCache[id] ?? nil { out[id] = url }
         }
         return out
     }

@@ -8,12 +8,16 @@ import Foundation
 enum CurrencyStyler {
 
     static func style(_ input: String) -> String {
-        guard !input.isEmpty else { return input }
+        guard !input.isEmpty, ITNProcessor.hasDecimalDigit(input) else { return input }
 
         var text = input
-        text = attachingDollarSymbol(in: text)
-        text = mergingTrailingCents(in: text)
-        text = groupingSymbolAmounts(in: text)
+        if input.range(of: "dollar", options: .caseInsensitive) != nil {
+            text = attachingDollarSymbol(in: text)
+        }
+        if text.contains("$") || text.contains("€") {
+            text = mergingTrailingCents(in: text)
+            text = groupingSymbolAmounts(in: text)
+        }
         return text
     }
 

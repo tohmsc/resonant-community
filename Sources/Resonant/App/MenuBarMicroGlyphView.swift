@@ -65,6 +65,9 @@ final class MenuBarMicroGlyphView: NSView {
     private var isLocked = false
     private var timer: Timer?
     private var startTime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    private var cachedReduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    private var cachedInkCGColor: CGColor = NSColor.labelColor.cgColor
+    private var accessibilityObserver: NSObjectProtocol?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -92,9 +95,7 @@ final class MenuBarMicroGlyphView: NSView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let hoverTrackingArea {
-            removeTrackingArea(hoverTrackingArea)
-        }
+        guard hoverTrackingArea == nil else { return }
         let area = NSTrackingArea(
             rect: .zero,
             options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
@@ -124,6 +125,7 @@ final class MenuBarMicroGlyphView: NSView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        refreshCachedInkColor()
         renderFrame(at: ProcessInfo.processInfo.systemUptime)
     }
 
@@ -141,6 +143,9 @@ final class MenuBarMicroGlyphView: NSView {
         self.phase = phase
         self.isLocked = locked
         self.startTime = ProcessInfo.processInfo.systemUptime
+        refreshCachedReduceMotion()
+        refreshCachedInkColor()
+        installAccessibilityObserverIfNeeded()
 
         updateContentsScale()
         renderFrame(at: startTime)
@@ -159,6 +164,35 @@ final class MenuBarMicroGlyphView: NSView {
         timer?.invalidate()
         timer = nil
         levelProvider = nil
+        if let accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
+            self.accessibilityObserver = nil
+        }
+    }
+
+    private func installAccessibilityObserverIfNeeded() {
+        guard accessibilityObserver == nil else { return }
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshCachedReduceMotion()
+            }
+        }
+    }
+
+    private func refreshCachedReduceMotion() {
+        cachedReduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    private func refreshCachedInkColor() {
+        var resolved = NSColor.labelColor.cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            resolved = NSColor.labelColor.cgColor
+        }
+        cachedInkCGColor = resolved
     }
 
     private func syncTimerForCurrentPhase() {
@@ -168,9 +202,9 @@ final class MenuBarMicroGlyphView: NSView {
             return
         }
         guard timer == nil else { return }
-        let interval = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.125 : (1.0 / 30.0)
+        let interval = cachedReduceMotion ? 0.125 : (1.0 / 30.0)
         let newTimer = Timer(timeInterval: interval, repeats: true) { [weak self] firedTimer in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else {
                     firedTimer.invalidate()
                     return
@@ -240,14 +274,10 @@ final class MenuBarMicroGlyphView: NSView {
 
     private func renderFrame(at now: TimeInterval) {
         let elapsed = max(0, now - startTime)
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let reduceMotion = cachedReduceMotion
         let rawLevel = Double(min(max(levelProvider?() ?? 0, 0), 1))
         let level = (phase == .listening || phase == .memo || phase == .command) ? rawLevel : 0
-
-        var inkCGColor = NSColor.labelColor.cgColor
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            inkCGColor = NSColor.labelColor.cgColor
-        }
+        let inkCGColor = cachedInkCGColor
 
         let commandColor = NSColor(srgbRed: 0.96, green: 0.62, blue: 0.04, alpha: 1).cgColor
         let memoColor = NSColor(srgbRed: 0.98, green: 0.44, blue: 0.42, alpha: 1).cgColor

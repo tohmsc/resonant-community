@@ -7,7 +7,7 @@
 //!    over the last 25s of `MeetingUtterance`s.
 //! 4. Calendar disambiguation, call-identity tracking, and back-to-back handoff gating.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -191,14 +191,8 @@ pub fn decide_windows_meeting_entry(
     }
 
     if is_likely_lobby_title(input.window_title) {
-        return if !input.auto_start_enabled
-            && input.join_prompt_enabled
-            && !input.already_prompted
-        {
-            WindowsMeetingEntryAction::ShowJoinPrompt
-        } else {
-            WindowsMeetingEntryAction::None
-        };
+        // Pre-join lobbies wait silently rather than sending an unsolicited join prompt toast.
+        return WindowsMeetingEntryAction::None;
     }
 
     if input.auto_start_enabled {
@@ -401,8 +395,165 @@ fn provider_terms(app_name: &str) -> &'static [&'static str] {
     }
 }
 
+fn is_clock_timer_token(token: &str) -> bool {
+    let trimmed = token.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != ':');
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    match parts.as_slice() {
+        [first, second] => {
+            (1..=2).contains(&first.len())
+                && first.chars().all(|c| c.is_ascii_digit())
+                && second.len() == 2
+                && second.chars().all(|c| c.is_ascii_digit())
+        }
+        [hours, mins, secs] => {
+            (1..=2).contains(&hours.len())
+                && hours.chars().all(|c| c.is_ascii_digit())
+                && mins.len() == 2
+                && mins.chars().all(|c| c.is_ascii_digit())
+                && secs.len() == 2
+                && secs.chars().all(|c| c.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
+fn is_volatile_bracket_segment(inner: &str) -> bool {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if is_clock_timer_token(trimmed) {
+        return true;
+    }
+    let words: Vec<String> = normalize_text(trimmed)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    match words.as_slice() {
+        [single] => matches!(single.as_str(), "recording" | "live" | "muted"),
+        [count, noun] if count.chars().all(|c| c.is_ascii_digit()) => matches!(
+            noun.as_str(),
+            "participant" | "participants" | "person" | "people" | "attendee" | "attendees"
+        ),
+        [a, b] if a == "in" && b == "call" => true,
+        _ => false,
+    }
+}
+
+fn strip_volatile_bracketed_segments(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut idx = 0;
+    while idx < chars.len() {
+        let close = match chars[idx] {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            _ => None,
+        };
+        if let Some(close_ch) = close {
+            if let Some(rel_end) = chars[idx + 1..].iter().position(|&c| c == close_ch) {
+                let end = idx + 1 + rel_end;
+                let inner: String = chars[idx + 1..end].iter().collect();
+                if is_volatile_bracket_segment(&inner) {
+                    out.push(' ');
+                    idx = end + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[idx]);
+        idx += 1;
+    }
+    out
+}
+
+fn is_duration_unit_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    let Some(unit) = lower.chars().last() else {
+        return false;
+    };
+    if !matches!(unit, 'h' | 'm' | 's') {
+        return false;
+    }
+    let digits = &lower[..lower.len() - 1];
+    !digits.is_empty() && digits.len() <= 3 && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Strips ticking call timers, unread badge counts, and live participant counters from window titles
+/// so per-second UI updates stay collapsed onto a single call identity.
+pub fn normalize_window_title_for_identity(raw_title: &str) -> String {
+    let unbracketed = strip_volatile_bracketed_segments(raw_title);
+    let raw_tokens: Vec<&str> = unbracketed.split_whitespace().collect();
+    let mut kept_tokens: Vec<&str> = Vec::with_capacity(raw_tokens.len());
+
+    let mut idx = 0;
+    while idx < raw_tokens.len() {
+        let tok = raw_tokens[idx];
+        let cleaned = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != ':');
+        if cleaned.is_empty() {
+            idx += 1;
+            continue;
+        }
+        if is_clock_timer_token(cleaned) {
+            idx += 1;
+            continue;
+        }
+        // Strip consecutive duration counter runs like `1h 05m 12s` or `4m 12s`.
+        if is_duration_unit_token(cleaned) {
+            let mut end = idx + 1;
+            while end < raw_tokens.len() {
+                let next_cleaned =
+                    raw_tokens[end].trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != ':');
+                if is_duration_unit_token(next_cleaned) {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            if end - idx >= 2
+                || (idx + 1 == raw_tokens.len() && !kept_tokens.is_empty())
+                    && matches!(
+                        cleaned.chars().last().map(|c| c.to_ascii_lowercase()),
+                        Some('s' | 'm')
+                    )
+            {
+                idx = end;
+                continue;
+            }
+        }
+        // Strip `<count> participants/people/attendees` tokens.
+        if cleaned.chars().all(|c| c.is_ascii_digit()) && idx + 1 < raw_tokens.len() {
+            let next_norm = normalize_text(raw_tokens[idx + 1]);
+            if matches!(
+                next_norm.as_str(),
+                "participant"
+                    | "participants"
+                    | "person"
+                    | "people"
+                    | "attendee"
+                    | "attendees"
+            ) {
+                idx += 2;
+                continue;
+            }
+        }
+        if matches!(cleaned.to_ascii_lowercase().as_str(), "recording") && idx + 1 == raw_tokens.len()
+        {
+            idx += 1;
+            continue;
+        }
+        kept_tokens.push(tok);
+        idx += 1;
+    }
+
+    normalize_text(&kept_tokens.join(" "))
+}
+
 fn normalized_distinct_call_title(raw_title: &str) -> Option<String> {
-    let normalized = normalize_text(raw_title);
+    let normalized = normalize_window_title_for_identity(raw_title);
     if normalized.is_empty() || GENERIC_CALL_TITLES.contains(&normalized.as_str()) {
         None
     } else {
@@ -413,18 +564,16 @@ fn normalized_distinct_call_title(raw_title: &str) -> Option<String> {
 fn calendar_event_score(detected: &DetectedMeetingApp, event: &CalendarEvent) -> i32 {
     let mut score = 0;
 
-    if let (Some(det_raw), Some(ev_raw)) = (detected.conferencing_url.as_deref(), event.url.as_deref()) {
-        if let (Some(det_norm), Some(ev_norm)) =
-            (normalize_meeting_url(det_raw), normalize_meeting_url(ev_raw))
-        {
-            if det_norm == ev_norm {
-                score += 30;
-            } else if let (Some(dh), Some(eh)) = (extract_host(det_raw), extract_host(ev_raw)) {
-                if hosts_match(&dh, &eh) {
-                    return 0;
-                }
-            }
-        } else if let (Some(dh), Some(eh)) = (extract_host(det_raw), extract_host(ev_raw)) {
+    let det_norm = normalized_detected_own_url(detected);
+    let ev_norm = event.url.as_deref().and_then(normalize_meeting_url);
+    if let (Some(det_norm), Some(ev_norm)) = (det_norm.as_deref(), ev_norm.as_deref()) {
+        if det_norm == ev_norm {
+            score += 30;
+        } else {
+            return 0;
+        }
+    } else if let (Some(det_raw), Some(ev_raw)) = (detected.conferencing_url.as_deref(), event.url.as_deref()) {
+        if let (Some(dh), Some(eh)) = (extract_host(det_raw), extract_host(ev_raw)) {
             if hosts_match(&dh, &eh) {
                 score += 8;
             }
@@ -540,21 +689,536 @@ pub fn match_calendar_event<'a>(
     best.map(|(ev, _, _, _)| ev)
 }
 
+pub const PROMPT_REPROMPT_COOLDOWN_SECS: i64 = 15 * 60;
+pub const PROMPT_DISMISSED_FALLBACK_TTL_SECS: i64 = 2 * 60 * 60;
+pub const PROMPT_CALENDAR_END_GRACE_SECS: i64 = 10 * 60;
+
+/// Normalizes the meeting URL directly attributable to the detected call itself
+/// (explicit conferencing URL first, otherwise a Google Meet room code inferred from its title).
+pub fn normalized_detected_own_url(detected: &DetectedMeetingApp) -> Option<String> {
+    detected
+        .conferencing_url
+        .as_deref()
+        .and_then(normalize_meeting_url)
+        .or_else(|| {
+            detected
+                .app_name
+                .trim()
+                .eq_ignore_ascii_case("Google Meet")
+                .then(|| {
+                    crate::meetings::detector::extract_google_meet_code(
+                        &detected.window_title.to_ascii_lowercase(),
+                    )
+                    .map(|code| format!("https://meet.google.com/{code}"))
+                })
+                .flatten()
+        })
+}
+
+fn normalized_detected_meeting_url(
+    detected: &DetectedMeetingApp,
+    matched_event: Option<&CalendarEvent>,
+) -> Option<String> {
+    normalized_detected_own_url(detected).or_else(|| {
+        matched_event
+            .and_then(|ev| ev.url.as_deref())
+            .and_then(normalize_meeting_url)
+    })
+}
+
+/// Normalized identity keys for call join-prompt deduplication and dismissal persistence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptIdentity {
+    pub calendar_key: Option<String>,
+    pub url_key: Option<String>,
+    pub app_key: Option<String>,
+    pub signature: String,
+    pub suppression_key: String,
+    pub calendar_end: Option<DateTime<Utc>>,
+    pub is_calendar_only: bool,
+    pub is_mic_only_fallback: bool,
+}
+
+impl PromptIdentity {
+    pub fn from_detected(
+        detected: &DetectedMeetingApp,
+        matched_event: Option<&CalendarEvent>,
+        is_mic_only_fallback: bool,
+    ) -> Self {
+        let is_calendar_only = detected.process_hint.eq_ignore_ascii_case("calendar");
+        let calendar_key = matched_event.and_then(|ev| {
+            let trimmed = ev.id.trim().to_ascii_lowercase();
+            (!trimmed.is_empty()).then(|| format!("cal::{trimmed}"))
+        });
+        let url_key = normalized_detected_meeting_url(detected, matched_event)
+            .map(|url| format!("url::{url}"));
+        let app_norm = detected.app_name.trim().to_ascii_lowercase();
+        let app_key = (!is_calendar_only && !app_norm.is_empty()).then(|| app_norm.clone());
+        let calendar_end = matched_event
+            .and_then(|ev| DateTime::parse_from_rfc3339(&ev.end).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+
+        let signature = calendar_key
+            .clone()
+            .or_else(|| url_key.clone())
+            .or_else(|| {
+                normalized_distinct_call_title(&detected.window_title)
+                    .map(|title| format!("title::{app_norm}::{title}"))
+            })
+            .unwrap_or_else(|| format!("app::{app_norm}"));
+
+        let suppression_key = calendar_key
+            .clone()
+            .or_else(|| url_key.clone())
+            .unwrap_or_else(|| format!("app::{app_norm}"));
+
+        Self {
+            calendar_key,
+            url_key,
+            app_key,
+            signature,
+            suppression_key,
+            calendar_end,
+            is_calendar_only,
+            is_mic_only_fallback,
+        }
+    }
+
+    pub fn calendar_only(event: &CalendarEvent) -> Self {
+        let det = DetectedMeetingApp {
+            app_name: "Calendar".to_string(),
+            window_title: event.title.clone(),
+            process_hint: "calendar".to_string(),
+            conferencing_url: event.url.clone(),
+            can_start_room_mode: false,
+        };
+        Self::from_detected(&det, Some(event), false)
+    }
+
+    pub fn stable_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        if let Some(cal) = &self.calendar_key {
+            keys.push(cal.clone());
+        }
+        if let Some(url) = &self.url_key {
+            keys.push(url.clone());
+        }
+        keys
+    }
+
+    pub fn has_stable_identity(&self) -> bool {
+        self.calendar_key.is_some() || self.url_key.is_some()
+    }
+
+    pub fn app_suppression_key(&self) -> Option<String> {
+        self.app_key.as_ref().map(|app| format!("app::{app}"))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DismissedPromptState {
+    calendar_key: Option<String>,
+    app_key: Option<String>,
+    suppressed_until: DateTime<Utc>,
+    survives_detection_drop: bool,
+    was_mic_only_fallback: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PromptCooldownState {
+    prompted_at: DateTime<Utc>,
+    calendar_key: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct AppPromptCooldownState {
+    prompted_at: DateTime<Utc>,
+    calendar_key: Option<String>,
+    was_mic_fallback: bool,
+}
+
+/// Stateful tracker for call-join prompts, dismissals, mic releases, and calendar reminders.
+#[derive(Debug, Default)]
+pub struct CallPromptTracker {
+    recent_prompted_by_key: HashMap<String, PromptCooldownState>,
+    recent_prompted_by_app: HashMap<String, AppPromptCooldownState>,
+    recorded_prompt_keys: HashSet<String>,
+    recorded_calendar_key: Option<String>,
+    recorded_apps: HashSet<String>,
+    dismissed_by_key: HashMap<String, DismissedPromptState>,
+    suppressed_calendar_toasts: HashMap<String, DateTime<Utc>>,
+}
+
+impl CallPromptTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn dismissed_deadline(identity: &PromptIdentity, now: DateTime<Utc>) -> DateTime<Utc> {
+        let fallback = now + Duration::seconds(PROMPT_DISMISSED_FALLBACK_TTL_SECS);
+        match identity.calendar_end {
+            Some(end) => (end + Duration::seconds(PROMPT_CALENDAR_END_GRACE_SECS)).max(fallback),
+            None => fallback,
+        }
+    }
+
+    fn conflicts_with_distinct_calendar(
+        meeting_calendar_key: Option<&str>,
+        stored_calendar_key: Option<&str>,
+    ) -> bool {
+        match (meeting_calendar_key, stored_calendar_key) {
+            (Some(a), Some(b)) => a != b,
+            _ => false,
+        }
+    }
+
+    fn matched_entry<'a, T>(
+        identity: &PromptIdentity,
+        table: &'a HashMap<String, T>,
+        cal_fn: impl Fn(&T) -> Option<&str>,
+    ) -> Option<&'a T> {
+        if let Some(cal_key) = identity.calendar_key.as_deref() {
+            if let Some(entry) = table.get(cal_key) {
+                return Some(entry);
+            }
+            if let Some(url_key) = identity.url_key.as_deref() {
+                if let Some(entry) = table.get(url_key) {
+                    if !Self::conflicts_with_distinct_calendar(Some(cal_key), cal_fn(entry)) {
+                        return Some(entry);
+                    }
+                }
+            }
+            return None;
+        }
+        if let Some(url_key) = identity.url_key.as_deref() {
+            if let Some(entry) = table.get(url_key) {
+                return Some(entry);
+            }
+            if identity.has_stable_identity() {
+                return None;
+            }
+        }
+        table
+            .get(&identity.signature)
+            .or_else(|| table.get(&identity.suppression_key))
+    }
+
+    fn associate_app_with_matched_dismissal_if_needed(&mut self, identity: &PromptIdentity) {
+        if identity.is_calendar_only || !identity.has_stable_identity() {
+            return;
+        }
+        let Some(app_key) = identity.app_key.clone() else {
+            return;
+        };
+        let Some(app_suppression_key) = identity.app_suppression_key() else {
+            return;
+        };
+        let Some(matched) = Self::matched_entry(
+            identity,
+            &self.dismissed_by_key,
+            |e| e.calendar_key.as_deref(),
+        )
+        .cloned() else {
+            return;
+        };
+        self.dismissed_by_key.insert(
+            app_suppression_key,
+            DismissedPromptState {
+                calendar_key: identity.calendar_key.clone().or(matched.calendar_key),
+                app_key: Some(app_key),
+                suppressed_until: matched.suppressed_until,
+                survives_detection_drop: false,
+                was_mic_only_fallback: identity.is_mic_only_fallback,
+            },
+        );
+    }
+
+    pub fn should_suppress_dismissed(
+        &mut self,
+        identity: &PromptIdentity,
+        app_holding_mic: &dyn Fn(&str) -> bool,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.dismissed_by_key
+            .retain(|_, state| now < state.suppressed_until);
+        if Self::matched_entry(
+            identity,
+            &self.dismissed_by_key,
+            |e| e.calendar_key.as_deref(),
+        )
+        .is_some()
+        {
+            return true;
+        }
+        if let Some(app_supp_key) = identity.app_suppression_key() {
+            if let Some(state) = self.dismissed_by_key.get(&app_supp_key) {
+                if !Self::conflicts_with_distinct_calendar(
+                    identity.calendar_key.as_deref(),
+                    state.calendar_key.as_deref(),
+                ) {
+                    let app_mic = identity
+                        .app_key
+                        .as_deref()
+                        .is_some_and(app_holding_mic);
+                    if identity.is_mic_only_fallback
+                        || !identity.has_stable_identity()
+                        || (state.was_mic_only_fallback && app_mic)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn try_acquire_prompt(
+        &mut self,
+        identity: &PromptIdentity,
+        app_holding_mic: &dyn Fn(&str) -> bool,
+        now: DateTime<Utc>,
+    ) -> bool {
+        if self.should_suppress_dismissed(identity, app_holding_mic, now) {
+            self.associate_app_with_matched_dismissal_if_needed(identity);
+            return false;
+        }
+
+        let cooldown = Duration::seconds(PROMPT_REPROMPT_COOLDOWN_SECS);
+        self.recent_prompted_by_key
+            .retain(|_, state| now - state.prompted_at < cooldown);
+        self.recent_prompted_by_app
+            .retain(|_, state| now - state.prompted_at < cooldown);
+
+        if let Some(matched) = Self::matched_entry(
+            identity,
+            &self.recent_prompted_by_key,
+            |e| e.calendar_key.as_deref(),
+        )
+        .cloned()
+        {
+            if !identity.is_calendar_only && identity.has_stable_identity() {
+                if let Some(app_key) = identity.app_key.clone() {
+                    self.recent_prompted_by_app.insert(
+                        app_key,
+                        AppPromptCooldownState {
+                            prompted_at: matched.prompted_at,
+                            calendar_key: identity.calendar_key.clone().or(matched.calendar_key),
+                            was_mic_fallback: identity.is_mic_only_fallback,
+                        },
+                    );
+                }
+            }
+            return false;
+        }
+
+        let calendar_key = identity.calendar_key.clone();
+        if !identity.is_calendar_only {
+            if let Some(app_key) = identity.app_key.as_deref() {
+                if let Some(recent_app) = self.recent_prompted_by_app.get(app_key) {
+                    if !Self::conflicts_with_distinct_calendar(
+                        calendar_key.as_deref(),
+                        recent_app.calendar_key.as_deref(),
+                    ) && (identity.is_mic_only_fallback
+                        || (recent_app.was_mic_fallback && app_holding_mic(app_key)))
+                    {
+                        return false;
+                    }
+                }
+                self.recent_prompted_by_app.insert(
+                    app_key.to_string(),
+                    AppPromptCooldownState {
+                        prompted_at: now,
+                        calendar_key: calendar_key.clone(),
+                        was_mic_fallback: identity.is_mic_only_fallback,
+                    },
+                );
+            }
+        }
+
+        let cooldown_state = PromptCooldownState {
+            prompted_at: now,
+            calendar_key,
+        };
+        self.recent_prompted_by_key
+            .insert(identity.signature.clone(), cooldown_state.clone());
+        self.recent_prompted_by_key
+            .insert(identity.suppression_key.clone(), cooldown_state.clone());
+        for key in identity.stable_keys() {
+            self.recent_prompted_by_key
+                .insert(key, cooldown_state.clone());
+        }
+        true
+    }
+
+    pub fn record_dismissal(&mut self, identity: &PromptIdentity, now: DateTime<Utc>) {
+        let deadline = Self::dismissed_deadline(identity, now);
+        for key in identity.stable_keys() {
+            self.dismissed_by_key.insert(
+                key,
+                DismissedPromptState {
+                    calendar_key: identity.calendar_key.clone(),
+                    app_key: identity.app_key.clone(),
+                    suppressed_until: deadline,
+                    survives_detection_drop: true,
+                    was_mic_only_fallback: identity.is_mic_only_fallback,
+                },
+            );
+        }
+        if let Some(app_supp_key) = identity.app_suppression_key() {
+            self.dismissed_by_key.insert(
+                app_supp_key,
+                DismissedPromptState {
+                    calendar_key: identity.calendar_key.clone(),
+                    app_key: identity.app_key.clone(),
+                    suppressed_until: deadline,
+                    survives_detection_drop: false,
+                    was_mic_only_fallback: identity.is_mic_only_fallback,
+                },
+            );
+        }
+        if let Some(cal_key) = &identity.calendar_key {
+            self.suppressed_calendar_toasts.insert(cal_key.clone(), deadline);
+        }
+    }
+
+    pub fn mark_meeting_recorded(&mut self, identity: &PromptIdentity, now: DateTime<Utc>) {
+        let mut keys = HashSet::new();
+        keys.insert(identity.signature.clone());
+        keys.insert(identity.suppression_key.clone());
+        for key in identity.stable_keys() {
+            keys.insert(key);
+        }
+        self.recorded_prompt_keys = keys;
+        self.recorded_calendar_key = identity.calendar_key.clone();
+        self.recorded_apps.clear();
+        if let Some(app) = &identity.app_key {
+            self.recorded_apps.insert(app.clone());
+        }
+        if let Some(cal_key) = &identity.calendar_key {
+            let deadline = Self::dismissed_deadline(identity, now);
+            self.suppressed_calendar_toasts.insert(cal_key.clone(), deadline);
+        }
+    }
+
+    pub fn on_detection_cleared(&mut self, app_holding_mic: &dyn Fn(&str) -> bool) {
+        self.dismissed_by_key.retain(|_, state| {
+            if state.survives_detection_drop {
+                return true;
+            }
+            state
+                .app_key
+                .as_deref()
+                .is_some_and(app_holding_mic)
+        });
+        for key in self.recorded_prompt_keys.drain() {
+            let remove = self.recent_prompted_by_key.get(&key).is_some_and(|state| {
+                !Self::conflicts_with_distinct_calendar(
+                    self.recorded_calendar_key.as_deref(),
+                    state.calendar_key.as_deref(),
+                )
+            });
+            if remove {
+                self.recent_prompted_by_key.remove(&key);
+            }
+        }
+        for app in self.recorded_apps.drain() {
+            let remove = self.recent_prompted_by_app.get(&app).is_some_and(|state| {
+                !Self::conflicts_with_distinct_calendar(
+                    self.recorded_calendar_key.as_deref(),
+                    state.calendar_key.as_deref(),
+                )
+            });
+            if remove {
+                self.recent_prompted_by_app.remove(&app);
+            }
+        }
+        self.recorded_calendar_key = None;
+    }
+
+    pub fn on_apps_released_mic(&mut self, released_app_names: &[String]) {
+        let released: HashSet<String> = released_app_names
+            .iter()
+            .map(|a| a.trim().to_ascii_lowercase())
+            .filter(|a| !a.is_empty())
+            .collect();
+        if released.is_empty() {
+            return;
+        }
+        for app in &released {
+            self.recent_prompted_by_app.remove(app);
+            let app_key = format!("app::{app}");
+            let title_prefix = format!("title::{app}::");
+            self.recent_prompted_by_key
+                .retain(|k, _| k != &app_key && !k.starts_with(&title_prefix));
+        }
+        self.dismissed_by_key.retain(|_, state| {
+            if !state.survives_detection_drop {
+                if let Some(app) = &state.app_key {
+                    if released.contains(app) {
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+    }
+
+    pub fn should_send_calendar_toast(
+        &mut self,
+        event: &CalendarEvent,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.suppressed_calendar_toasts
+            .retain(|_, deadline| *deadline > now);
+        let cal_key = format!("cal::{}", event.id.trim().to_ascii_lowercase());
+        let toast_key = format!("{}|{}", cal_key, event.start);
+        if self.suppressed_calendar_toasts.contains_key(&cal_key)
+            || self.suppressed_calendar_toasts.contains_key(&toast_key)
+        {
+            return false;
+        }
+        let end = DateTime::parse_from_rfc3339(&event.end)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc));
+        let deadline = match end {
+            Some(e) => (e + Duration::seconds(PROMPT_CALENDAR_END_GRACE_SECS))
+                .max(now + Duration::seconds(PROMPT_DISMISSED_FALLBACK_TTL_SECS)),
+            None => now + Duration::seconds(PROMPT_DISMISSED_FALLBACK_TTL_SECS),
+        };
+        self.suppressed_calendar_toasts.insert(toast_key, deadline);
+        true
+    }
+
+    pub fn suppress_calendar_event_toast(&mut self, event: &CalendarEvent, now: DateTime<Utc>) {
+        let cal_key = format!("cal::{}", event.id.trim().to_ascii_lowercase());
+        let toast_key = format!("{}|{}", cal_key, event.start);
+        let end = DateTime::parse_from_rfc3339(&event.end)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc));
+        let deadline = match end {
+            Some(e) => (e + Duration::seconds(PROMPT_CALENDAR_END_GRACE_SECS))
+                .max(now + Duration::seconds(PROMPT_DISMISSED_FALLBACK_TTL_SECS)),
+            None => now + Duration::seconds(PROMPT_DISMISSED_FALLBACK_TTL_SECS),
+        };
+        self.suppressed_calendar_toasts.insert(cal_key, deadline);
+        self.suppressed_calendar_toasts.insert(toast_key, deadline);
+    }
+
+    pub fn clear_cooldown(&mut self) {
+        self.recent_prompted_by_key.clear();
+        self.recent_prompted_by_app.clear();
+        self.recorded_prompt_keys.clear();
+        self.recorded_calendar_key = None;
+        self.recorded_apps.clear();
+    }
+}
+
 /// Stable per-call key distinguishing back-to-back calls even inside the same app or browser.
 pub fn call_identity_key(
     detected: &DetectedMeetingApp,
     matched_event: Option<&CalendarEvent>,
 ) -> String {
-    if let Some(url) = detected
-        .conferencing_url
-        .as_deref()
-        .and_then(normalize_meeting_url)
-        .or_else(|| {
-            matched_event
-                .and_then(|ev| ev.url.as_deref())
-                .and_then(normalize_meeting_url)
-        })
-    {
+    if let Some(url) = normalized_detected_meeting_url(detected, matched_event) {
         return format!("url::{url}");
     }
     if let Some(ev) = matched_event {
@@ -606,9 +1270,15 @@ pub fn should_handoff_windows_call(
         return active_app_mic_active != Some(true);
     }
 
-    incoming_key.starts_with("url::")
-        || incoming_key.starts_with("cal::")
-        || incoming_key.starts_with("title::")
+    let active_has_stable =
+        active_key.starts_with("url::") || active_key.starts_with("cal::");
+    let incoming_has_stable =
+        incoming_key.starts_with("url::") || incoming_key.starts_with("cal::");
+    if active_has_stable {
+        incoming_has_stable
+    } else {
+        !incoming_has_stable && incoming_key.starts_with("title::")
+    }
 }
 
 fn normalize_text(text: &str) -> String {
@@ -1157,7 +1827,7 @@ mod tests {
             WindowsMeetingEntryAction::AutoStart
         );
 
-        // Pre-join lobby stays silent while auto-start is enabled (mirrors macOS), and prompts once when disabled.
+        // Pre-join lobby stays silent even when auto-start is disabled (no unsolicited toast).
         let mut lobby = base;
         lobby.window_title = "Google Meet - Ready to join";
         assert_eq!(
@@ -1167,7 +1837,7 @@ mod tests {
         lobby.auto_start_enabled = false;
         assert_eq!(
             decide_windows_meeting_entry(lobby),
-            WindowsMeetingEntryAction::ShowJoinPrompt
+            WindowsMeetingEntryAction::None
         );
         lobby.already_prompted = true;
         assert_eq!(
@@ -1233,6 +1903,209 @@ mod tests {
         assert_eq!(
             windows_meeting_poll_interval(false, false, true, false, false),
             MEETING_POLL_FAST
+        );
+    }
+
+    #[test]
+    fn normalize_window_title_strips_timers_and_counters_only() {
+        let zoom_t1 = DetectedMeetingApp {
+            app_name: "Zoom".into(),
+            window_title: "Design Sync (04:12) • 4 participants".into(),
+            process_hint: "zoom.exe".into(),
+            conferencing_url: None,
+            can_start_room_mode: false,
+        };
+        let zoom_t2 = DetectedMeetingApp {
+            window_title: "Design Sync [04:13] - 5 participants".into(),
+            ..zoom_t1.clone()
+        };
+        assert_eq!(
+            call_identity_key(&zoom_t1, None),
+            call_identity_key(&zoom_t2, None)
+        );
+        assert_eq!(
+            call_identity_key(&zoom_t1, None),
+            "title::zoom::design sync"
+        );
+
+        let one_on_one = DetectedMeetingApp {
+            app_name: "Zoom".into(),
+            window_title: "(2) 1:1 Alice - 12:34 • Recording".into(),
+            process_hint: "zoom.exe".into(),
+            conferencing_url: None,
+            can_start_room_mode: false,
+        };
+        assert_eq!(
+            normalize_window_title_for_identity(&one_on_one.window_title),
+            "1 1 alice"
+        );
+    }
+
+    #[test]
+    fn prompt_tracker_suppresses_cooldown_tab_switch_mic_fallback_and_resets_on_mic_release() {
+        let t0 = DateTime::parse_from_rfc3339("2026-12-15T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut tracker = CallPromptTracker::new();
+
+        let zoom_det = DetectedMeetingApp {
+            app_name: "Zoom".into(),
+            window_title: "Weekly Sync 00:12".into(),
+            process_hint: "zoom.exe".into(),
+            conferencing_url: Some("https://zoom.us/j/123456789".into()),
+            can_start_room_mode: false,
+        };
+        let zoom_id = PromptIdentity::from_detected(&zoom_det, None, false);
+        assert!(tracker.try_acquire_prompt(&zoom_id, &|_| true, t0));
+        // Same URL/identity suppressed within 15-minute cooldown
+        assert!(!tracker.try_acquire_prompt(&zoom_id, &|_| true, t0 + Duration::minutes(5)));
+        // After 15 minutes cooldown expires
+        assert!(tracker.try_acquire_prompt(&zoom_id, &|_| true, t0 + Duration::minutes(16)));
+
+        // Calendar-only dismissal -> visible browser Meet -> unreadable tab mic-only fallback
+        let ev = CalendarEvent {
+            id: "evt-cal-1".into(),
+            title: "Design Review".into(),
+            start: "2026-12-15T10:00:00Z".into(),
+            end: "2026-12-15T11:00:00Z".into(),
+            url: Some("https://meet.google.com/cal-room-1".into()),
+            organizer: None,
+            location: None,
+            calendar_name: None,
+            attendees: 0,
+            attendee_names: Vec::new(),
+        };
+        let mut cal_tracker = CallPromptTracker::new();
+        let cal_only = PromptIdentity::calendar_only(&ev);
+        cal_tracker.record_dismissal(&cal_only, t0);
+
+        let chrome_meet = PromptIdentity::from_detected(
+            &DetectedMeetingApp {
+                app_name: "Google Chrome".into(),
+                window_title: "Meet - cal-room-1".into(),
+                process_hint: "chrome.exe".into(),
+                conferencing_url: Some("https://meet.google.com/cal-room-1".into()),
+                can_start_room_mode: false,
+            },
+            None,
+            false,
+        );
+        assert!(!cal_tracker.try_acquire_prompt(
+            &chrome_meet,
+            &|app| app == "google chrome",
+            t0 + Duration::seconds(30)
+        ));
+        let chrome_fallback = PromptIdentity::from_detected(
+            &DetectedMeetingApp {
+                app_name: "Google Chrome".into(),
+                window_title: "Google Docs".into(),
+                process_hint: "chrome.exe".into(),
+                conferencing_url: None,
+                can_start_room_mode: false,
+            },
+            None,
+            true,
+        );
+        assert!(!cal_tracker.try_acquire_prompt(
+            &chrome_fallback,
+            &|app| app == "google chrome",
+            t0 + Duration::seconds(60)
+        ));
+
+        // Detection drops while Chrome holds mic -> fallback dismissal stays; releasing mic clears it
+        cal_tracker.on_detection_cleared(&|app| app == "google chrome");
+        assert!(!cal_tracker.try_acquire_prompt(
+            &chrome_fallback,
+            &|app| app == "google chrome",
+            t0 + Duration::seconds(90)
+        ));
+        cal_tracker.on_apps_released_mic(&["Google Chrome".into()]);
+        assert!(cal_tracker.try_acquire_prompt(
+            &chrome_fallback,
+            &|app| app == "google chrome",
+            t0 + Duration::seconds(95)
+        ));
+    }
+
+    #[test]
+    fn prompt_tracker_dedupes_calendar_toasts_and_honors_dismissal() {
+        let t0 = DateTime::parse_from_rfc3339("2026-12-15T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ev = CalendarEvent {
+            id: "cal-evt-9".into(),
+            title: "Standup".into(),
+            start: "2026-12-15T10:00:00Z".into(),
+            end: "2026-12-15T10:30:00Z".into(),
+            url: None,
+            organizer: None,
+            location: None,
+            calendar_name: None,
+            attendees: 0,
+            attendee_names: Vec::new(),
+        };
+        let mut tracker = CallPromptTracker::new();
+        assert!(tracker.should_send_calendar_toast(&ev, t0));
+        assert!(!tracker.should_send_calendar_toast(&ev, t0 + Duration::seconds(15)));
+
+        let mut tracker2 = CallPromptTracker::new();
+        tracker2.suppress_calendar_event_toast(&ev, t0);
+        assert!(!tracker2.should_send_calendar_toast(&ev, t0 + Duration::minutes(40)));
+    }
+
+    #[test]
+    fn prompt_identity_infers_google_meet_room_url_without_join_url() {
+        let meet_tab = DetectedMeetingApp {
+            app_name: "Google Meet".into(),
+            window_title: "Meet - abc-defg-hij - Microsoft Edge".into(),
+            process_hint: "msedge.exe".into(),
+            conferencing_url: None,
+            can_start_room_mode: false,
+        };
+        let prompt_id = PromptIdentity::from_detected(&meet_tab, None, false);
+        assert_eq!(prompt_id.url_key.as_deref(), Some("url::https://meet.google.com/abc-defg-hij"));
+        assert_eq!(call_identity_key(&meet_tab, None), "url::https://meet.google.com/abc-defg-hij");
+
+        let meet_with_url = DetectedMeetingApp {
+            conferencing_url: Some("https://meet.google.com/abc-defg-hij".into()),
+            ..meet_tab
+        };
+        let url_prompt_id = PromptIdentity::from_detected(&meet_with_url, None, false);
+        assert_eq!(url_prompt_id.url_key, prompt_id.url_key);
+    }
+
+    #[test]
+    fn match_calendar_event_rejects_conflicting_title_inferred_google_meet_room() {
+        let now = DateTime::parse_from_rfc3339("2026-12-09T10:05:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ev_a = cal_event(
+            "ev-a",
+            "Google Meet Sync",
+            now - Duration::minutes(5),
+            now + Duration::minutes(25),
+            Some("https://meet.google.com/aaa-bbbb-ccc"),
+        );
+        let meet_b = DetectedMeetingApp {
+            app_name: "Google Meet".to_string(),
+            window_title: "Meet - xyz-uvwx-rst - Microsoft Edge".to_string(),
+            process_hint: "msedge.exe".to_string(),
+            conferencing_url: None,
+            can_start_room_mode: false,
+        };
+
+        let matched = match_calendar_event(&meet_b, std::slice::from_ref(&ev_a), now, &HashSet::new());
+        assert!(matched.is_none());
+        assert_eq!(
+            normalized_detected_meeting_url(&meet_b, Some(&ev_a)),
+            Some("https://meet.google.com/xyz-uvwx-rst".to_string())
+        );
+
+        let prompt_b = PromptIdentity::from_detected(&meet_b, matched, false);
+        assert!(prompt_b.calendar_key.is_none());
+        assert_eq!(
+            prompt_b.url_key.as_deref(),
+            Some("url::https://meet.google.com/xyz-uvwx-rst")
         );
     }
 }

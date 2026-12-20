@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { call, onPush, type DictationModel, type MeetingModel, type ModelsSnapshot } from "../bridge";
+import { createBridgeCache } from "../bridgeCache";
 import { Icons } from "../components/Icons";
 import { MakerLogo } from "../components/MakerLogo";
 import { effectiveTargetLanguages, languageCoverage, languageLabel, normalizeLanguage, recommendMeetingModel } from "../modelRecommend";
@@ -22,22 +23,32 @@ export type ModelMethod =
   | "models.downloadMeeting"
   | "models.downloadSpeaker";
 
+const MODELS_CACHE_TTL_MS = 2_000;
+const modelsCache = createBridgeCache<ModelsSnapshot>(MODELS_CACHE_TTL_MS);
+
+function fetchModelsCached(force = false): Promise<ModelsSnapshot> {
+  return modelsCache.fetch(force, () => call("models.list"));
+}
+
 /** models.list, kept live by models.changed pushes. */
 export function useModels() {
-  const [models, setModels] = useState<ModelsSnapshot | null>(null);
+  const [models, setModels] = useState<ModelsSnapshot | null>(() => modelsCache.peek());
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState<string | null>(null);
 
-  const load = useCallback(() => {
-    call("models.list")
+  const load = useCallback((force = true) => {
+    fetchModelsCached(force)
       .then((m) => { setModels(m); setError(null); })
       .catch((e) => setError(errorText(e)));
   }, []);
 
   useEffect(() => {
-    load();
+    load(false);
     return onPush((e) => {
-      if (e.name === "models.changed" && e.payload) setModels(e.payload);
+      if (e.name === "models.changed" && e.payload) {
+        modelsCache.prime(e.payload);
+        setModels(e.payload);
+      }
     });
   }, [load]);
 
@@ -46,7 +57,9 @@ export function useModels() {
     setPending(`${method}:${id}`);
     setError(null);
     try {
-      setModels(await call(method, { id }));
+      const next = await call(method, { id });
+      modelsCache.prime(next);
+      setModels(next);
       return true;
     } catch (e) {
       setError(errorText(e));
@@ -56,7 +69,7 @@ export function useModels() {
     }
   }, []);
 
-  return { models, error, pending, run, reload: load };
+  return { models, error, pending, run, reload: () => load(true) };
 }
 
 export type ModelsApi = ReturnType<typeof useModels>;

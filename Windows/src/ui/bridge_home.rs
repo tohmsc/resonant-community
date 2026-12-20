@@ -14,12 +14,12 @@ use crate::diagnostics::{
 use crate::importers::{import_transcript_files, ImportProgress};
 use crate::memory::MemorySourceType;
 use crate::organization::{
-    add_rule, add_to_folder, auto_file_meetings, auto_tags, create_folder, delete_folder,
+    add_rule, add_to_folder, auto_file_meetings, auto_tags, create_folder_with_emoji, delete_folder,
     delete_tag, dismiss_filing_suggestion, dismiss_person_link, dismiss_rule_offer,
-    ensure_built_in_folders, load_sidebar_order, merge_companies, organize_feed_items_with_context,
-    remove_from_folder, remove_rule, rename_folder, rename_tag, set_entity_rule, set_hidden,
-    set_item_tags, set_sidebar_order, undo_entity_rule, EntityRuleUndo, Item, OrgGraphContext,
-    SidebarSection, SidebarSortMode,
+    ensure_built_in_folders, load_sidebar_order, merge_companies, normalize_folder_emoji,
+    organize_feed_items_with_context, remove_from_folder, remove_rule, rename_folder_with_emoji,
+    rename_tag, set_entity_rule, set_hidden, set_item_tags, set_sidebar_order, undo_entity_rule,
+    EntityRuleUndo, FolderEmojiUpdate, Item, OrgGraphContext, SidebarSection, SidebarSortMode,
 };
 use crate::paths::sanitize_filename_component;
 use crate::person_merges::{
@@ -260,15 +260,32 @@ pub async fn handle(
         "org.createFolder" => {
             let name = req_str(params, "name")?;
             let item_id = opt_str(params, "itemId");
-            let folder = create_folder(&state.store, &name, item_id.as_deref())
-                .map_err(|e| BridgeError::new(e.to_string()))?;
+            let emoji = opt_str(params, "emoji");
+            let folder =
+                create_folder_with_emoji(&state.store, &name, item_id.as_deref(), emoji.as_deref())
+                    .map_err(|e| BridgeError::new(e.to_string()))?;
             state.push("feed.changed", Value::Null);
             Ok(json!({ "ok": true, "folderId": folder.id }))
         }
         "org.renameFolder" => {
             let folder_id = req_str(params, "folderId")?;
             let name = req_str(params, "name")?;
-            rename_folder(&state.store, &folder_id, &name)
+            let emoji_update = match params.get("emoji") {
+                None => FolderEmojiUpdate::Keep,
+                Some(Value::Null) => FolderEmojiUpdate::Set(None),
+                Some(Value::String(raw)) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        FolderEmojiUpdate::Set(None)
+                    } else if let Some(valid) = normalize_folder_emoji(Some(trimmed)) {
+                        FolderEmojiUpdate::Set(Some(valid))
+                    } else {
+                        FolderEmojiUpdate::Keep
+                    }
+                }
+                Some(_) => FolderEmojiUpdate::Keep,
+            };
+            rename_folder_with_emoji(&state.store, &folder_id, &name, emoji_update)
                 .map_err(|e| BridgeError::new(e.to_string()))?;
             state.push("feed.changed", Value::Null);
             Ok(json!({ "ok": true }))
@@ -664,9 +681,8 @@ pub async fn handle(
         }
         "workspace.clear" => {
             state.cancel_pending_auth();
-            let next_gen = state.bump_generation();
+            let next_gen = state.clear_workspace_store_serialized()?;
             state.emit_host(HostEvent::SyncGeneration(next_gen));
-            state.store.clear_all()?;
             state.has_any_dictation.store(false, Ordering::Relaxed);
             state.archive.clear_all()?;
             let _ = std::fs::remove_dir_all(&state.paths.meeting_screens_dir);
@@ -795,41 +811,6 @@ fn find_item_text(state: &AppState, id: &str) -> Result<Option<String>, BridgeEr
     Ok(None)
 }
 
-fn clean_notes_preview(raw: &str) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
-    for raw_line in raw.lines() {
-        let mut line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        line = line.trim_start_matches('#').trim_start();
-        for prefix in ["- [ ] ", "- [x] ", "- [X] ", "- ", "* ", "• "] {
-            if let Some(rest) = line.strip_prefix(prefix) {
-                line = rest.trim_start();
-                break;
-            }
-        }
-        let cleaned: String = line.chars().filter(|&c| c != '*' && c != '`').collect();
-        let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !collapsed.is_empty() {
-            parts.push(collapsed);
-        }
-    }
-    let joined = parts.join(" · ");
-    if joined.is_empty() {
-        return None;
-    }
-    let mut out = String::new();
-    for (idx, ch) in joined.chars().enumerate() {
-        if idx >= 199 {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-    }
-    Some(out)
-}
-
 pub fn build_feed_items(state: &AppState) -> Result<Vec<Item>, BridgeError> {
     let mut items = Vec::new();
     for d in state.store.list_dictations(Some(400))? {
@@ -923,17 +904,23 @@ pub fn build_feed_items(state: &AppState) -> Result<Vec<Item>, BridgeError> {
         });
     }
     for mtg in state.store.list_completed_meetings(None)? {
-        let raw_notes = [
+        let preview_str = crate::meetings::summary_gist::feed_preview(
             mtg.summary.as_deref(),
+            mtg.enhanced_notes.as_deref(),
+            mtg.user_notes.as_deref(),
+            mtg.post_meeting_notes.as_deref(),
+            &mtg.title,
+        );
+        let notes_preview = (!preview_str.is_empty()).then_some(preview_str);
+        let has_body_notes = [
             mtg.enhanced_notes.as_deref(),
             mtg.user_notes.as_deref(),
             mtg.post_meeting_notes.as_deref(),
         ]
         .into_iter()
         .flatten()
-        .find(|s| !s.trim().is_empty());
-        let notes_preview = raw_notes.and_then(clean_notes_preview);
-        let has_notes = notes_preview.is_some() || !mtg.action_items.is_empty();
+        .any(|s| !s.trim().is_empty());
+        let has_notes = notes_preview.is_some() || has_body_notes || !mtg.action_items.is_empty();
         let has_transcript = mtg.word_count > 0
             || mtg
                 .refined_transcript_md
@@ -943,9 +930,11 @@ pub fn build_feed_items(state: &AppState) -> Result<Vec<Item>, BridgeError> {
                 .transcript_md
                 .as_deref()
                 .is_some_and(|t| !t.trim().is_empty());
-        let preview = mtg
-            .summary
+        let clean_summary = crate::meetings::summary_gist::cleaned_non_empty(mtg.summary.as_deref())
+            .filter(|s| !crate::meetings::summary_gist::is_synthetic_noise(s, Some(&mtg.title)));
+        let preview = notes_preview
             .clone()
+            .or(clean_summary)
             .or(mtg.enhanced_notes.clone())
             .or(mtg.transcript_md.clone())
             .unwrap_or_default();
@@ -1312,5 +1301,97 @@ mod tests {
             assert_eq!(undo_res["restored"], json!(false));
             assert_eq!(state.store.list_person_profiles().unwrap().len(), 1);
         });
+    }
+
+    #[test]
+    fn build_feed_items_upgrades_legacy_noise_and_respects_mac_has_notes_rule() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = rt.block_on(async {
+            AppState::new(
+                crate::paths::AppPaths::from_root(tmp.path()),
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap()
+        });
+
+        let make_meeting = |id: &str, title: &str| crate::db::MeetingRecord {
+            id: id.to_string(),
+            title: title.to_string(),
+            started_at: "2026-12-01T10:00:00Z".to_string(),
+            ended_at: Some("2026-12-01T10:23:00Z".to_string()),
+            scheduled_start: None,
+            scheduled_end: None,
+            duration_seconds: 1380.0,
+            word_count: 420,
+            app_name: None,
+            conferencing_url: None,
+            organizer: None,
+            calendar_name: None,
+            location: None,
+            calendar_account: None,
+            is_recurring: false,
+            summary: None,
+            enhanced_notes: None,
+            user_notes: None,
+            post_meeting_notes: None,
+            action_items: Vec::new(),
+            bookmarks: Vec::new(),
+            people: Vec::new(),
+            transcript_md: None,
+            refined_transcript_md: None,
+            speaker_aliases: std::collections::HashMap::new(),
+            has_audio: false,
+            audio_path: None,
+            folder_id: None,
+            pinned: false,
+            template_id: None,
+            active_jsonl_path: None,
+            tags: Vec::new(),
+            enhanced_notes_engine: None,
+            calendar_event_id: None,
+            screen_scenes: Vec::new(),
+        };
+
+        let mut upgraded = make_meeting("mtg-upgrade", "Creator Call");
+        upgraded.summary = Some(
+            "Creator Call with Jordan Lee, alex@example.com (23m) focused on work, company, get, out."
+                .to_string(),
+        );
+        upgraded.enhanced_notes = Some(
+            "## Affiliate terms\n- **Terms:** 20% recurring partner split [02:10]\n\n## Onboarding\n- **Launch:** Self-serve partner portal [08:40]\n\n## Next Steps\n- [ ] Send agreement"
+                .to_string(),
+        );
+        state.store.insert_meeting(&upgraded).unwrap();
+
+        let mut noisy_only = make_meeting("mtg-noisy", "Sam x Alex {UDR}");
+        noisy_only.summary = Some(
+            "Meeting · Nov 30 at 9:07 AM with Speaker 1, Them, Alex (34m) focused on get, need, build, hmm."
+                .to_string(),
+        );
+        state.store.insert_meeting(&noisy_only).unwrap();
+
+        let mut body_only = make_meeting("mtg-body", "Sync");
+        body_only.user_notes = Some("## Overview".to_string());
+        state.store.insert_meeting(&body_only).unwrap();
+
+        let items = build_feed_items(&state).unwrap();
+        let up_item = items.iter().find(|i| i.id == "mtg-upgrade").unwrap();
+        assert_eq!(
+            up_item.notes_preview.as_deref(),
+            Some("Affiliate terms · Onboarding")
+        );
+        assert!(up_item.has_notes);
+
+        let noisy_item = items.iter().find(|i| i.id == "mtg-noisy").unwrap();
+        assert_eq!(noisy_item.notes_preview, None);
+        assert!(!noisy_item.has_notes);
+
+        let body_item = items.iter().find(|i| i.id == "mtg-body").unwrap();
+        assert_eq!(body_item.notes_preview, None);
+        assert!(body_item.has_notes);
     }
 }

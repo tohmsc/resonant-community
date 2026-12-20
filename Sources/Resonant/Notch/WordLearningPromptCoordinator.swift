@@ -5,7 +5,7 @@ import Observation
 /// notch, bottom pill, and floating indicator popovers.
 @MainActor
 final class WordLearningPromptCoordinator {
-    private let notchCoordinator: NotchCoordinator
+    let notchCoordinator: NotchCoordinator
     private let surfaceProvider: @MainActor () -> LearningPromptSurface
     let promptDuration: TimeInterval
     private let feedbackDuration: TimeInterval
@@ -16,17 +16,22 @@ final class WordLearningPromptCoordinator {
     private let onDeny: (@MainActor (WordLearningPair, LearningPromptSurface) -> Void)?
     let onUndo: (@MainActor ([WordLearningPair], LearningPromptSurface) -> Void)?
     private let onDismiss: (@MainActor (WordLearningPrompt, WordLearningPrompt.DismissReason, LearningPromptSurface) -> Void)?
+    var onConfirmAttemptAsync: (@MainActor (WordLearningPair, LearningPromptSurface) async -> Bool)?
+    var canPresentSuggestion: (@MainActor (WordLearningPair) -> Bool)?
     var whispers: MemoryWhisperHooks
 
     var queue = WordLearningPromptQueue()
-    private(set) var activePrompt: WordLearningPrompt?
+    var activePrompt: WordLearningPrompt?
     private(set) var activeSurface: LearningPromptSurface?
-    private var countdown: WordLearningCountdown?
+    var countdown: WordLearningCountdown?
 
-    private var autoDismissTask: Task<Void, Never>?
+    var autoDismissTask: Task<Void, Never>?
+    var pendingUndoPromptID: UUID?
+    var pendingConfirmPromptID: UUID?
+    var pendingConfirmTask: Task<Void, Never>?
     private var feedbackTask: Task<Void, Never>?
     private var burstRetryTask: Task<Void, Never>?
-    private var isStarted = false
+    private(set) var isStarted = false
     private var isObservingNotchState = false
     private var observationGeneration: UInt64 = 0
 
@@ -60,6 +65,10 @@ final class WordLearningPromptCoordinator {
         queue.pending.count
     }
 
+    func waitForPendingConfirmForTesting() async {
+        await pendingConfirmTask?.value
+    }
+
     func start() {
         guard !isStarted else { return }
         isStarted = true
@@ -69,7 +78,7 @@ final class WordLearningPromptCoordinator {
         notchCoordinator.onLearningPromptHoverChange = { [weak self] hovered in
             self?.setHovered(hovered)
         }
-        handleNotchStateChanged()
+        handlePresentationStateChanged()
         ensureObservingNotchStateIfNeeded()
     }
 
@@ -121,12 +130,61 @@ final class WordLearningPromptCoordinator {
         return queued
     }
 
+    /// Shows non-undoable `"Saved"` feedback for a suggestion accepted outside the
+    /// indicator (for example, via a macOS notification action).
+    @discardableResult
+    func presentConfirmedSuggestion(_ pair: WordLearningPair) -> Bool {
+        let trimmedSpoken = pair.spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedWritten = pair.written.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSpoken.isEmpty, !trimmedWritten.isEmpty else { return false }
+        let normalizedPair = WordLearningPair(spoken: trimmedSpoken, written: trimmedWritten)
+
+        if var current = activePrompt,
+           current.feedback.isActive,
+           pendingConfirmPromptID != current.id,
+           case .confirmSuggestion(let activePair) = current.kind,
+           activePair.normalizedSpokenKey == normalizedPair.normalizedSpokenKey,
+           activePair.normalizedWrittenKey == normalizedPair.normalizedWrittenKey {
+            autoDismissTask?.cancel()
+            autoDismissTask = nil
+            countdown = nil
+            current.feedback = .confirmed(label: "Saved")
+            activePrompt = current
+            notchCoordinator.updateLearningPrompt(current, countdown: nil)
+            scheduleFeedbackDismiss(for: current.id)
+            ensureObservingNotchStateIfNeeded()
+            return true
+        }
+
+        guard prepareForFlush() else { return false }
+
+        burstRetryTask?.cancel()
+        burstRetryTask = nil
+
+        let currentNow = now()
+        var prompt = WordLearningPrompt(
+            kind: .confirmSuggestion(pair: normalizedPair),
+            duration: feedbackDuration,
+            createdAt: currentNow,
+            feedback: .confirmed(label: "Saved")
+        )
+        let surface = whispers.place(&prompt, on: surfaceProvider())
+        activePrompt = prompt
+        activeSurface = surface
+        countdown = nil
+        notchCoordinator.presentLearningPrompt(prompt, on: surface, countdown: nil)
+        scheduleFeedbackDismiss(for: prompt.id)
+        ensureObservingNotchStateIfNeeded()
+        return true
+    }
+
     func canPromptSuggestion(spoken: String) -> Bool {
         queue.canPromptSuggestion(spoken: spoken, now: now())
     }
 
     func handleAction(_ action: WordLearningPrompt.Action, promptID: UUID) {
-        guard let currentPrompt = activePrompt,
+        guard ensureActionAllowed(action),
+              let currentPrompt = activePrompt,
               currentPrompt.id == promptID,
               let currentSurface = activeSurface else {
             return
@@ -150,21 +208,29 @@ final class WordLearningPromptCoordinator {
 
         case .confirm:
             guard currentPrompt.feedback.isActive,
+                  pendingConfirmPromptID != currentPrompt.id,
                   case .confirmSuggestion(let pair) = currentPrompt.kind else {
                 return
             }
             autoDismissTask?.cancel()
             autoDismissTask = nil
             countdown = nil
+            if let onConfirmAttemptAsync {
+                startAsyncConfirm(for: currentPrompt) {
+                    await onConfirmAttemptAsync(pair, currentSurface)
+                }
+                return
+            }
+            onConfirm?(pair, currentSurface)
             var updated = currentPrompt
             updated.feedback = .confirmed(label: "Saved")
             activePrompt = updated
             notchCoordinator.updateLearningPrompt(updated, countdown: nil)
-            onConfirm?(pair, currentSurface)
             scheduleFeedbackDismiss(for: currentPrompt.id)
 
         case .deny:
             guard currentPrompt.feedback.isActive,
+                  pendingConfirmPromptID != currentPrompt.id,
                   case .confirmSuggestion(let pair) = currentPrompt.kind else {
                 return
             }
@@ -177,18 +243,7 @@ final class WordLearningPromptCoordinator {
             flushIfPossible()
 
         case .undo:
-            guard currentPrompt.feedback.isActive, currentPrompt.isUndoable else {
-                return
-            }
-            autoDismissTask?.cancel()
-            autoDismissTask = nil
-            countdown = nil
-            var updated = currentPrompt
-            updated.feedback = .undone(label: "Undone")
-            activePrompt = updated
-            notchCoordinator.updateLearningPrompt(updated, countdown: nil)
-            notifyUndone(currentPrompt, on: currentSurface)
-            scheduleFeedbackDismiss(for: currentPrompt.id)
+            handleUndoAction(currentPrompt: currentPrompt, currentSurface: currentSurface)
         }
     }
 
@@ -217,7 +272,7 @@ final class WordLearningPromptCoordinator {
 
     // MARK: - Lifecycle & scheduling
 
-    private var isNotchReadyForPrompt: Bool {
+    var isNotchReadyForPrompt: Bool {
         notchCoordinator.state == .idle
             && !notchCoordinator.expressionVisible
             && !notchCoordinator.showsHome
@@ -229,43 +284,38 @@ final class WordLearningPromptCoordinator {
         isObservingNotchState = true
         let generation = observationGeneration
         withObservationTracking {
-            _ = notchCoordinator.state
-            _ = notchCoordinator.expressionVisible
-            _ = notchCoordinator.showsHome
+            observePresentationDependencies()
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.observationGeneration == generation else { return }
                 self.isObservingNotchState = false
                 guard self.isStarted else { return }
-                self.handleNotchStateChanged()
+                self.handlePresentationStateChanged()
                 self.ensureObservingNotchStateIfNeeded()
             }
         }
     }
 
-    private func handleNotchStateChanged() {
-        if isNotchReadyForPrompt {
-            flushIfPossible()
-        } else {
-            preemptActivePromptIfNeeded()
-        }
-    }
-
-    private func preemptActivePromptIfNeeded() {
+    func preemptActivePromptIfNeeded() {
         guard let activePrompt else { return }
         handleAction(.dismiss(reason: .preempted), promptID: activePrompt.id)
     }
 
     func flushIfPossible() {
-        guard isStarted else { return }
-        guard isNotchReadyForPrompt else {
-            preemptActivePromptIfNeeded()
-            return
-        }
-        guard activePrompt == nil else { return }
+        guard prepareForFlush() else { return }
 
         let currentNow = now()
-        guard var next = queue.dequeueNext(now: currentNow) else {
+        var dequeued: WordLearningPrompt?
+        while let candidate = queue.dequeueNext(now: currentNow) {
+            if case .confirmSuggestion(let pair) = candidate.kind,
+               let canPresentSuggestion,
+               !canPresentSuggestion(pair) {
+                continue
+            }
+            dequeued = candidate
+            break
+        }
+        guard var next = dequeued else {
             scheduleBurstRetryIfNeeded(now: currentNow)
             return
         }
@@ -301,7 +351,7 @@ final class WordLearningPromptCoordinator {
         }
     }
 
-    private func scheduleFeedbackDismiss(for promptID: UUID) {
+    func scheduleFeedbackDismiss(for promptID: UUID) {
         feedbackTask?.cancel()
         let nanos = UInt64(feedbackDuration * 1_000_000_000)
         feedbackTask = Task { @MainActor [weak self] in
@@ -342,12 +392,20 @@ final class WordLearningPromptCoordinator {
         feedbackTask = nil
         burstRetryTask?.cancel()
         burstRetryTask = nil
+        pendingUndoPromptID = nil
+        pendingConfirmPromptID = nil
+        pendingConfirmTask?.cancel()
+        pendingConfirmTask = nil
     }
 
-    private func clearActiveState(exit: LearningPromptExit = .cut) {
+    func clearActiveState(exit: LearningPromptExit = .cut) {
         activePrompt = nil
         activeSurface = nil
         countdown = nil
+        pendingUndoPromptID = nil
+        pendingConfirmPromptID = nil
+        pendingConfirmTask?.cancel()
+        pendingConfirmTask = nil
         notchCoordinator.clearLearningPrompt(exit: exit)
     }
 }

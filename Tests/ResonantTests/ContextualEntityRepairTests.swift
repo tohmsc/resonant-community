@@ -461,6 +461,145 @@ final class ContextualEntityRepairTests: XCTestCase {
         )
     }
 
+    func testActiveRecipientRepairProtectsSenderSignatureAndSupportsFrontVowelAndGermanGreetings() {
+        let elonaPacket = protonEmailRecipientPacket(
+            fullName: "Elona Nessim",
+            firstName: "Elona"
+        )
+        for text in [
+            "Hi Elona. I look forward to hearing from you. Best regards, Ilona.",
+            "Hi Elona. Thank you, Ilona.",
+        ] {
+            XCTAssertEqual(
+                ContextualEntityRepair.repair(text, using: elonaPacket).text,
+                text,
+                text
+            )
+        }
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("Hallo Ilona, danke für deine Hilfe.", using: elonaPacket).text,
+            "Hallo Elona, danke für deine Hilfe."
+        )
+
+        let elenaPacket = protonEmailRecipientPacket(
+            fullName: "Elena Nessim",
+            firstName: "Elena"
+        )
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("Hey Ilina, thanks.", using: elenaPacket).text,
+            "Hey Elena, thanks."
+        )
+
+        // Structural and standalone email sign-offs must not overwrite the sender.
+        for text in [
+            "Hi Elona. Wishing you a bright 2027, Ilona.",
+        ] {
+            XCTAssertEqual(
+                ContextualEntityRepair.repair(text, using: elonaPacket, fallbackSenderName: "Ilona").text,
+                text,
+                text
+            )
+            XCTAssertEqual(
+                ContextualEntityRepair.repair(text, using: elonaPacket).text,
+                text,
+                text
+            )
+        }
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("Thanks, Ilona.", using: elonaPacket, fallbackSenderName: "Ilona").text,
+            "Thanks, Ilona."
+        )
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("Thanks, Ilona.", using: elonaPacket, fallbackSenderName: "Thomas").text,
+            "Thanks, Elona."
+        )
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("Thanks, Henry", using: linkedInRecipientPacket()).text,
+            "Thanks, Henri"
+        )
+
+        let henriEmailPacket = protonEmailRecipientPacket(fullName: "Henri Badoux", firstName: "Henri")
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("Henry", using: henriEmailPacket, fallbackSenderName: "Henry").text,
+            "Henry"
+        )
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("Henry.", using: henriEmailPacket, fallbackSenderName: "Henry").text,
+            "Henry."
+        )
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("Henry", using: henriEmailPacket, fallbackSenderName: "Thomas").text,
+            "Henri"
+        )
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("Henry", using: linkedInRecipientPacket(), fallbackSenderName: "Henry").text,
+            "Henri"
+        )
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("Got it. Thank you, Henry.", using: linkedInRecipientPacket()).text,
+            "Got it. Thank you, Henri."
+        )
+
+        var anneMarieContext = ContextExtractor.Context()
+        anneMarieContext.appName = "Brave Browser"
+        anneMarieContext.bundleId = "com.brave.browser"
+        anneMarieContext.windowTitle = "Anne-Marie Smith - Proton Mail"
+        anneMarieContext.browserURL = "https://mail.proton.me/u/0/inbox"
+        anneMarieContext.visibleTextSnippets = ["Anne-Marie Smith"]
+        let anneMariePacket = ContextPacketBuilder.build(
+            transcript: "Hi Anne Marie Smith",
+            context: anneMarieContext
+        )
+        XCTAssertEqual(
+            ContextualEntityRepair.repair(
+                "Anne Marie Smith",
+                using: anneMariePacket,
+                fallbackSenderName: "Anne Marie Smith"
+            ).text,
+            "Anne Marie Smith"
+        )
+        XCTAssertEqual(
+            ContextualEntityRepair.repair(
+                "Anne Marie Smith.",
+                using: anneMariePacket,
+                fallbackSenderName: "Anne Marie Smith"
+            ).text,
+            "Anne Marie Smith."
+        )
+        XCTAssertEqual(
+            ContextualEntityRepair.repair(
+                "Hi Anne Marie Smith. Everything is set. Best regards, Anne Marie Smith.",
+                using: anneMariePacket,
+                fallbackSenderName: "Anne Marie Smith"
+            ).text,
+            "Hi Anne-Marie Smith. Everything is set. Best regards, Anne Marie Smith."
+        )
+    }
+
+    private func protonEmailRecipientPacket(
+        fullName: String,
+        firstName: String
+    ) -> ContextPacket {
+        ContextPacketBuilder.build(
+            transcript: "Hey Ilona",
+            hot: ContextExtractor.HotContext(
+                appName: "Brave Browser",
+                bundleId: "com.brave.browser",
+                windowTitle: "Proton Mail",
+                browserURL: "https://mail.proton.me/u/0/inbox",
+                targetFingerprint: ContextTargetFingerprint(
+                    role: "AXWebArea",
+                    isSensitiveInput: false
+                ),
+                activeRecipient: ActiveRecipientContext(
+                    fullName: fullName,
+                    firstName: firstName,
+                    confidence: 0.96
+                )
+            )
+        )
+    }
+
     private func linkedInRecipientPacket(
         fullName: String = "Henri Enguerran Badoux",
         firstName: String = "Henri"

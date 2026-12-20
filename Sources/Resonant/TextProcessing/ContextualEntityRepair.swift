@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Bounded, text-free proof of what the local learned-entity consumer did.
 /// Counts represent distinct learned entities, never transcript spans or
@@ -46,13 +47,18 @@ enum ContextualEntityRepair {
         _ text: String,
         using packet: ContextPacket?,
         suppressedDomainHosts: Set<String> = [],
-        dictionaryWrittenForms: [String] = []
+        dictionaryWrittenForms: [String] = [],
+        fallbackSenderName: String? = nil
     ) -> ContextualEntityRepairResult {
         guard let packet, !text.isEmpty, packet.intent.allowsBiasTerms else {
             return ContextualEntityRepairResult(text: text, personalization: .none)
         }
 
-        var result = repairActiveRecipientDirectAddress(text, using: packet)
+        var result = repairActiveRecipientDirectAddress(
+            text,
+            using: packet,
+            fallbackSenderName: fallbackSenderName
+        )
         // The pipeline supplies the full active dictionary, even when the
         // bounded context packet omits an entry. These values only veto
         // spelling swaps; they never seed screen-name replacements.
@@ -83,6 +89,7 @@ enum ContextualEntityRepair {
                 && $0.personalizationChangedEntityPayload == true
         }.count
 
+        var cachedEmailClosingRanges: [NSRange]?
         for entity in entities {
             let isLearnedExperimentValue = entity.personalizationOrigin == .learned
                 && entity.personalizationChangedEntityPayload == true
@@ -92,11 +99,27 @@ enum ContextualEntityRepair {
             for spokenForm in entity.spokenForms {
                 guard replacementCount < maxReplacements else { break }
                 guard shouldAttempt(spokenForm: spokenForm, entity: entity, surface: packet.surface) else { continue }
+                let excludedRanges: [NSRange]
+                if packet.surface.kind == .email
+                    && entity.type == .personName
+                    && entity.source != .dictionary {
+                    if cachedEmailClosingRanges == nil {
+                        cachedEmailClosingRanges = protectedClosingRanges(
+                            in: result,
+                            fallbackSenderName: fallbackSenderName,
+                            isEmailSurface: true
+                        )
+                    }
+                    excludedRanges = cachedEmailClosingRanges ?? []
+                } else {
+                    excludedRanges = []
+                }
                 let (updated, count) = replacePhrase(
                     spokenForm,
                     with: entity.value,
                     in: result,
-                    entityType: entity.type
+                    entityType: entity.type,
+                    excludedRanges: excludedRanges
                 )
                 if count > 0 {
                     if isLearnedExperimentValue {
@@ -104,6 +127,9 @@ enum ContextualEntityRepair {
                     }
                     let changed = updated != result
                     result = updated
+                    if changed {
+                        cachedEmailClosingRanges = nil
+                    }
                     replacementCount += count
                     protectedValues.append(entity.value)
                     if isLearnedExperimentValue, changed {
@@ -120,7 +146,8 @@ enum ContextualEntityRepair {
             result,
             using: packet,
             maxReplacements: maxReplacements - replacementCount,
-            protectedValues: protectedValues
+            protectedValues: protectedValues,
+            fallbackSenderName: fallbackSenderName
         ).text
 
         return ContextualEntityRepairResult(
@@ -139,25 +166,32 @@ enum ContextualEntityRepair {
     static func repairScreenNamesOnly(
         _ text: String,
         using packet: ContextPacket?,
-        dictionaryWrittenForms: [String] = []
+        dictionaryWrittenForms: [String] = [],
+        fallbackSenderName: String? = nil
     ) -> String {
         guard let packet, !text.isEmpty, packet.intent.allowsBiasTerms else {
             return text
         }
-        let directRepaired = repairActiveRecipientDirectAddress(text, using: packet)
+        let directRepaired = repairActiveRecipientDirectAddress(
+            text,
+            using: packet,
+            fallbackSenderName: fallbackSenderName
+        )
         let protectedValues = dictionaryWrittenForms
             + packet.entities.filter { $0.source == .dictionary }.map(\.value)
         return ScreenNameSpellingRepair.repair(
             directRepaired,
             using: packet,
             maxReplacements: maxReplacements,
-            protectedValues: protectedValues
+            protectedValues: protectedValues,
+            fallbackSenderName: fallbackSenderName
         ).text
     }
 
     private static func repairActiveRecipientDirectAddress(
         _ text: String,
-        using packet: ContextPacket
+        using packet: ContextPacket,
+        fallbackSenderName: String? = nil
     ) -> String {
         guard let recipient = packet.activeRecipient,
               recipient.confidence >= 0.9,
@@ -169,7 +203,11 @@ enum ContextualEntityRepair {
         let normalizedRecipient = recipient.firstName
             .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
             .lowercased()
-        let acceptedRanges = directAddressCandidateRanges(in: text).filter { candidate in
+        let acceptedRanges = directAddressCandidateRanges(
+            in: text,
+            fallbackSenderName: fallbackSenderName,
+            isEmailSurface: packet.surface.kind == .email
+        ).filter { candidate in
             guard let range = Range(candidate.range, in: text) else { return false }
             let rawSpoken = String(text[range])
             let normalizedSpoken = rawSpoken
@@ -202,9 +240,15 @@ enum ContextualEntityRepair {
             ) {
                 return true
             }
-            return distance <= 2 && ScreenNameSpellingRepair.phoneticallyMatches(
-                normalizedSpoken,
-                normalizedRecipient
+            return distance <= 2 && (
+                ScreenNameSpellingRepair.phoneticallyMatches(
+                    normalizedSpoken,
+                    normalizedRecipient
+                )
+                || ScreenNameSpellingRepair.isFrontVowelSpellingVariant(
+                    rawSpoken,
+                    recipient.firstName
+                )
             )
         }
         guard !acceptedRanges.isEmpty else { return text }
@@ -231,13 +275,101 @@ enum ContextualEntityRepair {
         let isClosingCommaFree: Bool
     }
 
-    private static func directAddressCandidateRanges(in text: String) -> [DirectAddressCandidateMatch] {
+    static func directAddressTokenRanges(
+        in text: String,
+        fallbackSenderName: String? = nil,
+        isEmailSurface: Bool = false
+    ) -> [NSRange] {
+        directAddressCandidateRanges(
+            in: text,
+            fallbackSenderName: fallbackSenderName,
+            isEmailSurface: isEmailSurface
+        ).map(\.range)
+    }
+
+    static func protectedClosingRanges(
+        in text: String,
+        fallbackSenderName: String? = nil,
+        isEmailSurface: Bool = false
+    ) -> [NSRange] {
+        guard isEmailSurface else { return [] }
         let fullRange = NSRange(text.startIndex..., in: text)
+        if let sender = fallbackSenderName?
+               .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+               .trimmingCharacters(in: .whitespacesAndNewlines),
+           !sender.isEmpty {
+            let collapsed = text
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: #"[.!?]+$"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !collapsed.isEmpty,
+               collapsed.compare(sender, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame {
+                return [fullRange]
+            }
+        }
+        let nsText = text as NSString
+        var protectedClosingRanges: [NSRange] = []
+        if let block = EmailClosingGrammar.extractTrailingClosingBlock(
+            from: text,
+            allowSingleNewline: true,
+            fallbackSenderName: fallbackSenderName
+        ) {
+            if block.matchRange.location > 0 || nsText.substring(with: block.matchRange).contains("\n") {
+                protectedClosingRanges.append(block.matchRange)
+            }
+        }
+        if let inline = EmailClosingGrammar.extractInlineClosing(
+            from: text,
+            fallbackSenderName: fallbackSenderName
+        ) {
+            let matchesConfiguredEmailSender: Bool
+            if isEmailSurface,
+               let sender = fallbackSenderName?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !sender.isEmpty,
+               let matchedName = inline.name {
+                matchesConfiguredEmailSender = matchedName.compare(
+                    sender,
+                    options: [.caseInsensitive, .diacriticInsensitive]
+                ) == .orderedSame
+            } else {
+                matchesConfiguredEmailSender = false
+            }
+            if inline.matchRange.location > 0 || matchesConfiguredEmailSender {
+                protectedClosingRanges.append(inline.matchRange)
+            }
+        }
+        if let structuralRange = EmailClosingGrammar.structuralInlineClosingCueRange(
+            in: text,
+            fallbackSenderName: fallbackSenderName
+        ), structuralRange.location > 0 {
+            protectedClosingRanges.append(structuralRange)
+        }
+        return protectedClosingRanges
+    }
+
+    private static func directAddressCandidateRanges(
+        in text: String,
+        fallbackSenderName: String? = nil,
+        isEmailSurface: Bool = false
+    ) -> [DirectAddressCandidateMatch] {
+        let fullRange = NSRange(text.startIndex..., in: text)
+        let protectedClosingRanges = protectedClosingRanges(
+            in: text,
+            fallbackSenderName: fallbackSenderName,
+            isEmailSurface: isEmailSurface
+        )
+
         var candidates: [DirectAddressCandidateMatch] = []
         for rule in directAddressCandidateRules {
             for match in rule.regex.matches(in: text, range: fullRange).prefix(4) {
                 let range = match.range(at: 1)
                 guard range.location != NSNotFound, range.length > 0 else { continue }
+                guard !protectedClosingRanges.contains(where: {
+                    NSIntersectionRange($0, range).length > 0
+                }) else {
+                    continue
+                }
                 candidates.append(DirectAddressCandidateMatch(
                     range: range,
                     isCommaFree: rule.isCommaFree,
@@ -312,11 +444,26 @@ enum ContextualEntityRepair {
         return true
     }
 
+    private static let phraseRegexCache = OSAllocatedUnfairLock<[String: NSRegularExpression]>(initialState: [:])
+
+    private static func cachedPhraseRegex(for pattern: String) -> NSRegularExpression? {
+        if let cached = phraseRegexCache.withLock({ $0[pattern] }) {
+            return cached
+        }
+        guard let compiled = try? NSRegularExpression(pattern: pattern) else { return nil }
+        phraseRegexCache.withLock {
+            if $0.count >= 256 { $0.removeAll(keepingCapacity: true) }
+            $0[pattern] = compiled
+        }
+        return compiled
+    }
+
     private static func replacePhrase(
         _ phrase: String,
         with replacement: String,
         in text: String,
-        entityType: ContextEntityType
+        entityType: ContextEntityType,
+        excludedRanges: [NSRange] = []
     ) -> (String, Int) {
         let escaped = NSRegularExpression.escapedPattern(for: phrase)
         let pattern: String
@@ -332,9 +479,11 @@ enum ContextualEntityRepair {
             pattern = #"(?i)\b"# + escaped + #"\b(?!\.[A-Za-z]{2,})"#
         }
 
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return (text, 0) }
+        guard let regex = cachedPhraseRegex(for: pattern) else { return (text, 0) }
         let range = NSRange(text.startIndex..., in: text)
-        let matches = regex.matches(in: text, range: range)
+        let matches = regex.matches(in: text, range: range).filter { match in
+            !excludedRanges.contains { NSIntersectionRange($0, match.range).length > 0 }
+        }
         guard !matches.isEmpty else { return (text, 0) }
 
         let limitedMatches = Array(matches.prefix(maxReplacements))
@@ -401,7 +550,7 @@ enum ContextualEntityRepair {
 
     private static let directAddressCandidateSpecs: [(pattern: String, isCommaFree: Bool, isClosingCommaFree: Bool)] = [
         // Leading closed-class salutation or acknowledgement.
-        (#"^\s*(?:hey|hi|hello|yo|sup|dear|thanks|thank\s+you|sorry|okay|ok|cheers|bye|morning|good\s+(?:morning|afternoon|evening))[\s,]+([\p{L}\p{M}'’\-]+)(?=$|[\s,!.?;:—–-])"#, false, false),
+        (#"^\s*(?:hey|hi|hello|yo|sup|dear|hallo|servus|moin|grüezi|liebe[rs]?|thanks|thank\s+you|sorry|okay|ok|cheers|bye|morning|good\s+(?:morning|afternoon|evening|day)|guten\s+(?:morgen|tag|abend))[\s,]+([\p{L}\p{M}'’\-]+)(?=$|[\s,!.?;:—–-])"#, false, false),
         // A leading comma is vocative only when the following clause has
         // explicit conversational evidence. This rejects appositives such as
         // "Henry, the account manager, will join." A later comma may only
@@ -421,9 +570,9 @@ enum ContextualEntityRepair {
             + directAddressContinuationPattern
             + #")(?:(?!\s+[—–-]\s+)[\s\S])*$"#, false, false),
         // A closing comma-separated name needs second-person evidence
-        // in its final comma-free clause. This rejects list-like text such as
-        // "We shortlisted Alice, Henry."
-        (#"\b(?:you|your|yours|yourself|yourselves)\b[^,\n]*,\s+([\p{L}\p{M}'’\-]+)\s*[.!?]?\s*$"#, false, false),
+        // in its final comma-free sentence. This rejects list-like text such as
+        // "We shortlisted Alice, Henry." and trailing signatures after a period.
+        (#"\b(?:you|your|yours|yourself|yourselves)\b[^,.\n!?;]*,\s+([\p{L}\p{M}'’\-]+)\s*[.!?]?\s*$"#, false, false),
         // Comma-free closing vocative after an explicit second-person question.
         (#"^\s*(?:how\s+are\s+you|are\s+you\s+[\p{L}\p{M}'’\-]+|what\s+do\s+you\s+think|did\s+you\s+[\p{L}\p{M}'’\-]+|do\s+you\s+[\p{L}\p{M}'’\-]+|can\s+you\s+[^,.\n]{1,40}|could\s+you\s+[^,.\n]{1,40})\s+([\p{L}\p{M}'’\-]+)\s*[?!.]?\s*$"#, true, true),
         // Name-only utterance, with optional terminal punctuation.

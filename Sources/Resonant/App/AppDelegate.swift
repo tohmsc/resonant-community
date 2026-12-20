@@ -39,10 +39,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private static let log = Logger.resonant("AppDelegate")
     static let statusItemAutosaveName: NSStatusItem.AutosaveName = "ResonantStatusItem"
 
+    struct DisplayMenuEntry: Equatable, Sendable {
+        let id: Int
+        let name: String
+        let isPrimary: Bool
+    }
+
     let appState = AppState()
     private let devHarnessSupervisor = DevHarnessSupervisor()
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
+    private var isStatusMenuOpen = false
+    private var menuBarScreenDisplayID: Int?
     private var updaterController: SPUStandardUpdaterController?
     private var availableUpdateTitle: String?
     private var pendingAutomaticUpdateInstall: (() -> Void)?
@@ -50,8 +58,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var didPresentInstallLocationAlert = false
     private var isDeferringTermination = false
     private let fullScreenPolicySpaceObserver = IndicatorSpaceTransitionObserver()
-    private var isSyncingActivationPolicy = false
-    private var lastDetectedFullScreenAppOnTop = false
+    private lazy var fullScreenPolicyController = FullScreenActivationPolicyController(
+        showInDock: { [weak self] in self?.appState.settingsManager.showInDock ?? false },
+        isParkedInMenuBar: { [weak self] in self?.isParkedInMenuBar ?? false },
+        isAppActive: { NSApp.isActive },
+        currentPolicy: { NSApp.activationPolicy() },
+        applyPolicy: { [weak self] policy, preserve in self?.applyActivationPolicy(policy, preserveKeyWindow: preserve) ?? false },
+        repositionIndicators: { [weak self] in IndicatorOverlayWindowSupport.withForcedSpaceReattach { self?.appState.repositionAllIndicatorsForDisplayChange() } }
+    )
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         syncActivationPolicyForFullScreen(repositionIfChanged: false, preserveKeyWindow: false)
@@ -139,7 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.syncActivationPolicyForFullScreen(repositionIfChanged: false, preserveKeyWindow: true)
+                self.syncActivationPolicyForFullScreen(repositionIfChanged: false, preserveKeyWindow: true, forceRefresh: true)
             }
         }
 
@@ -186,14 +200,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
         setupStatusItem()
         IndicatorOverlayWindowSupport.beforeOverlayPresentation = { [weak self] in
-            self?.syncActivationPolicyForFullScreen(repositionIfChanged: false, preserveKeyWindow: NSApp.isActive)
+            self?.syncActivationPolicyForFullScreen(repositionIfChanged: false, preserveKeyWindow: NSApp.isActive, forceRefresh: false, repositionOnAsyncTransition: true)
+        }
+        IndicatorOverlayWindowSupport.onFrontmostWindowScreenResolved = { [weak self] in
+            self?.appState.repositionAllIndicatorsForDisplayChange()
         }
         fullScreenPolicySpaceObserver.start(
             onTransition: { [weak self] in
-                self?.syncActivationPolicyForFullScreen(repositionIfChanged: true, preserveKeyWindow: NSApp.isActive)
+                self?.syncActivationPolicyForFullScreen(repositionIfChanged: true, preserveKeyWindow: NSApp.isActive, forceRefresh: true)
             },
             onScreenChange: { [weak self] in
-                self?.syncActivationPolicyForFullScreen(repositionIfChanged: true, preserveKeyWindow: NSApp.isActive)
+                self?.syncActivationPolicyForFullScreen(repositionIfChanged: true, preserveKeyWindow: NSApp.isActive, forceRefresh: true)
             }
         )
         devHarnessSupervisor.onStateChange = { [weak self] in
@@ -239,7 +256,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     func applicationWillTerminate(_ notification: Notification) {
         fullScreenPolicySpaceObserver.stop()
+        fullScreenPolicyController.cancelPendingProbe()
         IndicatorOverlayWindowSupport.beforeOverlayPresentation = nil
+        IndicatorOverlayWindowSupport.onFrontmostWindowScreenResolved = nil
         AppTerminationGate.markTerminating()
         MainThreadStallMonitor.shared.stop()
         devHarnessSupervisor.stop()
@@ -317,14 +336,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         statusMenu = menu
         statusItem?.menu = menu
 
-        rebuildMenu()
+        rebuildMenu(force: true)
     }
 
     /// Re-reading CoreAudio here ran on every recording-activity change, i.e.
     /// exactly while the HAL is busy reconfiguring input (APPLE-IOS-R1/X7 hangs).
     /// Hardware listeners keep the device list current; only an opened menu
     /// rescans it.
-    func rebuildMenu(rescanAudioHardware: Bool = false) {
+    func rebuildMenu(rescanAudioHardware: Bool = false, force: Bool = false) {
+        guard force || isStatusMenuOpen else { return }
         appState.refreshAudioInputStatus(rescanHardware: rescanAudioHardware)
 
         let menu = statusMenu ?? NSMenu()
@@ -487,12 +507,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         indicatorItem.image = NSImage(systemSymbolName: "dot.radiowaves.left.and.right", accessibilityDescription: "Microphone Indicator")
         indicatorItem.image?.size = NSSize(width: 14, height: 14)
         indicatorItem.badge = NSMenuItemBadge(
-            string: appState.settingsManager.isGlassOnlyIndicators
-                ? (appState.settingsManager.glassCircleEnabled ? "Glass Circle" : "Glass Pill")
-                : appState.settingsManager.dictationIndicatorStyle.shortName
+            string: appState.settingsManager.glassPillForm == .circle
+                ? "Glass Circle"
+                : (appState.settingsManager.isGlassOnlyIndicators
+                    ? "Glass Pill"
+                    : appState.settingsManager.dictationIndicatorStyle.shortName)
         )
         indicatorItem.submenu = buildDictationIndicatorMenu()
         menu.addItem(indicatorItem)
+
+        let displays = currentDisplayMenuEntries()
+        let currentDisplay = displays.first { $0.id == menuBarScreenDisplayID }
+            ?? currentMenuBarScreen().map { screen in
+                DisplayMenuEntry(
+                    id: Int(screen.displayID),
+                    name: screen.localizedName,
+                    isPrimary: screen.displayID == NSScreen.screens.first?.displayID
+                )
+            }
+        if let pinScreenItem = Self.makePinIndicatorToThisScreenMenuItem(
+            currentDisplay: currentDisplay,
+            displays: displays,
+            pinnedDisplayId: appState.settingsManager.pinnedDisplayId,
+            target: self,
+            action: #selector(togglePinIndicatorToThisScreen(_:))
+        ) {
+            menu.addItem(pinScreenItem)
+        }
+        if let displayItem = Self.makeIndicatorDisplayMenuItem(
+            displays: displays,
+            currentDisplayID: currentDisplay?.id,
+            pinnedDisplayId: appState.settingsManager.pinnedDisplayId,
+            target: self,
+            followAction: #selector(selectFollowActiveScreenFromMenu),
+            selectDisplayAction: #selector(selectIndicatorDisplayFromMenu(_:))
+        ) {
+            menu.addItem(displayItem)
+        }
 
         if appState.settingsManager.glassPillForm == .circle {
             let isPinned = appState.settingsManager.glassCirclePositionPinned
@@ -614,15 +665,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private let recordingStatusItemImage = StatusItemGlyph.image(filled: true)
 
     func menuWillOpen(_ menu: NSMenu) {
-        // The menu owns this chord while tracking. Otherwise Carbon can
-        // replay the global handler when the menu closes and paste twice.
-        KeyboardShortcuts.disable(.pasteLastDictation)
-        appState.refreshRuntimePermissions()
-        rebuildMenu(rescanAudioHardware: true)
+        if menu === statusMenu {
+            // The menu owns this chord while tracking. Otherwise Carbon can
+            // replay the global handler when the menu closes and paste twice.
+            isStatusMenuOpen = true
+            KeyboardShortcuts.disable(.pasteLastDictation)
+            menuBarScreenDisplayID = currentMenuBarScreen().map { Int($0.displayID) }
+            appState.refreshRuntimePermissions()
+            rebuildMenu(rescanAudioHardware: true, force: true)
+        } else if menu === NSApp.windowsMenu {
+            refreshWindowMenuIndicatorDisplayItem(in: menu)
+        }
     }
 
     func menuDidClose(_ menu: NSMenu) {
-        KeyboardShortcuts.enable(.pasteLastDictation)
+        if menu === statusMenu {
+            isStatusMenuOpen = false
+            KeyboardShortcuts.enable(.pasteLastDictation)
+        }
     }
 
     /// A system permission dictation needs that the user has not granted.
@@ -744,6 +804,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         guard let raw = sender.representedObject as? String,
               let style = DictationIndicatorStyle(rawValue: raw) else { return }
         let previous = appState.settingsManager.dictationIndicatorStyle
+        if style == .bottomPill {
+            disableGlassCircleIfEnabled()
+        }
         appState.settingsManager.dictationIndicatorStyle = style
         let next = appState.settingsManager.dictationIndicatorStyle
         if next != previous {
@@ -784,11 +847,225 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         rebuildMenu()
     }
 
+    private func currentMenuBarScreen() -> NSScreen? {
+        let pointerScreen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
+        return [pointerScreen, statusItem?.button?.window?.screen, NSScreen.main, NSScreen.screens.first]
+            .compactMap { $0 }
+            .first
+    }
+
+    private func currentDisplayMenuEntries() -> [DisplayMenuEntry] {
+        let primaryID = NSScreen.screens.first?.displayID
+        return NSScreen.screens.map { screen in
+            DisplayMenuEntry(
+                id: Int(screen.displayID),
+                name: screen.localizedName,
+                isPrimary: screen.displayID == primaryID
+            )
+        }
+    }
+
+    static func displayMenuLabel(
+        for display: DisplayMenuEntry,
+        in displays: [DisplayMenuEntry]
+    ) -> String {
+        let matching = displays.filter { $0.name == display.name }
+        guard matching.count > 1 else { return display.name }
+        if display.isPrimary {
+            return "\(display.name) (Primary)"
+        }
+        let nonPrimary = matching.filter { !$0.isPrimary }
+        guard let index = nonPrimary.firstIndex(where: { $0.id == display.id }) else {
+            return display.name
+        }
+        let ordinalBase = matching.contains { $0.isPrimary } ? 2 : 1
+        return "\(display.name) (\(index + ordinalBase))"
+    }
+
+    static func makePinIndicatorToThisScreenMenuItem(
+        currentDisplay: DisplayMenuEntry?,
+        displays: [DisplayMenuEntry],
+        pinnedDisplayId: Int?,
+        target: AnyObject?,
+        action: Selector
+    ) -> NSMenuItem? {
+        guard displays.count > 1 || pinnedDisplayId != nil,
+              let currentDisplay else { return nil }
+        let isPinnedHere = (pinnedDisplayId == currentDisplay.id)
+        let item = NSMenuItem(
+            title: "Pin Indicator to This Screen",
+            action: action,
+            keyEquivalent: ""
+        )
+        item.target = target
+        item.state = isPinnedHere ? .on : .off
+        item.representedObject = currentDisplay.id
+        item.image = NSImage(
+            systemSymbolName: isPinnedHere ? "pin.fill" : "pin",
+            accessibilityDescription: "Pin Indicator to This Screen"
+        )
+        item.image?.size = NSSize(width: 14, height: 14)
+        item.badge = NSMenuItemBadge(string: displayMenuLabel(for: currentDisplay, in: displays))
+        return item
+    }
+
+    static func makeIndicatorDisplayMenuItem(
+        displays: [DisplayMenuEntry],
+        currentDisplayID: Int?,
+        pinnedDisplayId: Int?,
+        target: AnyObject?,
+        followAction: Selector,
+        selectDisplayAction: Selector
+    ) -> NSMenuItem? {
+        guard displays.count > 1 || pinnedDisplayId != nil else { return nil }
+        let item = NSMenuItem(title: "Indicator Display", action: nil, keyEquivalent: "")
+        item.image = NSImage(systemSymbolName: "display", accessibilityDescription: "Indicator Display")
+        item.image?.size = NSSize(width: 14, height: 14)
+
+        let matchedPinned = pinnedDisplayId.flatMap { pid in displays.first { $0.id == pid } }
+        if pinnedDisplayId == nil {
+            item.badge = NSMenuItemBadge(string: "Follow Active")
+        } else if let matchedPinned {
+            if matchedPinned.id == currentDisplayID {
+                item.badge = nil
+            } else {
+                item.badge = NSMenuItemBadge(string: displayMenuLabel(for: matchedPinned, in: displays))
+            }
+        } else {
+            item.badge = NSMenuItemBadge(string: "Disconnected")
+        }
+
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+
+        let followItem = NSMenuItem(
+            title: "Follow Active Screen",
+            action: followAction,
+            keyEquivalent: ""
+        )
+        followItem.target = target
+        followItem.state = (pinnedDisplayId == nil) ? .on : .off
+        submenu.addItem(followItem)
+        submenu.addItem(.separator())
+
+        for display in displays {
+            let baseName = displayMenuLabel(for: display, in: displays)
+            let suffix = (display.id == currentDisplayID && displays.count > 1) ? " (This Screen)" : ""
+            let entry = NSMenuItem(
+                title: "\(baseName)\(suffix)",
+                action: selectDisplayAction,
+                keyEquivalent: ""
+            )
+            entry.target = target
+            entry.representedObject = display.id
+            entry.state = (pinnedDisplayId == display.id) ? .on : .off
+            submenu.addItem(entry)
+        }
+
+        if pinnedDisplayId != nil, matchedPinned == nil {
+            let disconnectedItem = NSMenuItem(title: "Disconnected Display", action: nil, keyEquivalent: "")
+            disconnectedItem.isEnabled = false
+            disconnectedItem.state = .on
+            submenu.addItem(disconnectedItem)
+        }
+
+        item.submenu = submenu
+        return item
+    }
+
+    static func updateIndicatorDisplayMenuItem(
+        _ item: NSMenuItem,
+        displays: [DisplayMenuEntry],
+        currentDisplayID: Int?,
+        pinnedDisplayId: Int?,
+        target: AnyObject?,
+        followAction: Selector,
+        selectDisplayAction: Selector
+    ) {
+        guard let built = makeIndicatorDisplayMenuItem(
+            displays: displays,
+            currentDisplayID: currentDisplayID,
+            pinnedDisplayId: pinnedDisplayId,
+            target: target,
+            followAction: followAction,
+            selectDisplayAction: selectDisplayAction
+        ) else {
+            item.isHidden = true
+            item.badge = nil
+            item.submenu = nil
+            return
+        }
+        item.isHidden = false
+        item.title = built.title
+        item.image = built.image
+        item.badge = built.badge
+        item.submenu = built.submenu
+    }
+
+    private func activeWindowScreen() -> NSScreen? {
+        [NSApp.keyWindow?.screen, NSApp.mainWindow?.screen, currentMenuBarScreen()]
+            .compactMap { $0 }
+            .first
+    }
+
+    private func refreshWindowMenuIndicatorDisplayItem(in windowsMenu: NSMenu) {
+        guard let item = windowsMenu.items.first(where: {
+            $0.identifier == MainMenuBuilder.indicatorDisplayMenuItemIdentifier
+        }) else {
+            return
+        }
+        let displays = currentDisplayMenuEntries()
+        let currentDisplayID = activeWindowScreen().map { Int($0.displayID) }
+        Self.updateIndicatorDisplayMenuItem(
+            item,
+            displays: displays,
+            currentDisplayID: currentDisplayID,
+            pinnedDisplayId: appState.settingsManager.pinnedDisplayId,
+            target: self,
+            followAction: #selector(selectFollowActiveScreenFromMenu),
+            selectDisplayAction: #selector(selectIndicatorDisplayFromMenu(_:))
+        )
+    }
+
+    private func activeWindowOrMenuDisplayID() -> Int? {
+        if let menuBarScreenDisplayID {
+            return menuBarScreenDisplayID
+        }
+        return activeWindowScreen().map { Int($0.displayID) }
+    }
+
+    @objc func togglePinIndicatorToThisScreen(_ sender: NSMenuItem) {
+        let targetDisplayID = (sender.representedObject as? Int) ?? activeWindowOrMenuDisplayID()
+        guard let targetDisplayID else { return }
+        if appState.settingsManager.pinnedDisplayId == targetDisplayID {
+            appState.settingsManager.pinnedDisplayId = nil
+            appState.settingsManager.glassCircleDisplayID = nil
+        } else {
+            appState.settingsManager.pinnedDisplayId = targetDisplayID
+        }
+        appState.repositionAllIndicatorsForDisplayChange()
+        rebuildMenu()
+    }
+
+    @objc func selectFollowActiveScreenFromMenu() {
+        appState.settingsManager.pinnedDisplayId = nil
+        appState.settingsManager.glassCircleDisplayID = nil
+        appState.repositionAllIndicatorsForDisplayChange()
+        rebuildMenu()
+    }
+
+    @objc func selectIndicatorDisplayFromMenu(_ sender: NSMenuItem) {
+        guard let displayID = sender.representedObject as? Int else { return }
+        appState.settingsManager.pinnedDisplayId = displayID
+        appState.repositionAllIndicatorsForDisplayChange()
+        rebuildMenu()
+    }
+
     @objc private func openLabsSettings() {
         appState.openLabsSettings()
     }
 
-    @objc private func selectGlassPillForm() {
+    private func disableGlassCircleIfEnabled() {
         guard appState.settingsManager.glassCircleEnabled else { return }
         appState.settingsManager.glassCircleEnabled = false
         appState.analyticsManager.recordLabsFeatureFlagChanged(
@@ -797,32 +1074,109 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             autoEnabledExtendedTelemetry: false
         )
         appState.analyticsManager.syncLabsTelemetryProperties()
+    }
+
+    @objc private func selectGlassPillForm() {
+        guard appState.settingsManager.glassCircleEnabled else { return }
+        disableGlassCircleIfEnabled()
         rebuildMenu()
     }
 
-    @objc private func selectGlassCircleForm() {
-        guard !appState.settingsManager.glassCircleEnabled else { return }
-        let prevLabs = appState.settingsManager.currentLabsFlags
-        appState.settingsManager.glassCircleEnabled = true
-        let nextLabs = appState.settingsManager.currentLabsFlags
-        let didAutoEnable = SettingsManager.shouldAutoEnableExtendedTelemetry(
+    static func glassCircleMenuActivationRequiresTelemetryDisclosure(settings: SettingsManager) -> Bool {
+        guard !settings.glassCircleEnabled else { return false }
+        let prevLabs = settings.currentLabsFlags
+        let nextLabs = SettingsManager.LabsFlagsSnapshot(
+            allIndicators: prevLabs.allIndicators,
+            clearGlassPill: prevLabs.clearGlassPill,
+            glassCircle: true,
+            liveFieldStreaming: prevLabs.liveFieldStreaming,
+            meetingTags: prevLabs.meetingTags,
+            smartAutoStop: prevLabs.smartAutoStop
+        )
+        return SettingsManager.shouldAutoEnableExtendedTelemetry(
             previous: prevLabs,
             next: nextLabs,
             explicitExtendedTelemetryInPatch: false,
-            analyticsEnabled: appState.settingsManager.analyticsEnabled,
-            hipaaMode: appState.settingsManager.hipaaMode,
-            currentExtendedTelemetry: appState.settingsManager.extendedTelemetryEnabled
+            analyticsEnabled: settings.analyticsEnabled,
+            hipaaMode: settings.hipaaMode,
+            currentExtendedTelemetry: settings.extendedTelemetryEnabled
         )
-        if didAutoEnable {
-            appState.setExtendedTelemetryEnabled(true, source: "labs_auto_enable")
+    }
+
+    static func glassCircleMenuItemTitle(settings: SettingsManager) -> String {
+        glassCircleMenuActivationRequiresTelemetryDisclosure(settings: settings)
+            ? "Glass Circle…"
+            : "Glass Circle"
+    }
+
+    @discardableResult
+    static func applyGlassCircleMenuSelection(
+        settings: SettingsManager,
+        analytics: AnalyticsManager,
+        openIndicatorSettings: () -> Void
+    ) -> Bool {
+        guard settings.glassPillForm != .circle else { return false }
+        if glassCircleMenuActivationRequiresTelemetryDisclosure(settings: settings) {
+            openIndicatorSettings()
+            return false
         }
-        appState.analyticsManager.recordLabsFeatureFlagChanged(
-            flag: "glass_circle",
-            enabled: true,
-            autoEnabledExtendedTelemetry: didAutoEnable
+        let previousStyle = settings.dictationIndicatorStyle
+        let previousLayout = settings.bottomPillLayout
+        let wasEnabled = settings.glassCircleEnabled
+        settings.dictationIndicatorStyle = .bottomPill
+        settings.bottomPillLayout = .glass
+        settings.glassCircleEnabled = true
+        var shouldSyncTelemetry = false
+        if previousStyle != .bottomPill || previousLayout != .glass {
+            analytics.recordIndicatorSelection(
+                wing: "dictation",
+                style: DictationIndicatorStyle.bottomPill.rawValue,
+                layout: BottomPillLayout.glass.rawValue,
+                previousStyle: previousStyle.rawValue,
+                source: "menu_bar"
+            )
+            shouldSyncTelemetry = true
+        }
+        if !wasEnabled {
+            analytics.recordLabsFeatureFlagChanged(
+                flag: "glass_circle",
+                enabled: true,
+                autoEnabledExtendedTelemetry: false
+            )
+            shouldSyncTelemetry = true
+        }
+        if shouldSyncTelemetry {
+            analytics.syncLabsTelemetryProperties()
+        }
+        return true
+    }
+
+    @objc private func selectGlassCircleForm() {
+        if Self.applyGlassCircleMenuSelection(
+            settings: appState.settingsManager,
+            analytics: appState.analyticsManager,
+            openIndicatorSettings: { [weak self] in
+                self?.appState.openIndicatorSettings(anchor: "sec-glass-form")
+            }
+        ) {
+            rebuildMenu()
+        }
+    }
+
+    private func makeGlassCircleMenuItem(isCircle: Bool) -> NSMenuItem {
+        let needsDisclosure = Self.glassCircleMenuActivationRequiresTelemetryDisclosure(settings: appState.settingsManager)
+        let item = NSMenuItem(
+            title: Self.glassCircleMenuItemTitle(settings: appState.settingsManager),
+            action: #selector(selectGlassCircleForm),
+            keyEquivalent: ""
         )
-        appState.analyticsManager.syncLabsTelemetryProperties()
-        rebuildMenu()
+        item.target = self
+        item.state = isCircle ? .on : .off
+        item.badge = NSMenuItemBadge(string: "Beta")
+        if needsDisclosure {
+            item.toolTip = "Opens Indicator settings — turning on a Beta feature also turns on Extended telemetry."
+        }
+        return item
     }
 
     @objc private func toggleGlassCirclePositionPinnedFromMenu() {
@@ -838,7 +1192,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func buildDictationIndicatorMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        let isCircle = appState.settingsManager.glassCircleEnabled
+        let isCircle = appState.settingsManager.glassPillForm == .circle
         if appState.settingsManager.isGlassOnlyIndicators {
             let pillItem = NSMenuItem(
                 title: "Glass Pill",
@@ -849,15 +1203,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             pillItem.state = isCircle ? .off : .on
             menu.addItem(pillItem)
 
-            let circleItem = NSMenuItem(
-                title: "Glass Circle",
-                action: #selector(selectGlassCircleForm),
-                keyEquivalent: ""
-            )
-            circleItem.target = self
-            circleItem.state = isCircle ? .on : .off
-            circleItem.badge = NSMenuItemBadge(string: "Beta")
-            menu.addItem(circleItem)
+            menu.addItem(makeGlassCircleMenuItem(isCircle: isCircle))
 
             menu.addItem(.separator())
             let labsItem = NSMenuItem(
@@ -893,14 +1239,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             )
             item.target = self
             item.representedObject = style.rawValue
-            item.state = (style == current) ? .on : .off
+            item.state = (style == current && !(style == .bottomPill && isCircle)) ? .on : .off
             if let sizeLabel = style.sizeLabel {
                 item.badge = NSMenuItemBadge(string: sizeLabel)
             }
             menu.addItem(item)
         }
 
-        classicStyles.forEach(addStyleItem)
+        for style in classicStyles {
+            addStyleItem(style)
+            if style == .bottomPill {
+                menu.addItem(makeGlassCircleMenuItem(isCircle: isCircle))
+            }
+        }
         menu.addItem(.separator())
         microStyles.forEach(addStyleItem)
         return menu
@@ -1117,33 +1468,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     "app_name": detectedMeeting.app.name,
                     "has_calendar_hint": detectedMeeting.calendarHint != nil
                 ])
-                if let rawContinuingID = response.notification.request.content.userInfo[MeetingPromptNotifier.userInfoContinuingMeetingIDKey] as? String,
-                   let continuingID = UUID(uuidString: rawContinuingID) {
-                    let started = await self.appState.continueMeetingRecording(
-                        meetingID: continuingID,
-                        detectedApp: detectedMeeting.app,
-                        lifecycleMeeting: detectedMeeting,
-                        startOrigin: .prompt
-                    )
-                    if !started
-                        && !self.appState.isRecording
-                        && !self.appState.isStartingRecording
-                        && !self.appState.isFinishingCapture
-                        && self.appState.meetingRecorderManager?.isRecording != true {
-                        await self.appState.startMeetingRecording(
-                            lifecycleMeeting: detectedMeeting,
-                            recordingOriginOverride: .promptAccepted,
-                            startOrigin: .prompt,
-                            allowAutoContinuation: false
-                        )
-                    }
-                } else {
-                    await self.appState.startMeetingRecording(
-                        lifecycleMeeting: detectedMeeting,
-                        recordingOriginOverride: .promptAccepted,
-                        startOrigin: .prompt
-                    )
-                }
+                let continuingID = (response.notification.request.content.userInfo[MeetingPromptNotifier.userInfoContinuingMeetingIDKey] as? String)
+                    .flatMap(UUID.init(uuidString:))
+                await self.appState.startFromDetectedPrompt(
+                    detectedMeeting,
+                    continuingMeetingID: continuingID,
+                    showCompanionStarting: false
+                )
                 self.rebuildMenu()
                 return
             }
@@ -1155,11 +1486,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     "has_calendar_hint": detectedMeeting.calendarHint != nil,
                     "force_new": true
                 ])
-                await self.appState.startMeetingRecording(
-                    lifecycleMeeting: detectedMeeting,
-                    recordingOriginOverride: .promptAccepted,
-                    startOrigin: .prompt,
-                    allowAutoContinuation: false
+                await self.appState.startFromDetectedPrompt(
+                    detectedMeeting,
+                    forceNew: true,
+                    showCompanionStarting: false
                 )
                 self.rebuildMenu()
                 return
@@ -1626,6 +1956,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             Self.log.warning("Failed to apply activation policy desiredPolicy=\(desiredPolicy.rawValue, privacy: .public)")
             return false
         }
+        appState.indicatorRouter?.handleActivationPolicyChange()
         if let previouslyKeyWindow, previouslyKeyWindow.isVisible {
             NSApp.activate()
             previouslyKeyWindow.makeKeyAndOrderFront(nil)
@@ -1637,31 +1968,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// Space visibility. Temporarily using `.accessory` while a foreign full-screen app
     /// is frontmost allows floating indicator panels to appear inside that Space without
     /// altering the user's Dock setting on regular desktop Spaces.
-    private func syncActivationPolicyForFullScreen(repositionIfChanged: Bool, preserveKeyWindow: Bool) {
-        guard !isSyncingActivationPolicy else { return }
-        isSyncingActivationPolicy = true
-        defer { isSyncingActivationPolicy = false }
-
-        let isActive = NSApp.isActive
-        if isActive {
-            lastDetectedFullScreenAppOnTop = false
-        } else if let detected = FullScreenFrontmostDetector.isFullScreenAppOnTop() {
-            lastDetectedFullScreenAppOnTop = detected
-        }
-
-        let desired = FullScreenActivationPolicy.desiredPolicy(
-            showInDock: appState.settingsManager.showInDock,
-            isParkedInMenuBar: isParkedInMenuBar,
-            isAppActive: isActive,
-            isFullScreenAppOnTop: lastDetectedFullScreenAppOnTop
-        )
-        let previousPolicy = NSApp.activationPolicy()
-        let changed = applyActivationPolicy(desired, preserveKeyWindow: preserveKeyWindow)
-        if changed && repositionIfChanged && previousPolicy != .accessory && desired == .accessory {
-            IndicatorOverlayWindowSupport.withForcedSpaceReattach {
-                appState.repositionAllIndicatorsForDisplayChange()
-            }
-        }
+    private func syncActivationPolicyForFullScreen(repositionIfChanged: Bool, preserveKeyWindow: Bool, forceRefresh: Bool = false, repositionOnAsyncTransition: Bool = false) {
+        fullScreenPolicyController.sync(repositionIfChanged: repositionIfChanged, preserveKeyWindow: preserveKeyWindow, forceRefresh: forceRefresh, repositionOnAsyncTransition: repositionOnAsyncTransition)
     }
 
     /// Set by ⌘Q: Resonant was put away to the menu bar and gave up its Dock
@@ -1684,8 +1992,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             window.close()
         }
         isParkedInMenuBar = true
+        fullScreenPolicyController.cancelPendingProbe()
         if NSApp.activationPolicy() != .accessory {
-            NSApp.setActivationPolicy(.accessory)
+            if NSApp.setActivationPolicy(.accessory) {
+                appState.indicatorRouter?.handleActivationPolicyChange()
+            }
         }
         // Hand focus back to whatever you were using before Resonant. Not
         // `hide`: that would also hide the notch and the meeting companion.
@@ -1711,7 +2022,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 guard let self, self.isParkedInMenuBar,
                       let window, Self.isAppWindow(window) else { return }
                 self.isParkedInMenuBar = false
-                self.syncActivationPolicyForFullScreen(repositionIfChanged: false, preserveKeyWindow: true)
+                self.syncActivationPolicyForFullScreen(repositionIfChanged: false, preserveKeyWindow: true, forceRefresh: true)
             }
         }
     }
@@ -1728,9 +2039,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 target: self,
                 togglePinCirclePosition: #selector(toggleGlassCirclePositionPinnedFromMenu),
                 resetCirclePosition: #selector(resetGlassCirclePositionFromMenu),
-                resetPillPosition: #selector(resetPillPosition)
+                resetPillPosition: #selector(resetPillPosition),
+                togglePinIndicatorToThisScreen: #selector(togglePinIndicatorToThisScreen(_:))
             )
         )
+        built.windowsMenu.delegate = self
         NSApp.mainMenu = built.mainMenu
         NSApp.windowsMenu = built.windowsMenu
         NSApp.helpMenu = built.helpMenu
@@ -1739,6 +2052,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(checkForUpdates) {
             return updaterController?.updater.canCheckForUpdates ?? false
+        }
+        if menuItem.action == #selector(togglePinIndicatorToThisScreen(_:)) {
+            let displays = currentDisplayMenuEntries()
+            let shouldShow = displays.count > 1 || appState.settingsManager.pinnedDisplayId != nil
+            let screen = (statusMenu != nil && menuItem.menu === statusMenu)
+                ? currentMenuBarScreen()
+                : activeWindowScreen()
+            let displayID = screen.map { Int($0.displayID) }
+            let matchedEntry = displayID.flatMap { id in displays.first { $0.id == id } }
+            menuItem.isHidden = !shouldShow
+            menuItem.representedObject = displayID
+            menuItem.isEnabled = shouldShow && displayID != nil
+            menuItem.state = (displayID != nil && appState.settingsManager.pinnedDisplayId == displayID) ? .on : .off
+            if let matchedEntry {
+                menuItem.badge = NSMenuItemBadge(string: Self.displayMenuLabel(for: matchedEntry, in: displays))
+            } else {
+                menuItem.badge = screen.map { NSMenuItemBadge(string: $0.localizedName) }
+            }
+            return menuItem.isEnabled
         }
         if menuItem.action == #selector(toggleGlassCirclePositionPinnedFromMenu) {
             let isCircle = appState.settingsManager.glassPillForm == .circle

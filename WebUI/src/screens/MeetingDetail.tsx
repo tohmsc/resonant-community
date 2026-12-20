@@ -3,6 +3,7 @@ import { Tabs } from "@base-ui/react/tabs";
 import { Menu } from "@base-ui/react/menu";
 import {
   call,
+  isMeetingNotesConflict,
   onPush,
   type AskAnswer,
   type AskRecipe,
@@ -12,6 +13,7 @@ import {
   type MeetingDetail,
   type MeetingScreenScene,
   type MeetingTemplateDTO,
+  type MeetingUpdateResult,
   type ProjectTemplateSummary,
   type SpeakerVoiceStatus,
   type TagSummary,
@@ -19,10 +21,12 @@ import {
 import { AIActivityBanner, AIStatusPill, useAIStatus } from "../components/AIStatusPill";
 import { AskTemplatesManager } from "../components/AskTemplatesManager";
 import { Icons } from "../components/Icons";
+import { FolderGlyph } from "../components/FolderEmoji";
 import { MicPicker, Notes } from "../components/MeetingPanel";
 import { MeetingScreenTimeline, type CorrelatedTranscriptTurn } from "../components/MeetingScreenTimeline";
 import { BrandMark } from "../components/AppLogo";
-import { autoStopHeadline, autoStopLeft, liveElapsed, useOptionalMeetings } from "../meetings";
+import { autoStopHeadline, autoStopLeft, liveElapsed, useMeetingsNow, useOptionalMeetings } from "../meetings";
+import type { LiveMeeting } from "../bridge";
 import { PersonFace } from "../components/PersonFace";
 import { MenuSpecButton, MenuSpecItems, type MenuEntry } from "../components/ContextMenu";
 import { CompanyMark, ItemMenu, MeetingOrganizePopover, type Scope } from "../components/Organize";
@@ -38,6 +42,18 @@ import {
 import "./meeting-detail.css";
 import { fileManagerName, isWindowsPlatform } from "../platform";
 import { formatActionDue, stripDuplicateActionItemsSection } from "../meetingActionItems";
+import {
+  clearActiveNotesBase,
+  clearSavedDraftRevision,
+  computeMeetingDraft,
+  getEffectiveExpectedNotesBase,
+  getInitialMeetingDraft,
+  hasNotesDraftConflict,
+  rebaseNotesDraftOnLatest,
+  setActiveNotesBase,
+  syncMatchedNotesBase,
+  updateDraftEntry,
+} from "../meetingEditDrafts";
 
 // The meeting page: a compact header (when, how long, on what, merged people &
 // organization context), Notes and Transcript as tabs in a scrolling document,
@@ -72,6 +88,43 @@ const stamp = (s: number) => {
   const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), sec = t % 60;
   return h ? `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}` : `${m}:${String(sec).padStart(2, "0")}`;
 };
+
+function NotesDraftConflictBanner({ onMerge }: { onMerge: () => void }) {
+  return (
+    <div className="scr-err" role="alert">
+      <span>Personal notes were updated while you were editing. Merge before saving so nothing is lost.</span>
+      <button type="button" className="btn g sm" onClick={onMerge}>
+        Merge with latest notes
+      </button>
+    </div>
+  );
+}
+
+const NOTES_CONFLICT_ERROR =
+  "Personal notes were updated while you were editing. Merge before saving so nothing is lost.";
+const NOTES_MATCHED_RETRY_NOTICE =
+  "Personal notes were updated elsewhere to match part of your draft. Click Save notes again to save the remaining edits.";
+
+async function continueMeetingCall(
+  meetings: ReturnType<typeof useOptionalMeetings>,
+  meetingId: string,
+): Promise<string | null> {
+  if (meetings) return meetings.continueMeeting(meetingId);
+  await call("meetings.continue", { meetingId });
+  return null;
+}
+
+async function commitFolderAssignment(
+  meetingId: string,
+  prevFolderId: string | null | undefined,
+  nextFolderId: string | null,
+): Promise<void> {
+  if (nextFolderId) {
+    await call("org.addToFolder", { itemId: meetingId, folderId: nextFolderId });
+  } else if (prevFolderId) {
+    await call("org.removeFromFolder", { itemId: meetingId, folderId: prevFolderId });
+  }
+}
 
 // ── transcript ───────────────────────────────────────────────────────────
 
@@ -307,6 +360,49 @@ interface SpeakerRosterItem {
   reason: string | null;
 }
 
+function LiveMeetingElapsedText({ live }: { live: LiveMeeting }) {
+  const now = useMeetingsNow();
+  return <>{liveElapsed(live, now)}</>;
+}
+
+function LiveMeetingAutoStopBanner({
+  live,
+  busy,
+  onKeepRecording,
+}: {
+  live: LiveMeeting;
+  busy: boolean;
+  onKeepRecording: () => void;
+}) {
+  const now = useMeetingsNow();
+  const stopIn = autoStopLeft(live, now);
+  if (stopIn == null) return null;
+  return (
+    <div className="mp-alert mp-autostop" role="status">
+      <span>{autoStopHeadline(live)}. Recording stops in <b className="mp-count">{stopIn}s</b>.</span>
+      <button type="button" className="btn s sm" onClick={onKeepRecording} disabled={busy}>Keep recording</button>
+    </div>
+  );
+}
+
+function LiveRecordingAlerts({
+  audioHealth,
+  error,
+  actionError,
+}: {
+  audioHealth?: string | null;
+  error?: string | null;
+  actionError?: string | null;
+}) {
+  const liveAlert = error ?? audioHealth;
+  return (
+    <>
+      {liveAlert && <p className="mp-alert">{liveAlert}</p>}
+      {actionError && <p className="mp-alert" role="alert">{actionError}</p>}
+    </>
+  );
+}
+
 // ── page ─────────────────────────────────────────────────────────────────
 
 export function MeetingDetailScreen({
@@ -319,8 +415,10 @@ export function MeetingDetailScreen({
   selfEmails,
   initialTab,
   initialQuery,
+  openSeq,
   backLabel,
   onBack,
+  onDirtyChange,
   onOpenPerson,
   onOpenScope,
   onAutoTagged,
@@ -341,12 +439,15 @@ export function MeetingDetailScreen({
   selfEmails?: Set<string>;
   initialTab?: Tab;
   initialQuery?: string;
+  /** Increments on explicit open requests so reopening selects initialTab even if id matches. */
+  openSeq?: number;
   /** Open a company, folder or tag (leaves the meeting page). */
   onOpenScope?: (s: Scope) => void;
   /** Tags or folder changed: reload the snapshot. */
   onAutoTagged?: () => void;
   backLabel: string;
   onBack: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
   onOpenPerson: (key: string) => void;
   onNewFolder: (it: FeedItem) => void;
   onEditTags: (it: FeedItem) => void;
@@ -389,6 +490,7 @@ export function MeetingDetailScreen({
   const [pinnedSpeaker, setPinnedSpeaker] = useState<string | null>(null);
   const spksRef = useRef<HTMLDivElement>(null);
   const detailSeq = useRef(0);
+  const meetingEpochRef = useRef(0);
   const scroller = useRef<HTMLDivElement>(null);
   const flashTimer = useRef<number | null>(null);
   const detailsId = useId();
@@ -441,18 +543,68 @@ export function MeetingDetailScreen({
       });
   }, [id]);
 
+  // The saved record can appear only after recording starts, so ask again as
+  // the live phase moves on and whenever a new shared screen is captured.
+  const livePhaseHere = isLiveRecording || isLiveProcessing ? live?.phase : undefined;
   const liveLatestSceneId = live?.latestScreenScene?.id ?? null;
   useEffect(() => {
-    if (!isLiveRecording || !liveLatestSceneId) return;
+    if (!livePhaseHere) return;
     void load();
-  }, [isLiveRecording, liveLatestSceneId, load]);
+  }, [livePhaseHere, liveLatestSceneId, load]);
+
+  const notesDraftRevRef = useRef(0);
+  const titleDraftRevRef = useRef(0);
+  const editorDirty = computeMeetingDraft(id, m, {
+    editingNotes,
+    userNotesDraft,
+    postNotesDraft,
+    notesRev: 0,
+    editingTitle,
+    titleDraft,
+    titleRev: 0,
+  }) !== null;
+  const notesDraftConflict = editingNotes
+    && hasNotesDraftConflict(id, m, userNotesDraft, postNotesDraft);
+  const initNavRef = useRef<{ tab: Tab; query: string }>({
+    tab: initialTab ?? "notes",
+    query: initialQuery ?? "",
+  });
+  const lastOpenSeqRef = useRef<number | undefined>(openSeq);
+  useEffect(() => {
+    initNavRef.current = { tab: initialTab ?? "notes", query: initialQuery ?? "" };
+  }, [initialTab, initialQuery]);
+
+  useEffect(() => {
+    onDirtyChange?.(editorDirty);
+  }, [editorDirty, onDirtyChange]);
+
+  useEffect(() => () => {
+    onDirtyChange?.(false);
+  }, [onDirtyChange]);
 
   useEffect(() => {
     if (flashTimer.current != null) { clearTimeout(flashTimer.current); flashTimer.current = null; }
     if (ruleOfferTimer.current != null) { clearTimeout(ruleOfferTimer.current); ruleOfferTimer.current = null; }
-    setM(null); setError(null); setTab(initialTab ?? "notes"); setQuery(initialQuery ?? ""); setDetails(false); setFlash(null);
-    setEditingTitle(false); setEditingNotes(false); setRenamingSpeaker(null); setHoveredSpeaker(null); setPinnedSpeaker(null);
-    setRegenTemplateId(""); setRuleOfferState(null); setScreenUi((prev) => ({ ...prev, focusedSceneId: null, notice: null }));
+    const savedDraft = getInitialMeetingDraft(id);
+    notesDraftRevRef.current = savedDraft.notesRev;
+    titleDraftRevRef.current = savedDraft.titleRev;
+    if (savedDraft.editingNotes) {
+      setActiveNotesBase(id, { userNotes: savedDraft.baseUserNotes, postMeetingNotes: savedDraft.basePostNotes });
+    } else {
+      clearActiveNotesBase(id);
+    }
+    setBusyAction(false);
+    setRegenerating(false);
+    setNotesBusy(false);
+    setAutoTagging(false);
+    setM(null); setError(null); setTab(initNavRef.current.tab); setQuery(initNavRef.current.query); setDetails(false); setFlash(null);
+    setEditingTitle(savedDraft.editingTitle);
+    setTitleDraft(savedDraft.titleDraft);
+    setEditingNotes(savedDraft.editingNotes);
+    setUserNotesDraft(savedDraft.userNotesDraft);
+    setPostNotesDraft(savedDraft.postNotesDraft);
+    setRenamingSpeaker(null); setHoveredSpeaker(null); setPinnedSpeaker(null);
+    setRegenTemplateId(""); setRuleOfferState(null); setScreenUi({ focusedSceneId: null, capturing: false, notice: null });
     if (scroller.current) scroller.current.scrollTop = 0;
     void load();
     const unsub = onPush((e) => {
@@ -465,11 +617,20 @@ export function MeetingDetailScreen({
     });
     return () => {
       detailSeq.current += 1;
+      meetingEpochRef.current += 1;
       if (flashTimer.current != null) { clearTimeout(flashTimer.current); flashTimer.current = null; }
       if (ruleOfferTimer.current != null) { clearTimeout(ruleOfferTimer.current); ruleOfferTimer.current = null; }
       unsub();
     };
-  }, [load, loadRecipes, initialTab, initialQuery]);
+  }, [id, load, loadRecipes]);
+
+  useEffect(() => {
+    if (openSeq === undefined || openSeq === lastOpenSeqRef.current) return;
+    lastOpenSeqRef.current = openSeq;
+    setTab(initialTab ?? "notes");
+    setQuery(initialQuery ?? "");
+    if (scroller.current) scroller.current.scrollTop = 0;
+  }, [openSeq, initialTab, initialQuery]);
 
   useEffect(() => {
     if (!copied) return;
@@ -524,22 +685,26 @@ export function MeetingDetailScreen({
   const reloadOrg = () => onAutoTagged?.();
   const autoTag = async () => {
     if (!item || autoTagging) return;
+    const opEpoch = meetingEpochRef.current;
     setAutoTagging(true);
     setOrgError(null);
     try {
       const res = await enqueueAutoTag(item.id, item.tags ?? [], () => call("org.autoTag", { itemId: item.id }));
+      if (opEpoch !== meetingEpochRef.current) return;
       const seq = ++feedbackSeq.current;
       if (!res.ok) { setAutoTagFeedback({ kind: "error", seq }); return; }
       setAutoTagFeedback(res.added.length ? { kind: "added", tags: res.added, seq } : { kind: "none", seq });
       reloadOrg();
     } finally {
-      setAutoTagging(false);
+      if (opEpoch === meetingEpochRef.current) setAutoTagging(false);
     }
   };
   const editItemTags = async (transform: (current: string[]) => string[]) => {
     if (!item) return;
+    const opEpoch = meetingEpochRef.current;
     setOrgError(null);
     const res = await enqueueTagEdit(item.id, item.tags ?? [], transform, (next) => call("org.setTags", { itemId: item.id, tags: next }));
+    if (opEpoch !== meetingEpochRef.current) return;
     if (res.ok) {
       if (res.changed) reloadOrg();
     } else {
@@ -584,28 +749,44 @@ export function MeetingDetailScreen({
     }
     return map;
   }, [q, screenScenes, shownTurns]);
+  const applyScreenCaptureResult = useCallback(async (
+    res: { ok: boolean; scene?: MeetingScreenScene | null; error?: string | null },
+    opEpoch: number,
+  ) => {
+    if (opEpoch !== meetingEpochRef.current) return;
+    if (res.ok && res.scene) {
+      const sceneId = res.scene.id;
+      setScreenUi((prev) => ({ ...prev, focusedSceneId: sceneId }));
+      setTab("screens");
+      await load();
+      return;
+    }
+    const msg = res.error ?? "No active share or window could be captured.";
+    setScreenUi((prev) => ({ ...prev, notice: msg }));
+  }, [load]);
+
   const handleCaptureScreenNow = useCallback(async () => {
     if (!meetings?.captureScreenNow || screenUi.capturing) return;
+    const opEpoch = meetingEpochRef.current;
     setScreenUi((prev) => ({ ...prev, capturing: true, notice: null }));
     try {
       const res = await meetings.captureScreenNow();
-      if (res.ok && res.scene) {
-        const sceneId = res.scene.id;
-        setScreenUi((prev) => ({ ...prev, focusedSceneId: sceneId }));
-        setTab("screens");
-        await load();
-      } else {
-        const msg = res.error ?? "No active share or window could be captured.";
-        setScreenUi((prev) => ({ ...prev, notice: msg }));
-      }
+      await applyScreenCaptureResult(res, opEpoch);
     } catch (err) {
+      if (opEpoch !== meetingEpochRef.current) return;
       const msg = errorText(err);
       setScreenUi((prev) => ({ ...prev, notice: msg }));
     } finally {
-      setScreenUi((prev) => ({ ...prev, capturing: false }));
+      if (opEpoch === meetingEpochRef.current) {
+        setScreenUi((prev) => ({ ...prev, capturing: false }));
+      }
     }
-  }, [meetings, screenUi.capturing, load]);
+  }, [meetings, screenUi.capturing, applyScreenCaptureResult]);
   const speakers = useMemo(() => [...new Set(turns.map((t) => t.speaker).filter(Boolean))], [turns]);
+  const speakerIndexByName = useMemo(
+    () => new Map(speakers.map((s, idx) => [s, idx])),
+    [speakers],
+  );
   const speakerChips = useMemo(() => {
     const seen = new Map<string, string>();
     const aliases = m?.speakerAliases ?? {};
@@ -620,6 +801,13 @@ export function MeetingDetailScreen({
     }
     return [...seen.entries()].map(([key, label]) => ({ key, label }));
   }, [turns, m?.speakerAliases]);
+  const speakerChipKeyByLabel = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const ch of speakerChips) {
+      if (!map.has(ch.label)) map.set(ch.label, ch.key);
+    }
+    return map;
+  }, [speakerChips]);
 
   const people = useMemo(
     () => (m ? (m.people.length ? m.people : m.organizer ? [{ name: m.organizer, email: null }] : []) : []),
@@ -713,46 +901,125 @@ export function MeetingDetailScreen({
     if (res?.ok) setCopied(what);
   };
 
-  const run = (p: Promise<unknown>) => p.catch((e) => setError(errorText(e)));
+  const run = (p: Promise<unknown>) => {
+    const opEpoch = meetingEpochRef.current;
+    return p.catch((e) => {
+      if (opEpoch === meetingEpochRef.current) setError(errorText(e));
+    });
+  };
+
+  const cancelEmptyTitleEdit = () => {
+    if (!m) return;
+    titleDraftRevRef.current += 1;
+    setEditingTitle(false);
+    updateDraftEntry(m.id, m, {
+      editingNotes,
+      userNotesDraft,
+      postNotesDraft,
+      notesRev: notesDraftRevRef.current,
+      editingTitle: false,
+      titleDraft: "",
+      titleRev: titleDraftRevRef.current,
+    });
+  };
+
+  const finishTitleUpdate = (
+    updated: MeetingUpdateResult,
+    savingId: string,
+    savingEpoch: number,
+    savingRev: number,
+  ) => {
+    if (isMeetingNotesConflict(updated)) {
+      if (savingEpoch === meetingEpochRef.current) {
+        detailSeq.current += 1;
+        setM(updated.latest);
+      }
+      return;
+    }
+    clearSavedDraftRevision(savingId, "title", savingRev);
+    if (savingEpoch !== meetingEpochRef.current) return;
+    detailSeq.current += 1;
+    setM(updated);
+    if (titleDraftRevRef.current === savingRev) setEditingTitle(false);
+  };
 
   const saveTitle = async () => {
-    if (!m || busyAction) { setEditingTitle(false); return; }
+    if (busyAction) return;
+    if (!m) { setEditingTitle(false); return; }
     const next = titleDraft.trim();
-    if (!next || next === m.title) { setEditingTitle(false); return; }
+    if (!next || next === m.title) {
+      cancelEmptyTitleEdit();
+      return;
+    }
+    const savingId = m.id;
+    const savingEpoch = meetingEpochRef.current;
+    const savingRev = titleDraftRevRef.current;
     setBusyAction(true);
     setError(null);
     try {
-      const updated = await call("meetings.update", { id: m.id, customTitle: next });
-      setM(updated);
-      setEditingTitle(false);
+      const updated = await call("meetings.update", { id: savingId, customTitle: next });
+      finishTitleUpdate(updated, savingId, savingEpoch, savingRev);
     } catch (e) {
-      setError(errorText(e));
+      if (savingEpoch === meetingEpochRef.current) setError(errorText(e));
     } finally {
-      setBusyAction(false);
+      if (savingEpoch === meetingEpochRef.current) setBusyAction(false);
     }
+  };
+
+  const finishNotesUpdate = (
+    updated: MeetingUpdateResult,
+    savingId: string,
+    savingEpoch: number,
+    savingRev: number,
+  ) => {
+    if (isMeetingNotesConflict(updated)) {
+      syncMatchedNotesBase(savingId, updated.latest, userNotesDraft, postNotesDraft);
+      if (savingEpoch === meetingEpochRef.current) {
+        const hasDiverged = hasNotesDraftConflict(savingId, updated.latest, userNotesDraft, postNotesDraft);
+        detailSeq.current += 1;
+        setM(updated.latest);
+        setError(hasDiverged ? NOTES_CONFLICT_ERROR : NOTES_MATCHED_RETRY_NOTICE);
+      }
+      return;
+    }
+    clearSavedDraftRevision(savingId, "notes", savingRev);
+    if (savingEpoch !== meetingEpochRef.current) return;
+    detailSeq.current += 1;
+    setM(updated);
+    if (notesDraftRevRef.current === savingRev) setEditingNotes(false);
   };
 
   const saveNotes = async () => {
     if (!m || busyAction) return;
+    const expectedBase = getEffectiveExpectedNotesBase(m.id, m, userNotesDraft, postNotesDraft);
+    if (hasNotesDraftConflict(m.id, m, userNotesDraft, postNotesDraft, expectedBase)) {
+      setError(NOTES_CONFLICT_ERROR);
+      return;
+    }
+    const savingId = m.id;
+    const savingEpoch = meetingEpochRef.current;
+    const savingRev = notesDraftRevRef.current;
     setBusyAction(true);
     setError(null);
     try {
       const updated = await call("meetings.update", {
-        id: m.id,
+        id: savingId,
         userNotes: userNotesDraft,
         postMeetingNotes: postNotesDraft,
+        expectedUserNotes: expectedBase.userNotes,
+        expectedPostMeetingNotes: expectedBase.postMeetingNotes,
       });
-      setM(updated);
-      setEditingNotes(false);
+      finishNotesUpdate(updated, savingId, savingEpoch, savingRev);
     } catch (e) {
-      setError(errorText(e));
+      if (savingEpoch === meetingEpochRef.current) setError(errorText(e));
     } finally {
-      setBusyAction(false);
+      if (savingEpoch === meetingEpochRef.current) setBusyAction(false);
     }
   };
 
   const toggleActionItem = async (a: MeetingDetail["actionItems"][number]) => {
     if (!m || busyAction) return;
+    const opEpoch = meetingEpochRef.current;
     setBusyAction(true);
     setError(null);
     try {
@@ -765,16 +1032,21 @@ export function MeetingDetailScreen({
         done: !a.done,
         seconds: a.seconds,
       });
+      if (opEpoch !== meetingEpochRef.current) return;
+      detailSeq.current += 1;
       setM(updated);
     } catch (e) {
-      setError(errorText(e));
+      if (opEpoch === meetingEpochRef.current) setError(errorText(e));
     } finally {
-      setBusyAction(false);
+      if (opEpoch === meetingEpochRef.current) setBusyAction(false);
     }
   };
 
+  const regenBlocked = regenerating || isLiveRecording || isLiveProcessing || Boolean(m?.isEnhancingNotes);
+
   const regenerateNotes = async (overrideTemplateId?: string) => {
-    if (!m || regenerating) return;
+    if (!m || regenBlocked) return;
+    const opEpoch = meetingEpochRef.current;
     const effectiveTemplate = overrideTemplateId !== undefined ? overrideTemplateId : regenTemplateId;
     if (overrideTemplateId !== undefined) setRegenTemplateId(overrideTemplateId);
     setRegenerating(true);
@@ -784,11 +1056,13 @@ export function MeetingDetailScreen({
         id: m.id,
         templateId: effectiveTemplate || null,
       });
+      if (opEpoch !== meetingEpochRef.current) return;
+      detailSeq.current += 1;
       setM(updated);
     } catch (e) {
-      setError(errorText(e));
+      if (opEpoch === meetingEpochRef.current) setError(errorText(e));
     } finally {
-      setRegenerating(false);
+      if (opEpoch === meetingEpochRef.current) setRegenerating(false);
     }
   };
 
@@ -796,6 +1070,7 @@ export function MeetingDetailScreen({
     if (!m || busyAction) return;
     const clean = label.trim();
     if (!clean) return;
+    const opEpoch = meetingEpochRef.current;
     setBusyAction(true);
     setError(null);
     try {
@@ -805,20 +1080,23 @@ export function MeetingDetailScreen({
         label: clean,
         confirmVoice: true,
       });
+      if (opEpoch !== meetingEpochRef.current) return;
+      detailSeq.current += 1;
       setM(updated);
       setHoveredSpeaker(null);
       setPinnedSpeaker(null);
       setRenamingSpeaker(null);
       setSpeakerDraft("");
     } catch (e) {
-      setError(errorText(e));
+      if (opEpoch === meetingEpochRef.current) setError(errorText(e));
     } finally {
-      setBusyAction(false);
+      if (opEpoch === meetingEpochRef.current) setBusyAction(false);
     }
   };
 
   const submitSpeakerRename = async () => {
     if (!m || !renamingSpeaker || busyAction) return;
+    const opEpoch = meetingEpochRef.current;
     const clean = speakerDraft.trim();
     setBusyAction(true);
     setError(null);
@@ -829,20 +1107,23 @@ export function MeetingDetailScreen({
         label: clean,
         ...(clean ? { confirmVoice: true } : {}),
       });
+      if (opEpoch !== meetingEpochRef.current) return;
+      detailSeq.current += 1;
       setM(updated);
       setRenamingSpeaker(null);
       setPinnedSpeaker(null);
       setHoveredSpeaker(null);
       setSpeakerDraft("");
     } catch (e) {
-      setError(errorText(e));
+      if (opEpoch === meetingEpochRef.current) setError(errorText(e));
     } finally {
-      setBusyAction(false);
+      if (opEpoch === meetingEpochRef.current) setBusyAction(false);
     }
   };
 
   const handleAppleNotes = async () => {
     if (!m || notesBusy) return;
+    const opEpoch = meetingEpochRef.current;
     setNotesBusy(true);
     setError(null);
     try {
@@ -850,6 +1131,7 @@ export function MeetingDetailScreen({
         await call("appleNotes.openNote", { id });
       } else {
         const res = await call("appleNotes.syncMeeting", { id });
+        if (opEpoch !== meetingEpochRef.current) return;
         if (!res.ok) {
           setError(res.error ?? "Could not back up this meeting to Apple Notes.");
           return;
@@ -858,13 +1140,13 @@ export function MeetingDetailScreen({
         setCopied("appleNotes");
       }
     } catch (e) {
-      setError(errorText(e));
+      if (opEpoch === meetingEpochRef.current) setError(errorText(e));
     } finally {
-      setNotesBusy(false);
+      if (opEpoch === meetingEpochRef.current) setNotesBusy(false);
     }
   };
 
-  if (error && !m) {
+  if (error && !m && !isLiveRecording) {
     return (
       <section className="md-shell">
         <div className="md-scroll" ref={scroller}>
@@ -879,6 +1161,7 @@ export function MeetingDetailScreen({
     );
   }
 
+  const fallbackTitle = isLiveRecording ? live?.title || "Current recording" : "Meeting";
   const start = m ? new Date(m.scheduledStart ?? m.startedAt) : null;
   const recStart = m ? new Date(m.startedAt) : null;
   const recEnd = m?.endedAt ? new Date(m.endedAt) : m && recStart ? new Date(recStart.getTime() + m.durationSeconds * 1000) : null;
@@ -900,19 +1183,20 @@ export function MeetingDetailScreen({
     && meetings?.data?.live?.phase !== "processing";
   const handleContinue = async () => {
     if (busyAction || meetings?.busy) return;
+    if (editorDirty) {
+      setError("Save or cancel your edits before continuing this meeting.");
+      return;
+    }
+    const opEpoch = meetingEpochRef.current;
     setBusyAction(true);
     setError(null);
     try {
-      if (meetings) {
-        const err = await meetings.continueMeeting(id);
-        if (err) setError(err);
-      } else {
-        await call("meetings.continue", { meetingId: id });
-      }
+      const err = await continueMeetingCall(meetings, id);
+      if (opEpoch === meetingEpochRef.current && err) setError(err);
     } catch (e) {
-      setError(errorText(e));
+      if (opEpoch === meetingEpochRef.current) setError(errorText(e));
     } finally {
-      setBusyAction(false);
+      if (opEpoch === meetingEpochRef.current) setBusyAction(false);
     }
   };
 
@@ -980,7 +1264,7 @@ export function MeetingDetailScreen({
     : "";
 
   return (
-    <section className={"md-shell" + (hasDock ? " has-dock" : "")} aria-busy={!m}>
+    <section className={"md-shell" + (hasDock ? " has-dock" : "")} aria-busy={!m && !isLiveRecording}>
       <div className="md-scroll" ref={scroller}>
         <div className="col md-page">
           <div className="md-top">
@@ -994,7 +1278,8 @@ export function MeetingDetailScreen({
                   <button
                     type="button"
                     className="btn g sm md-continue"
-                    disabled={busyAction || Boolean(meetings?.busy)}
+                    disabled={busyAction || Boolean(meetings?.busy) || editorDirty}
+                    title={editorDirty ? "Save or cancel your edits before continuing this meeting." : undefined}
                     onClick={() => void handleContinue()}
                   >
                     <Icons.mic />
@@ -1032,12 +1317,39 @@ export function MeetingDetailScreen({
                 <input
                   className="md-title-edit"
                   autoFocus
+                  disabled={busyAction}
                   value={titleDraft}
-                  onChange={(e) => setTitleDraft(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    titleDraftRevRef.current += 1;
+                    setTitleDraft(val);
+                    updateDraftEntry(id, m, {
+                      editingNotes,
+                      userNotesDraft,
+                      postNotesDraft,
+                      notesRev: notesDraftRevRef.current,
+                      editingTitle: true,
+                      titleDraft: val,
+                      titleRev: titleDraftRevRef.current,
+                    });
+                  }}
                   onBlur={() => void saveTitle()}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") { e.preventDefault(); void saveTitle(); }
-                    if (e.key === "Escape") { e.preventDefault(); setEditingTitle(false); }
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      titleDraftRevRef.current += 1;
+                      setEditingTitle(false);
+                      updateDraftEntry(id, m, {
+                        editingNotes,
+                        userNotesDraft,
+                        postNotesDraft,
+                        notesRev: notesDraftRevRef.current,
+                        editingTitle: false,
+                        titleDraft: "",
+                        titleRev: titleDraftRevRef.current,
+                      });
+                    }
                   }}
                   aria-label="Meeting title"
                 />
@@ -1052,7 +1364,7 @@ export function MeetingDetailScreen({
                     setEditingTitle(true);
                   }}
                 >
-                  {m?.title ?? item?.title ?? "Meeting"}
+                  {m?.title ?? item?.title ?? fallbackTitle}
                 </button>
               )}
             </h1>
@@ -1113,23 +1425,19 @@ export function MeetingDetailScreen({
 
               const fileInto = async (folderId: string | null, folderName?: string) => {
                 if (!m) return;
-                if (folderId) {
-                  await call("org.addToFolder", { itemId: m.id, folderId });
-                } else if (m.folderId) {
-                  await call("org.removeFromFolder", { itemId: m.id, folderId: m.folderId });
-                }
+                const opEpoch = meetingEpochRef.current;
+                await commitFolderAssignment(m.id, m.folderId, folderId);
+                if (opEpoch !== meetingEpochRef.current) return;
                 await load();
-                if (folderId && folderName && singleEligibleCompany) {
+                if (opEpoch === meetingEpochRef.current && folderId && folderName && singleEligibleCompany?.ruleOffer) {
                   const cid = singleEligibleCompany.id || `co_dom_${singleEligibleCompany.domain}`;
-                  if (singleEligibleCompany.ruleOffer) {
-                    setRuleOfferState({
-                      companyId: cid,
-                      companyName: singleEligibleCompany.name,
-                      folderId,
-                      folderName,
-                      phase: "ask",
-                    });
-                  }
+                  setRuleOfferState({
+                    companyId: cid,
+                    companyName: singleEligibleCompany.name,
+                    folderId,
+                    folderName,
+                    phase: "ask",
+                  });
                 }
               };
 
@@ -1138,9 +1446,11 @@ export function MeetingDetailScreen({
                 if (topSugg.folderID) {
                   await fileInto(topSugg.folderID, topSugg.name);
                 } else {
+                  const opEpoch = meetingEpochRef.current;
                   const created = await call("org.createFolder", { name: topSugg.name, itemId: m.id });
+                  if (opEpoch !== meetingEpochRef.current) return;
                   await load();
-                  if (created.folderId && singleEligibleCompany?.ruleOffer) {
+                  if (opEpoch === meetingEpochRef.current && created.folderId && singleEligibleCompany?.ruleOffer) {
                     const cid = singleEligibleCompany.id || `co_dom_${singleEligibleCompany.domain}`;
                     setRuleOfferState({
                       companyId: cid,
@@ -1172,7 +1482,7 @@ export function MeetingDetailScreen({
                           const target = folders.find((f) => f.id === v);
                           void fileInto(v || null, target?.name);
                         },
-                        options: folders.map((f) => ({ value: f.id, label: f.name })),
+                        options: folders.map((f) => ({ value: f.id, label: f.name, icon: <FolderGlyph emoji={f.emoji} /> })),
                       },
                       { type: "separator" as const },
                     ]
@@ -1321,7 +1631,7 @@ export function MeetingDetailScreen({
                             className="md-ctx-chip"
                             data-tip={`Filed by ${m.filedReason} · Click to change`}
                           >
-                            <Icons.folder />
+                            <FolderGlyph emoji={currentFolder.emoji} />
                             <span className="md-chip-n">{currentFolder.name}</span>
                             <Icons.chevDown />
                           </Menu.Trigger>
@@ -1340,7 +1650,7 @@ export function MeetingDetailScreen({
                           data-tip={`Project · Open ${dest.folder.name}`}
                           onClick={() => onOpenScope?.({ type: "folder", id: dest.folder!.id })}
                         >
-                          <Icons.folder />
+                          <FolderGlyph emoji={dest.folder.emoji} />
                           <span className="md-chip-n">{dest.folder.name}</span>
                         </button>
                       ) : null}
@@ -1469,14 +1779,12 @@ export function MeetingDetailScreen({
             {error && m && <p className="md-err" role="alert">{error}</p>}
           </header>
 
-          {isLiveRecording && live && meetings && (() => {
-            const stopIn = autoStopLeft(live, meetings.now);
-            return (
+          {isLiveRecording && live && meetings && (
               <section className="md-live" aria-label="Live meeting recording">
                 <div className="md-live-top">
                   <span className={"mc-rec" + (live.paused ? " paused" : "")} aria-hidden="true" />
                   <span className="md-live-status">{live.paused ? "Paused" : "Recording"}</span>
-                  <span className="md-live-time">{liveElapsed(live, meetings.now)}</span>
+                  <span className="md-live-time"><LiveMeetingElapsedText live={live} /></span>
                   <MicPicker />
                   <div className="md-live-acts">
                     <button type="button" className="btn s sm" onClick={() => void meetings.togglePause()} disabled={meetings.busy}>
@@ -1543,17 +1851,15 @@ export function MeetingDetailScreen({
                     {screenUi.notice && <p className="md-live-notice">{screenUi.notice}</p>}
                   </div>
                 )}
-                {stopIn != null && (
-                  <div className="mp-alert mp-autostop" role="status">
-                    <span>{autoStopHeadline(live)}. Recording stops in <b className="mp-count">{stopIn}s</b>.</span>
-                    <button type="button" className="btn s sm" onClick={() => void meetings.keepRecording()} disabled={meetings.busy}>Keep recording</button>
-                  </div>
-                )}
-                {(live.audioHealth || live.error) && <p className="mp-alert">{live.error ?? live.audioHealth}</p>}
-                <Notes key={live.startedAt ?? "idle"} initial={live.notes ?? ""} disabled={false} session={live.startedAt ?? null} />
+                <LiveMeetingAutoStopBanner
+                  live={live}
+                  busy={meetings.busy}
+                  onKeepRecording={() => void meetings.keepRecording()}
+                />
+                <LiveRecordingAlerts audioHealth={live.audioHealth} error={live.error} actionError={meetings.actionError} />
+                <Notes key={live.startedAt ?? "idle"} initial={live.notes ?? ""} disabled={live.phase !== "recording" || meetings.busy} session={live.startedAt ?? null} />
               </section>
-            );
-          })()}
+          )}
 
           {m && (
             <Tabs.Root className="md-tabs" value={tab} onValueChange={(v) => setTab(v as Tab)}>
@@ -1573,7 +1879,7 @@ export function MeetingDetailScreen({
                         <button
                           className="md-split-main"
                           type="button"
-                          disabled={regenerating}
+                          disabled={regenBlocked}
                           onClick={() => void regenerateNotes()}
                         >
                           <Icons.refresh />
@@ -1584,7 +1890,7 @@ export function MeetingDetailScreen({
                             className="md-split-chev"
                             aria-label="Choose note template"
                             data-tip="Choose note template"
-                            disabled={regenerating}
+                            disabled={regenBlocked}
                           >
                             <Icons.chevDown />
                           </Menu.Trigger>
@@ -1645,6 +1951,9 @@ export function MeetingDetailScreen({
                           onSwitchEngine={onOpenAISettings}
                         />
                       )}
+                      {!hasNotes && isLiveRecording && (
+                        <div className="empty">The summary and action items appear here after the recording ends.</div>
+                      )}
                       {!hasNotes && !enhancing && !isLiveRecording && (
                         <div className="empty">No notes for this meeting yet.{m.transcript ? " The transcript is under Transcript." : ""}</div>
                       )}
@@ -1692,6 +2001,8 @@ export function MeetingDetailScreen({
                     </ul>
                   </section>
                 )}
+                {/* While recording, the live editor above is the only place to write notes. */}
+                {!isLiveRecording && (
                 <section className="md-sec">
                   <div className="ins-card-head">
                     <h2 className="md-h">Your notes</h2>
@@ -1700,9 +2011,23 @@ export function MeetingDetailScreen({
                         type="button"
                         className="btn g sm"
                         onClick={() => {
-                          setUserNotesDraft(m.userNotes ?? "");
-                          setPostNotesDraft(m.postMeetingNotes ?? "");
+                          const nextUser = m.userNotes ?? "";
+                          const nextPost = m.postMeetingNotes ?? "";
+                          const base = { userNotes: nextUser, postMeetingNotes: nextPost };
+                          notesDraftRevRef.current += 1;
+                          setActiveNotesBase(m.id, base);
+                          setUserNotesDraft(nextUser);
+                          setPostNotesDraft(nextPost);
                           setEditingNotes(true);
+                          updateDraftEntry(m.id, m, {
+                            editingNotes: true,
+                            userNotesDraft: nextUser,
+                            postNotesDraft: nextPost,
+                            notesRev: notesDraftRevRef.current,
+                            editingTitle,
+                            titleDraft,
+                            titleRev: titleDraftRevRef.current,
+                          }, base);
                         }}
                       >
                         {m.userNotes || m.postMeetingNotes ? "Edit notes" : "Add notes"}
@@ -1711,12 +2036,45 @@ export function MeetingDetailScreen({
                   </div>
                   {editingNotes ? (
                     <div className="tpl-editor">
+                      {notesDraftConflict && (
+                        <NotesDraftConflictBanner
+                          onMerge={() => {
+                            notesDraftRevRef.current += 1;
+                            const merged = rebaseNotesDraftOnLatest(id, m, {
+                              editingNotes: true,
+                              userNotesDraft,
+                              postNotesDraft,
+                              notesRev: notesDraftRevRef.current,
+                              editingTitle,
+                              titleDraft,
+                              titleRev: titleDraftRevRef.current,
+                            });
+                            setUserNotesDraft(merged.userNotesDraft);
+                            setPostNotesDraft(merged.postNotesDraft);
+                            setError(null);
+                          }}
+                        />
+                      )}
                       <label className="field">
                         <span className="field-l">Meeting notes</span>
                         <textarea
                           className="md-notes-edit"
+                          disabled={busyAction}
                           value={userNotesDraft}
-                          onChange={(e) => setUserNotesDraft(e.target.value)}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            notesDraftRevRef.current += 1;
+                            setUserNotesDraft(val);
+                            updateDraftEntry(id, m, {
+                              editingNotes: true,
+                              userNotesDraft: val,
+                              postNotesDraft,
+                              notesRev: notesDraftRevRef.current,
+                              editingTitle,
+                              titleDraft,
+                              titleRev: titleDraftRevRef.current,
+                            });
+                          }}
                           placeholder="Notes captured during the meeting…"
                         />
                       </label>
@@ -1724,16 +2082,48 @@ export function MeetingDetailScreen({
                         <span className="field-l">Post-meeting notes</span>
                         <textarea
                           className="md-notes-edit"
+                          disabled={busyAction}
                           value={postNotesDraft}
-                          onChange={(e) => setPostNotesDraft(e.target.value)}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            notesDraftRevRef.current += 1;
+                            setPostNotesDraft(val);
+                            updateDraftEntry(id, m, {
+                              editingNotes: true,
+                              userNotesDraft,
+                              postNotesDraft: val,
+                              notesRev: notesDraftRevRef.current,
+                              editingTitle,
+                              titleDraft,
+                              titleRev: titleDraftRevRef.current,
+                            });
+                          }}
                           placeholder="Follow-up thoughts, decisions, context…"
                         />
                       </label>
                       <div className="md-notes-acts">
-                        <button type="button" className="btn p sm" disabled={busyAction} onClick={() => void saveNotes()}>
+                        <button type="button" className="btn p sm" disabled={busyAction || notesDraftConflict} onClick={() => void saveNotes()}>
                           {busyAction ? "Saving…" : "Save notes"}
                         </button>
-                        <button type="button" className="btn g sm" disabled={busyAction} onClick={() => setEditingNotes(false)}>
+                        <button
+                          type="button"
+                          className="btn g sm"
+                          disabled={busyAction}
+                          onClick={() => {
+                            notesDraftRevRef.current += 1;
+                            setEditingNotes(false);
+                            clearActiveNotesBase(id);
+                            updateDraftEntry(id, m, {
+                              editingNotes: false,
+                              userNotesDraft: "",
+                              postNotesDraft: "",
+                              notesRev: notesDraftRevRef.current,
+                              editingTitle,
+                              titleDraft,
+                              titleRev: titleDraftRevRef.current,
+                            });
+                          }}
+                        >
                           Cancel
                         </button>
                       </div>
@@ -1748,6 +2138,7 @@ export function MeetingDetailScreen({
                     </>
                   )}
                 </section>
+                )}
                 {m.bookmarks.length > 0 && (
                   <section className="md-sec">
                     <h2 className="md-h">Bookmarks</h2>
@@ -1939,7 +2330,7 @@ export function MeetingDetailScreen({
                   {shownTurns.map((t, i) => {
                     const same = !q && i > 0 && shownTurns[i - 1]!.speaker === t.speaker;
                     const resolvedKey = t.speakerKey
-                      ?? speakerChips.find((ch) => ch.label === t.speaker)?.key
+                      ?? speakerChipKeyByLabel.get(t.speaker)
                       ?? null;
                     const spItem = resolvedKey ? speakerByKey.get(resolvedKey) : undefined;
                     const turnScenes = scenesBeforeTurn.get(i);
@@ -1975,7 +2366,7 @@ export function MeetingDetailScreen({
                         data-turn-time={t.time ?? ""}
                         data-turn-speaker={t.speaker}
                         className={"md-turn" + (t.speaker === "You" || t.speaker === "Me" ? " me" : "") + (same ? " cont" : "") + (flash === i && !q ? " flash" : "")}
-                        data-speaker={speakers.indexOf(t.speaker) % 6}
+                        data-speaker={(speakerIndexByName.get(t.speaker) ?? -1) % 6}
                       >
                         <span className="md-ts">{t.time}</span>
                         {!same && t.speaker && spItem ? (

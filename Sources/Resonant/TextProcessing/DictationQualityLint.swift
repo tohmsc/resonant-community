@@ -215,8 +215,9 @@ struct DictationQualityLintResult: Sendable, Equatable {
 }
 
 enum DictationQualityLint {
-    private static let emailClosingPhrases =
-        EmailSignatureSupport.looseClosingPhrases + "|best|warmly"
+    private static var emailClosingPhrases: String {
+        EmailClosingGrammar.malformedClosingPhrases
+    }
 
     /// - Parameters:
     ///   - language: The dictation language setting, for the collapsed-run
@@ -264,8 +265,7 @@ enum DictationQualityLint {
         if profile == .emailFull || appKey == "email" || surfaceKind == "email" {
             if containsMalformedEmailClosing(candidate) {
                 issues.append(.malformedEmailClosing)
-            }
-            if containsUnformattedEmailEnvelope(candidate) {
+            } else if containsUnformattedEmailEnvelope(candidate) {
                 issues.append(.unformattedEmailEnvelope)
             }
         }
@@ -377,9 +377,13 @@ enum DictationQualityLint {
 
     private static let assistantArtifactLabelPattern =
         #"(?is)^\s*(?:here(?:['’]s| is)\s+(?:the|a|your)\s+(?:cleaned|corrected|edited|revised|final)\s+(?:message|text|email|version)|cleaned text|cleaned message|final version)\s*[:\n]\s*"#
+    private static let assistantArtifactLabelRegex = try? NSRegularExpression(pattern: assistantArtifactLabelPattern)
+    private static let assistantArtifactPattern =
+        #"(?is)^\s*(?:here(?:['’]s| is)\s+(?:the|a|your)\s+(?:cleaned|corrected|edited|revised|final)\s+(?:message|text|email|version)|cleaned text:|cleaned message:|final version:)"#
+    private static let assistantArtifactRegex = try? NSRegularExpression(pattern: assistantArtifactPattern)
 
     private static func stripAssistantArtifactLabels(_ text: String, original: String? = nil) -> String {
-        guard let regex = try? NSRegularExpression(pattern: assistantArtifactLabelPattern) else {
+        guard let regex = assistantArtifactLabelRegex else {
             return text
         }
         let nsText = text as NSString
@@ -400,19 +404,19 @@ enum DictationQualityLint {
 
     private static func containsMalformedEmailClosing(_ text: String) -> Bool {
         text.matches(
-            #"(?is)\b(?:"# + emailClosingPhrases + #")\s+to\s+[\p{Lu}][\p{L}'-]{1,30}(?:\s+[\p{Lu}][\p{L}'-]{1,30}){0,2}[.!?]?\s*$"#
+            #"(?is)\b(?:"# + emailClosingPhrases + #")\s+to\s+(?-i:[\p{Lu}][\p{L}'-]{1,30}(?:\s+[\p{Lu}][\p{L}'-]{1,30}){0,2})[.!?]?\s*$"#
         )
     }
 
     private static func containsUnformattedEmailEnvelope(_ text: String) -> Bool {
-        guard !text.contains("\n\n") else { return false }
-        let hasGreeting = text.matches(
-            #"(?is)^\s*(?:"# + EmailSignatureSupport.primaryGreetingWords + #")\b[^\n]{0,100}[,.]"#
+        if EmailSignatureSupport.hasInlineUnformattedClosing(in: text) {
+            return true
+        }
+        let hasInlineUnseparatedGreeting = text.matches(
+            #"(?is)^\s*(?:"# + EmailSignatureSupport.primaryGreetingWords + #")\b[^\n]{0,100}[,.][ \t]+\S"#
         )
-        let hasClosing = text.matches(
-            #"(?is)\b(?:"# + emailClosingPhrases + #"),?\s+[\p{Lu}][\p{L}'-]{1,30}(?:\s+[\p{Lu}][\p{L}'-]{1,30}){0,2}[.!?]?\s*$"#
-        )
-        return hasGreeting && hasClosing
+        let hasClosing = EmailSignatureSupport.containsClosingCue(text)
+        return hasInlineUnseparatedGreeting && hasClosing
     }
 
     private static func containsNumericIdiom(_ text: String) -> Bool {
@@ -422,8 +426,7 @@ enum DictationQualityLint {
     }
 
     private static func containsAssistantArtifact(_ text: String, original: String) -> Bool {
-        let artifactPattern = #"(?is)^\s*(?:here(?:['’]s| is)\s+(?:the|a|your)\s+(?:cleaned|corrected|edited|revised|final)\s+(?:message|text|email|version)|cleaned text:|cleaned message:|final version:)"#
-        guard let regex = try? NSRegularExpression(pattern: artifactPattern) else {
+        guard let regex = assistantArtifactRegex else {
             return false
         }
         let nsText = text as NSString
@@ -431,7 +434,8 @@ enum DictationQualityLint {
             return false
         }
         let matchedPrefix = nsText.substring(with: match.range)
-        return !original.matches(artifactPattern)
+        let origNS = original as NSString
+        return regex.firstMatch(in: original, range: NSRange(location: 0, length: origNS.length)) == nil
             && !CloudProcessingSupport.speakerOwnsLeadingEditorialPrefix(matchedPrefix, original: original)
     }
 

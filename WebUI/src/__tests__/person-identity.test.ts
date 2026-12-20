@@ -2,7 +2,18 @@ import { describe, expect, it } from "vitest";
 import type { FeedItem, VoiceMergeMemberDTO } from "../bridge";
 import { mergeQuestion } from "../components/PersonMergeCard";
 import { findOftenWithPeople } from "../screens/Entity";
-import { clearSnapshotMergeSuggestions, formatSpeech, meetingHasPerson, personAliasIdentities, personIdentityKeys, resolveCompanyMembers } from "../personIdentity";
+import {
+  clearSnapshotMergeSuggestions,
+  expandPersonKeys,
+  formatSpeech,
+  identityNoticeMatchesPerson,
+  keysIntersect,
+  meetingHasPerson,
+  personAliasIdentities,
+  personIdentityKeys,
+  resolveCompanyMembers,
+  type IdentityNotice,
+} from "../personIdentity";
 import type { HomeSnapshot } from "../bridge";
 
 const merged = {
@@ -135,5 +146,38 @@ describe("person identity", () => {
         aliasKeys: ["alex@acme.com"],
       }),
     ).toEqual(["alex@acme.com"]);
+  });
+
+  it("expands and intersects identity keys across casing and name: variants", () => {
+    expect(expandPersonKeys(["  Alex@Acme.COM ", "name:Alex Chen", "", null, undefined, "alex chen"])).toEqual([
+      "alex@acme.com",
+      "alex chen",
+      "name:alex chen",
+    ]);
+    expect(keysIntersect(["Alex Chen"], ["name:alex chen"])).toBe(true);
+    expect(keysIntersect(["alex@newco.com"], ["ALEX@NEWCO.COM", "alex@acme.com"])).toBe(true);
+    expect(keysIntersect(["nik@speedinvest.com"], ["alex@acme.com", "alex@newco.com"])).toBe(false);
+    expect(keysIntersect([], ["alex@acme.com"])).toBe(false);
+  });
+
+  it("matches identity notices only for scoped personKeys and never leaks to others", () => {
+    const base: IdentityNotice = {
+      id: 1,
+      label: "Merged 2 profiles into Alex Chen",
+      personKeys: expandPersonKeys(["alex@acme.com"]),
+      surface: "person",
+      origin: "card",
+      suggestionId: "sg-1",
+      kind: "merged",
+      phase: "shown",
+      durationMs: 6000,
+      countdownSeq: 0,
+      undoing: false,
+    };
+    expect(identityNoticeMatchesPerson(null, new Set(["alex@acme.com"]))).toBe(false);
+    expect(identityNoticeMatchesPerson({ ...base, personKeys: [] }, new Set(["alex@acme.com"]))).toBe(false);
+    expect(identityNoticeMatchesPerson(base, new Set(["alex@acme.com", "alex@newco.com"]))).toBe(true);
+    expect(identityNoticeMatchesPerson(base, new Set(["nik@speedinvest.com"]))).toBe(false);
+    expect(identityNoticeMatchesPerson({ ...base, personKeys: expandPersonKeys(["name:Alex Chen"]) }, new Set(["alex chen"]))).toBe(true);
   });
 });

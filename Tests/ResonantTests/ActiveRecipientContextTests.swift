@@ -319,6 +319,377 @@ final class ActiveRecipientContextTests: XCTestCase {
         XCTAssertLessThan(uncorroborated.confidence, 0.9)
     }
 
+    func testProtonMailComposeExtractsToRecipientAndIgnoresSubjectAndFrom() throws {
+        let hot = ContextExtractor.HotContext(
+            appName: "Brave Browser",
+            bundleId: "com.brave.browser",
+            windowTitle: "Proton Mail",
+            browserURL: "https://mail.proton.me/u/0/inbox",
+            targetFingerprint: ContextTargetFingerprint(role: "AXWebArea", isSensitiveInput: false)
+        )
+        XCTAssertEqual(ActiveRecipientEligibility.resolutionMode(for: hot), .emailComposer)
+        XCTAssertTrue(ActiveRecipientEligibility.focusedElementLooksLikeConversationComposer(
+            attributes: ["AXWebArea", "Email body"],
+            mode: .emailComposer
+        ))
+        XCTAssertFalse(ActiveRecipientEligibility.focusedElementLooksLikeConversationComposer(
+            attributes: ["AXTextField", "Subject"],
+            mode: .emailComposer
+        ))
+        XCTAssertFalse(ActiveRecipientEligibility.focusedElementLooksLikeConversationComposer(
+            attributes: ["AXTextField", "To"],
+            mode: .emailComposer
+        ))
+        XCTAssertFalse(ActiveRecipientEligibility.focusedElementLooksLikeConversationComposer(
+            attributes: ["AXTextField", "From"],
+            mode: .emailComposer
+        ))
+
+        let modalScope = CGRect(x: 400, y: 180, width: 520, height: 480)
+        let bodyComposer = CGRect(x: 416, y: 380, width: 488, height: 240)
+        let recipient = try XCTUnwrap(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "Re: Thomas x Navan Edge - Partnership", kind: .heading, frame: CGRect(x: 416, y: 192, width: 380, height: 24)),
+                ActiveRecipientEvidence(text: "From", kind: .staticText, frame: CGRect(x: 416, y: 230, width: 44, height: 24)),
+                ActiveRecipientEvidence(text: "mail@sourcetms.com", kind: .button, frame: CGRect(x: 468, y: 230, width: 160, height: 24)),
+                ActiveRecipientEvidence(text: "To", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 44, height: 24)),
+                ActiveRecipientEvidence(text: "Elona Nessim", kind: .button, frame: CGRect(x: 468, y: 266, width: 120, height: 24)),
+                ActiveRecipientEvidence(text: "CC", kind: .button, frame: CGRect(x: 820, y: 266, width: 32, height: 24)),
+                ActiveRecipientEvidence(text: "BCC", kind: .button, frame: CGRect(x: 860, y: 266, width: 36, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+        XCTAssertEqual(recipient.fullName, "Elona Nessim")
+        XCTAssertEqual(recipient.firstName, "Elona")
+        XCTAssertEqual(recipient.confidence, 0.96, accuracy: 0.001)
+    }
+
+    func testEmailComposeSupportsAngleBracketChipAndFailsClosedOnMultipleRecipients() throws {
+        let modalScope = CGRect(x: 400, y: 180, width: 520, height: 480)
+        let bodyComposer = CGRect(x: 416, y: 380, width: 488, height: 240)
+        let single = try XCTUnwrap(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To: Elona Nessim <enessim@navan.com>", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 300, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+        XCTAssertEqual(single.fullName, "Elona Nessim")
+
+        XCTAssertNil(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 44, height: 24)),
+                ActiveRecipientEvidence(text: "Elona Nessim", kind: .button, frame: CGRect(x: 468, y: 266, width: 120, height: 24)),
+                ActiveRecipientEvidence(text: "Bob Smith", kind: .button, frame: CGRect(x: 600, y: 266, width: 100, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+
+        // Subject line alone must never resolve as a recipient.
+        XCTAssertNil(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "Re: Thomas x Navan Edge - Partnership", kind: .heading, frame: CGRect(x: 416, y: 192, width: 380, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+
+        // Heading without Re: prefix or From-row sender alone must never resolve as a recipient.
+        XCTAssertNil(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "Quarterly Planning", kind: .heading, frame: CGRect(x: 416, y: 192, width: 260, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+        XCTAssertNil(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "From", kind: .staticText, frame: CGRect(x: 416, y: 230, width: 44, height: 24)),
+                ActiveRecipientEvidence(text: "Thomas Müller", kind: .button, frame: CGRect(x: 468, y: 230, width: 140, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+
+        // Inline To + sibling chip must fail closed.
+        XCTAssertNil(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To: Elona Nessim", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 150, height: 24)),
+                ActiveRecipientEvidence(text: "Bob Smith", kind: .button, frame: CGRect(x: 580, y: 266, width: 110, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+
+        // Collapsed recipient indicator (+2) must fail closed.
+        XCTAssertNil(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 44, height: 24)),
+                ActiveRecipientEvidence(text: "Elona Nessim", kind: .button, frame: CGRect(x: 468, y: 266, width: 120, height: 24)),
+                ActiveRecipientEvidence(text: "+2", kind: .staticText, frame: CGRect(x: 600, y: 266, width: 32, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+
+        // Multiple angle-bracket addresses in one inline string must fail closed.
+        XCTAssertNil(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To: Alice Smith <a@example.com> Bob Jones <b@example.com>", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 420, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+
+        // Empty To row must not scan past CC into a CC chip.
+        XCTAssertNil(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 44, height: 24)),
+                ActiveRecipientEvidence(text: "CC", kind: .staticText, frame: CGRect(x: 520, y: 266, width: 36, height: 24)),
+                ActiveRecipientEvidence(text: "Bob Smith", kind: .button, frame: CGRect(x: 568, y: 266, width: 110, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+
+        // Wrapped second recipient chip 28pt below the To row must fail closed.
+        XCTAssertNil(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 44, height: 24)),
+                ActiveRecipientEvidence(text: "Elona Nessim", kind: .button, frame: CGRect(x: 468, y: 266, width: 120, height: 24)),
+                ActiveRecipientEvidence(text: "CC", kind: .button, frame: CGRect(x: 820, y: 266, width: 32, height: 24)),
+                ActiveRecipientEvidence(text: "Bob Smith", kind: .button, frame: CGRect(x: 468, y: 294, width: 110, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+
+        // Wrapped collapsed indicator (+2) below the To row must fail closed.
+        XCTAssertNil(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 44, height: 24)),
+                ActiveRecipientEvidence(text: "Elona Nessim", kind: .button, frame: CGRect(x: 468, y: 266, width: 120, height: 24)),
+                ActiveRecipientEvidence(text: "+2", kind: .staticText, frame: CGRect(x: 468, y: 294, width: 32, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+
+        // Single To recipient with unlabelled full-width Subject below still resolves.
+        let withSubjectBelow = try XCTUnwrap(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 44, height: 24)),
+                ActiveRecipientEvidence(text: "Elona Nessim", kind: .button, frame: CGRect(x: 468, y: 266, width: 120, height: 24)),
+                ActiveRecipientEvidence(text: "Quarterly Planning", kind: .staticText, frame: CGRect(x: 416, y: 304, width: 488, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+        XCTAssertEqual(withSubjectBelow.fullName, "Elona Nessim")
+
+        // Single To recipient with a separate CC row directly below still resolves.
+        let withCCRowBelow = try XCTUnwrap(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 44, height: 24)),
+                ActiveRecipientEvidence(text: "Elona Nessim", kind: .button, frame: CGRect(x: 468, y: 266, width: 120, height: 24)),
+                ActiveRecipientEvidence(text: "CC", kind: .staticText, frame: CGRect(x: 416, y: 294, width: 36, height: 24)),
+                ActiveRecipientEvidence(text: "Bob Smith", kind: .button, frame: CGRect(x: 468, y: 294, width: 110, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+        XCTAssertEqual(withCCRowBelow.fullName, "Elona Nessim")
+
+        // Separate chip with lowercase display name + email address must fail closed.
+        XCTAssertNil(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 44, height: 24)),
+                ActiveRecipientEvidence(text: "Elona Nessim", kind: .button, frame: CGRect(x: 468, y: 266, width: 120, height: 24)),
+                ActiveRecipientEvidence(text: "bob smith <bob@example.com>", kind: .button, frame: CGRect(x: 600, y: 266, width: 200, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+
+        // Distinct email addresses sharing the same display name must fail closed.
+        XCTAssertNil(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 44, height: 24)),
+                ActiveRecipientEvidence(text: "Alex Smith <alex@company-a.com>", kind: .button, frame: CGRect(x: 468, y: 266, width: 210, height: 24)),
+                ActiveRecipientEvidence(text: "Alex Smith <alex@company-b.com>", kind: .button, frame: CGRect(x: 690, y: 266, width: 210, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+
+        // Overlapping AX duplicate for the same recipient and address still resolves.
+        let overlappingSingle = try XCTUnwrap(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 44, height: 24)),
+                ActiveRecipientEvidence(text: "Elona Nessim", kind: .button, frame: CGRect(x: 468, y: 266, width: 140, height: 24)),
+                ActiveRecipientEvidence(text: "<enessim@navan.com>", kind: .staticText, frame: CGRect(x: 480, y: 266, width: 120, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+        XCTAssertEqual(overlappingSingle.fullName, "Elona Nessim")
+
+        // Separate addressless lowercase recipient button must fail closed.
+        XCTAssertNil(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 44, height: 24)),
+                ActiveRecipientEvidence(text: "Elona Nessim", kind: .button, frame: CGRect(x: 468, y: 266, width: 120, height: 24)),
+                ActiveRecipientEvidence(text: "bob smith", kind: .button, frame: CGRect(x: 600, y: 266, width: 100, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+
+        // Overlapping lowercase duplicate button on the same frame still resolves.
+        let overlappingLower = try XCTUnwrap(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 44, height: 24)),
+                ActiveRecipientEvidence(text: "Elona Nessim", kind: .button, frame: CGRect(x: 468, y: 266, width: 120, height: 24)),
+                ActiveRecipientEvidence(text: "elona nessim", kind: .button, frame: CGRect(x: 468, y: 266, width: 120, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+        XCTAssertEqual(overlappingLower.fullName, "Elona Nessim")
+
+        // Known control button beside single recipient still resolves.
+        let withControlButton = try XCTUnwrap(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 44, height: 24)),
+                ActiveRecipientEvidence(text: "Elona Nessim", kind: .button, frame: CGRect(x: 468, y: 266, width: 120, height: 24)),
+                ActiveRecipientEvidence(text: "Add contacts", kind: .button, frame: CGRect(x: 600, y: 266, width: 100, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+        XCTAssertEqual(withControlButton.fullName, "Elona Nessim")
+
+        // Title-cased control labels must be filtered before person-name extraction.
+        let withTitleCasedControls = try XCTUnwrap(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 44, height: 24)),
+                ActiveRecipientEvidence(text: "Elona Nessim", kind: .button, frame: CGRect(x: 468, y: 266, width: 120, height: 24)),
+                ActiveRecipientEvidence(text: "Add Contacts", kind: .button, frame: CGRect(x: 600, y: 266, width: 100, height: 24)),
+                ActiveRecipientEvidence(text: "Address Book", kind: .staticText, frame: CGRect(x: 710, y: 266, width: 100, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+        XCTAssertEqual(withTitleCasedControls.fullName, "Elona Nessim")
+        XCTAssertEqual(withTitleCasedControls.confidence, 0.96, accuracy: 0.001)
+
+        XCTAssertNil(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 44, height: 24)),
+                ActiveRecipientEvidence(text: "Address Book", kind: .button, frame: CGRect(x: 468, y: 266, width: 120, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+        XCTAssertNil(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 44, height: 24)),
+                ActiveRecipientEvidence(text: "Add Contacts", kind: .button, frame: CGRect(x: 468, y: 266, width: 120, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+
+        // Mixed inline recipient representations must fail closed before suffix stripping.
+        for mixed in [
+            "To: Elona Nessim, <bob@example.com>",
+            "To: Elona Nessim, bob@example.com",
+            "To: Elona Nessim <enessim@navan.com> Bob Smith",
+        ] {
+            XCTAssertNil(ActiveRecipientResolver.resolve(
+                scopeFrame: modalScope,
+                composerFrame: bodyComposer,
+                evidence: [
+                    ActiveRecipientEvidence(text: mixed, kind: .staticText, frame: CGRect(x: 416, y: 266, width: 380, height: 24)),
+                ],
+                mode: .emailComposer
+            ), mixed)
+        }
+
+        let singleWithTrailingSemicolon = try XCTUnwrap(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To: Elona Nessim <enessim@navan.com>;", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 340, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+        XCTAssertEqual(singleWithTrailingSemicolon.fullName, "Elona Nessim")
+
+        // Separate lowercase staticText recipient must fail closed.
+        XCTAssertNil(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 44, height: 24)),
+                ActiveRecipientEvidence(text: "Elona Nessim", kind: .button, frame: CGRect(x: 468, y: 266, width: 120, height: 24)),
+                ActiveRecipientEvidence(text: "bob smith", kind: .staticText, frame: CGRect(x: 600, y: 266, width: 100, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+
+        // Overlapping lowercase staticText duplicate on the same frame still resolves.
+        let overlappingStatic = try XCTUnwrap(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 44, height: 24)),
+                ActiveRecipientEvidence(text: "Elona Nessim", kind: .button, frame: CGRect(x: 468, y: 266, width: 120, height: 24)),
+                ActiveRecipientEvidence(text: "elona nessim", kind: .staticText, frame: CGRect(x: 468, y: 266, width: 120, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+        XCTAssertEqual(overlappingStatic.fullName, "Elona Nessim")
+
+        // Field placeholder text beside single recipient still resolves.
+        let withPlaceholder = try XCTUnwrap(ActiveRecipientResolver.resolve(
+            scopeFrame: modalScope,
+            composerFrame: bodyComposer,
+            evidence: [
+                ActiveRecipientEvidence(text: "To", kind: .staticText, frame: CGRect(x: 416, y: 266, width: 44, height: 24)),
+                ActiveRecipientEvidence(text: "Elona Nessim", kind: .button, frame: CGRect(x: 468, y: 266, width: 120, height: 24)),
+                ActiveRecipientEvidence(text: "Enter email address", kind: .staticText, frame: CGRect(x: 600, y: 266, width: 160, height: 24)),
+            ],
+            mode: .emailComposer
+        ))
+        XCTAssertEqual(withPlaceholder.fullName, "Elona Nessim")
+    }
+
     private func linkedInHot() -> ContextExtractor.HotContext {
         ContextExtractor.HotContext(
             appName: "Brave Browser",

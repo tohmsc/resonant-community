@@ -535,6 +535,7 @@ final class WordLearningPromptPopoverController {
         dynamicAnchorTask = nil
         lastPresentedPromptID = nil
         cachedDynamicRead = nil
+        sizingController = nil
         if isObservingScreenCache {
             screenSnapshotsCache.stopObserving()
             isObservingScreenCache = false

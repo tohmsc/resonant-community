@@ -1,12 +1,13 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Switch } from "@base-ui/react/switch";
 import { call, onPush, type AppUpdateState, type PasteDiagnosticReport } from "../../bridge";
 import { GlyphTile } from "../../components/AppLogo";
 import { BRANDS } from "../../brands";
 import { Icons } from "../../components/Icons";
 import { SettingsAdvanced, SettingsHead, SettingsRow, SettingsSection } from "../../components/SettingsLayout";
-import { byPlatform, deviceName } from "../../platform";
+import { byPlatform, deviceName, isWindowsPlatform } from "../../platform";
 import type { SettingsPage, SettingsView } from "../../settingsNav";
+import { isSurfaceVisible, useSurfaceVisible } from "../../visibility";
 import { LabsSection } from "../Labs";
 import { MicCheck, PasteResult, SettingsError, ToggleRow, micStatusOk } from "./shared";
 import { errorText, useFullSettings } from "./useFullSettings";
@@ -92,7 +93,13 @@ export function GeneralSettings({
             title={byPlatform("Show in Dock", "Show in taskbar")}
             description={byPlatform("Off keeps Resonant in the menu bar only.", "Off keeps Resonant in the system tray only.")}
           />
-          <ToggleRow s={s} k="soundsEnabled" update={update} title="Feedback sounds" description="A quiet chime when recording starts and stops." />
+          <ToggleRow
+            s={s}
+            k="soundsEnabled"
+            update={update}
+            title="Feedback sounds"
+            description="A quiet chime when recording starts, stops, and pastes."
+          />
         </SettingsSection>
 
         <SettingsSection id="sec-help" title="Help" description="Questions, bugs and ideas. A person reads every message.">
@@ -127,7 +134,7 @@ export function GeneralSettings({
           </SettingsSection>
 
           {s?.soundsEnabled && <SettingsSection title="Sound volume">
-            <SettingsRow title="Sound volume" description="Volume for the start and stop chimes.">
+            <SettingsRow title="Sound volume" description="Volume for start, stop, and paste chimes.">
               <div className="set-slider-wrap">
                 <input
                   className="set-slider"
@@ -219,7 +226,8 @@ export function GeneralSettings({
 
 /** One button that checks the microphone and auto-paste together. */
 function CheckMySetup({ onError }: { onError: (message: string) => void }) {
-  const [phase, setPhase] = useState<"idle" | "mic" | "paste" | "done">("idle");
+  const surfaceVisible = useSurfaceVisible();
+  const [phase, setPhase] = useState<"idle" | "mic" | "paste" | "done" | "stopped">("idle");
   const [level, setLevel] = useState<{ level: number; status: string } | null>(null);
   const [mic, setMic] = useState<{ level: number; status: string } | null>(null);
   const [paste, setPaste] = useState<PasteDiagnosticReport | null>(null);
@@ -227,6 +235,19 @@ function CheckMySetup({ onError }: { onError: (message: string) => void }) {
   const micOpen = useRef(false);
   const timer = useRef<number | null>(null);
   const alive = useRef(true);
+  const runId = useRef(0);
+  const isCurrent = (id: number) => alive.current && runId.current === id;
+  const stopMic = useCallback((force = false) => {
+    window.clearTimeout(timer.current ?? undefined);
+    timer.current = null;
+    if (micOpen.current || force) call("mic.testStop").catch(() => undefined);
+    micOpen.current = false;
+  }, []);
+  // Windows only: minimizing stops the native mic monitor, so cancel (and say so) rather than report no signal.
+  const cancelForHide = useCallback(() => {
+    runId.current += 1; stopMic(true); peak.current = null;
+    if (alive.current) { setLevel(null); setPhase("stopped"); }
+  }, [stopMic]);
 
   useEffect(() => {
     alive.current = true;
@@ -237,51 +258,36 @@ function CheckMySetup({ onError }: { onError: (message: string) => void }) {
       // Keep the loudest reading, and any reading that says the mic works.
       if (!best || e.payload.level > best.level || (micStatusOk(e.payload.status) && !micStatusOk(best.status))) peak.current = e.payload;
     });
-    return () => {
-      alive.current = false;
-      off();
-      if (timer.current !== null) window.clearTimeout(timer.current);
-      // Leaving the page never leaves the microphone open.
-      if (micOpen.current) call("mic.testStop").catch(() => undefined);
-      micOpen.current = false;
-    };
-  }, []);
+    return () => { alive.current = false; runId.current += 1; off(); stopMic(); };
+  }, [stopMic]);
 
-  const runPaste = async () => {
+  useEffect(() => { if (isWindowsPlatform() && !surfaceVisible && micOpen.current) cancelForHide(); }, [surfaceVisible, cancelForHide]);
+
+  const runPaste = async (id: number) => {
     setPhase("paste");
-    try {
-      const report = await call("diagnostics.pasteTest", {});
-      if (alive.current) setPaste(report);
-    } catch (e) {
-      if (alive.current) onError(errorText(e));
-    } finally {
-      if (alive.current) setPhase("done");
-    }
+    const report = await call("diagnostics.pasteTest", {}).catch((e: unknown) => { if (isCurrent(id)) onError(errorText(e)); return null; });
+    if (isCurrent(id)) { if (report) setPaste(report); setPhase("done"); }
   };
 
   const run = async () => {
-    setMic(null);
-    setPaste(null);
-    setLevel(null);
-    peak.current = null;
-    setPhase("mic");
-    try {
-      micOpen.current = true;
-      await call("mic.testStart");
-    } catch (e) {
-      micOpen.current = false;
-      if (alive.current) setMic({ level: 0, status: "unavailable" });
-      onError(errorText(e));
-      await runPaste();
-      return;
+    const id = ++runId.current;
+    stopMic();
+    setMic(null); setPaste(null); setLevel(null); peak.current = null; setPhase("mic");
+    let failure: unknown = null;
+    micOpen.current = true;
+    try { await call("mic.testStart"); } catch (e) { failure = e ?? "error"; }
+    if (!isCurrent(id)) return;
+    if (isWindowsPlatform() && !isSurfaceVisible()) { cancelForHide(); return; }
+    if (failure !== null) {
+      micOpen.current = false; setMic({ level: 0, status: "unavailable" });
+      onError(errorText(failure));
+      return runPaste(id);
     }
     timer.current = window.setTimeout(() => {
-      timer.current = null;
-      micOpen.current = false;
-      call("mic.testStop").catch(() => undefined);
-      if (!alive.current) return;
+      if (!isCurrent(id)) return;
+      stopMic();
       setMic(peak.current ?? { level: 0, status: "noSignal" });
-      void runPaste();
+      void runPaste(id);
     }, MIC_CHECK_MS);
   };
 
@@ -289,11 +295,11 @@ function CheckMySetup({ onError }: { onError: (message: string) => void }) {
   return (
     <SettingsSection title="Check my setup" description="Checks your microphone, then auto-paste, in a few seconds.">
       <SettingsRow
-        title={phase === "mic" ? "Listening… say a few words" : phase === "paste" ? "Testing auto-paste…" : "Microphone and auto-paste"}
+        title={phase === "mic" ? "Listening… say a few words" : phase === "paste" ? "Testing auto-paste…" : phase === "stopped" ? "Check stopped when the window was minimized" : "Microphone and auto-paste"}
         description="Speak normally while it listens. Then it pastes a test into the app you were just using."
       >
         <button type="button" className="btn s sm" disabled={busy} onClick={() => void run()}>
-          {busy ? "Checking…" : phase === "done" ? "Check again" : "Check"}
+          {busy ? "Checking…" : phase === "done" || phase === "stopped" ? "Check again" : "Check"}
         </button>
       </SettingsRow>
       {(phase === "mic" || mic || paste) && (

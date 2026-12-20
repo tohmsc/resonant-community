@@ -11,16 +11,28 @@ final class FeedManager {
     private(set) var version = 0
     private(set) var isLoading = false
     private var dataStore: DataStore?
+    private var cachedGrouped: (version: Int, dayStart: Date, timeZoneID: String, groups: [(date: Date, items: [FeedItem])])?
+    private var searchTextByID: [UUID: String] = [:]
 
     // Day-grouped for the feed UI
     var grouped: [(date: Date, items: [FeedItem])] {
         let calendar = Calendar.current
+        let todayStart = calendar.startOfDay(for: Date())
+        let tzID = TimeZone.current.identifier
+        if let cached = cachedGrouped,
+           cached.version == version,
+           cached.dayStart == todayStart,
+           cached.timeZoneID == tzID {
+            return cached.groups
+        }
         let dict = Dictionary(grouping: items) { item in
             calendar.startOfDay(for: item.date)
         }
-        return dict.keys.sorted(by: >).map { date in
+        let groups = dict.keys.sorted(by: >).map { date in
             (date: date, items: dict[date, default: []].sorted { $0.date > $1.date })
         }
+        cachedGrouped = (version: version, dayStart: todayStart, timeZoneID: tzID, groups: groups)
+        return groups
     }
 
     func load(from store: DataStore) async {
@@ -31,6 +43,7 @@ final class FeedManager {
     func reload() async {
         guard let dataStore else {
             items = []
+            searchTextByID = [:]
             bumpVersion()
             return
         }
@@ -38,36 +51,22 @@ final class FeedManager {
         isLoading = true
         defer { isLoading = false }
 
-        var result: [FeedItem] = []
-
-        // Dictation entries
         var dictDescriptor = FetchDescriptor<DictationEntry>(
             sortBy: [SortDescriptor(\.date, order: .reverse)]
         )
         dictDescriptor.fetchLimit = 200
-        let dictations = await dataStore.fetchInBackground(dictDescriptor)
-        result += dictations.map(feedItem(from:))
 
-        // Commands (fetched separately so 200+ recent dictations don't starve older commands)
         var cmdDescriptor = FetchDescriptor<DictationEntry>(
             predicate: #Predicate<DictationEntry> { $0.mode == "command" },
             sortBy: [SortDescriptor(\.date, order: .reverse)]
         )
         cmdDescriptor.fetchLimit = 1_000
-        let seenDictationIDs = Set(dictations.map(\.id))
-        let extraCommands = await dataStore.fetchInBackground(cmdDescriptor)
-            .filter { !seenDictationIDs.contains($0.id) }
-        result += extraCommands.map(feedItem(from:))
 
-        // Memos (client filters by kind, so load full history up to the meeting cap)
         var memoDescriptor = FetchDescriptor<MemoEntry>(
             sortBy: [SortDescriptor(\.date, order: .reverse)]
         )
         memoDescriptor.fetchLimit = 5_000
-        let memos = await dataStore.fetchInBackground(memoDescriptor)
-        result += memos.map(feedItem(from:))
 
-        // Meetings
         var meetingDescriptor = FetchDescriptor<MeetingEntry>(
             sortBy: [SortDescriptor(\.startedAt, order: .reverse)]
         )
@@ -75,22 +74,54 @@ final class FeedManager {
         // people and the Meetings view on the client, so load all of them;
         // otherwise older imported meetings (Granola, Fireflies) never show.
         meetingDescriptor.fetchLimit = 5_000
-        let meetings = await dataStore.fetchInBackground(meetingDescriptor)
-            .filter { $0.activeJSONLPath == nil }
-        result += meetings.map(feedItem(from:))
 
-        items = result.sorted { $0.date > $1.date }
+        async let dictationsTask = dataStore.fetchMappedInBackground(dictDescriptor) {
+            Self.feedItem(from: $0)
+        }
+        async let commandsTask = dataStore.fetchMappedInBackground(cmdDescriptor) {
+            Self.feedItem(from: $0)
+        }
+        async let memosTask = dataStore.fetchMappedInBackground(memoDescriptor) {
+            Self.feedItem(from: $0)
+        }
+        async let meetingsTask = dataStore.fetchMappedInBackground(meetingDescriptor) { entry -> FeedItem? in
+            entry.activeJSONLPath == nil ? Self.feedItem(from: entry) : nil
+        }
+
+        let (dictationItems, commandItems, memoItems, meetingItems) = await (
+            dictationsTask,
+            commandsTask,
+            memosTask,
+            meetingsTask
+        )
+
+        var result: [FeedItem] = []
+        result.reserveCapacity(dictationItems.count + commandItems.count + memoItems.count + meetingItems.count)
+        result.append(contentsOf: dictationItems)
+
+        let seenDictationIDs = Set(dictationItems.map(\.id))
+        for item in commandItems where !seenDictationIDs.contains(item.id) {
+            result.append(item)
+        }
+        result.append(contentsOf: memoItems)
+        for case let meeting? in meetingItems {
+            result.append(meeting)
+        }
+
+        let sorted = result.sorted { $0.date > $1.date }
+        items = sorted
+        rebuildSearchIndex(for: sorted)
         bumpVersion()
     }
 
     func search(_ query: String) -> [FeedItem] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return items }
-        return items.filter {
-            $0.text.lowercased().contains(q) ||
-            ($0.appName?.lowercased().contains(q) ?? false) ||
-            ($0.contextLabel?.lowercased().contains(q) ?? false) ||
-            ($0.browserURL?.lowercased().contains(q) ?? false)
+        return items.filter { item in
+            if let indexed = searchTextByID[item.id] {
+                return indexed.contains(q)
+            }
+            return Self.makeSearchText(for: item).contains(q)
         }
     }
 
@@ -101,23 +132,24 @@ final class FeedManager {
             return item
         }
         guard let entry = dataStore?.dictationEntry(id: id) else { return nil }
-        return feedItem(from: entry)
+        return Self.feedItem(from: entry)
     }
 
     func record(_ entry: DictationEntry) {
-        upsert(feedItem(from: entry))
+        upsert(Self.feedItem(from: entry))
     }
 
     func record(_ memo: MemoEntry) {
-        upsert(feedItem(from: memo))
+        upsert(Self.feedItem(from: memo))
     }
 
     func record(_ meeting: MeetingEntry) {
-        upsert(feedItem(from: meeting))
+        upsert(Self.feedItem(from: meeting))
     }
 
     func remove(id: UUID) {
         items.removeAll { $0.id == id }
+        searchTextByID.removeValue(forKey: id)
         bumpVersion()
     }
 
@@ -127,7 +159,7 @@ final class FeedManager {
         let wordCount = newText.split(separator: " ").count
         var metadata = old.metadata
         metadata["wordCount"] = "\(wordCount)"
-        items[index] = FeedItem(
+        let updated = FeedItem(
             id: old.id,
             kind: old.kind,
             text: newText,
@@ -140,6 +172,8 @@ final class FeedManager {
             audioPath: old.audioPath,
             metadata: metadata
         )
+        items[index] = updated
+        searchTextByID[updated.id] = Self.makeSearchText(for: updated)
         bumpVersion()
     }
 
@@ -151,7 +185,7 @@ final class FeedManager {
         var metadata = old.metadata
         metadata["title"] = title
 
-        items[index] = FeedItem(
+        let updated = FeedItem(
             id: old.id,
             kind: old.kind,
             text: title,
@@ -164,12 +198,16 @@ final class FeedManager {
             audioPath: old.audioPath,
             metadata: metadata
         )
+        items[index] = updated
+        searchTextByID[updated.id] = Self.makeSearchText(for: updated)
         bumpVersion()
     }
 
     func refreshMeeting(_ meeting: MeetingEntry) {
         guard let index = items.firstIndex(where: { $0.id == meeting.id }) else { return }
-        items[index] = feedItem(from: meeting)
+        let updated = Self.feedItem(from: meeting)
+        items[index] = updated
+        searchTextByID[updated.id] = Self.makeSearchText(for: updated)
         bumpVersion()
     }
 
@@ -205,6 +243,7 @@ final class FeedManager {
 
     func clearWorkspaceData() {
         items = []
+        searchTextByID = [:]
         isLoading = false
         bumpVersion()
     }
@@ -212,6 +251,7 @@ final class FeedManager {
     private func upsert(_ item: FeedItem) {
         if let index = items.firstIndex(where: { $0.id == item.id }) {
             items[index] = item
+            searchTextByID[item.id] = Self.makeSearchText(for: item)
             bumpVersion()
             return
         }
@@ -221,15 +261,33 @@ final class FeedManager {
     private func prepend(_ item: FeedItem) {
         if let index = items.firstIndex(where: { $0.id == item.id }) {
             items[index] = item
+            searchTextByID[item.id] = Self.makeSearchText(for: item)
             bumpVersion()
             return
         }
         items.insert(item, at: 0)
+        searchTextByID[item.id] = Self.makeSearchText(for: item)
         bumpVersion()
     }
 
     private func bumpVersion() {
+        cachedGrouped = nil
         version += 1
+    }
+
+    private func rebuildSearchIndex(for items: [FeedItem]) {
+        var map: [UUID: String] = [:]
+        map.reserveCapacity(items.count)
+        for item in items {
+            map[item.id] = Self.makeSearchText(for: item)
+        }
+        searchTextByID = map
+    }
+
+    nonisolated private static func makeSearchText(for item: FeedItem) -> String {
+        [item.text, item.appName, item.contextLabel, item.browserURL]
+            .compactMap { $0?.lowercased() }
+            .joined(separator: "\n")
     }
 
     /// Resolves a relative audio path (under App Support/Resonant/) to a full URL.
@@ -246,7 +304,7 @@ final class FeedManager {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
-    private func feedItem(from entry: DictationEntry) -> FeedItem {
+    nonisolated private static func feedItem(from entry: DictationEntry) -> FeedItem {
         let durationSeconds = max(Int(entry.duration.rounded()), 0)
         var metadata: [String: String] = [
             "wordCount": "\(entry.wordCount)",
@@ -287,7 +345,7 @@ final class FeedManager {
         )
     }
 
-    private func feedItem(from memo: MemoEntry) -> FeedItem {
+    nonisolated private static func feedItem(from memo: MemoEntry) -> FeedItem {
         let durationSeconds = max(Int(memo.duration.rounded()), 0)
         return FeedItem(
             id: memo.id,
@@ -308,13 +366,18 @@ final class FeedManager {
         )
     }
 
-    private func feedItem(from meeting: MeetingEntry) -> FeedItem {
+    nonisolated private static func feedItem(from meeting: MeetingEntry) -> FeedItem {
         let durationSeconds = max(Int(meeting.durationSeconds.rounded()), 0)
-        let rawNotes = [meeting.summary, meeting.enhancedNotes, meeting.userNotes, meeting.postMeetingNotes]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty }
-        let notesPreview = rawNotes.map(Self.cleanNotesPreview) ?? ""
-        let hasNotes = rawNotes != nil || !meeting.actionItems.isEmpty
+        let notesPreview = MeetingSummaryGist.feedPreview(
+            summary: meeting.summary,
+            enhancedNotes: meeting.enhancedNotes,
+            userNotes: meeting.userNotes,
+            postMeetingNotes: meeting.postMeetingNotes,
+            title: meeting.displayTitle
+        )
+        let hasBodyNotes = [meeting.enhancedNotes, meeting.userNotes, meeting.postMeetingNotes]
+            .contains { !($0?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
+        let hasNotes = !notesPreview.isEmpty || hasBodyNotes || !meeting.actionItems.isEmpty
         let hasTranscript = meeting.wordCount > 0 || meeting.markdownPath?.isEmpty == false || meeting.refinedTranscriptPath?.isEmpty == false
 
         return FeedItem(
@@ -346,30 +409,7 @@ final class FeedManager {
         )
     }
 
-    private static func cleanNotesPreview(_ raw: String) -> String {
-        for line in raw.components(separatedBy: .newlines) {
-            var cleaned = line.trimmingCharacters(in: .whitespaces)
-            if cleaned.isEmpty || cleaned.hasPrefix("#") || cleaned == "---" {
-                continue
-            }
-            if cleaned.hasPrefix("- [ ] ") || cleaned.hasPrefix("- [x] ") || cleaned.hasPrefix("- [X] ") {
-                cleaned = String(cleaned.dropFirst(6))
-            } else if cleaned.hasPrefix("- ") || cleaned.hasPrefix("* ") || cleaned.hasPrefix("• ") {
-                cleaned = String(cleaned.dropFirst(2))
-            }
-            cleaned = cleaned.replacingOccurrences(of: "**", with: "")
-                .replacingOccurrences(of: "__", with: "")
-                .replacingOccurrences(of: "`", with: "")
-                .split(whereSeparator: \.isWhitespace)
-                .joined(separator: " ")
-            if !cleaned.isEmpty {
-                return cleaned.count > 180 ? String(cleaned.prefix(177)).trimmingCharacters(in: .whitespaces) + "…" : cleaned
-            }
-        }
-        return ""
-    }
-
-    private func contextLabel(for entry: DictationEntry) -> String? {
+    nonisolated private static func contextLabel(for entry: DictationEntry) -> String? {
         if let fileName = entry.codeFileName?.nilIfEmpty {
             return fileName
         }

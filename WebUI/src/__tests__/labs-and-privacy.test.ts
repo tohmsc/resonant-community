@@ -25,6 +25,10 @@ vi.mock("../bridge", async () => {
 
 import { LabsSection } from "../screens/Labs";
 import { PrivacyScreen } from "../screens/Privacy";
+import { SettingsScreen } from "../screens/Settings";
+import { invalidateFullSettingsCache } from "../settingsCache";
+import { MCPRemoteSection } from "../components/MCPRemoteSection";
+import { call, type RemoteMCPStatus } from "../bridge";
 
 function baseSettings(over: Partial<FullSettings> = {}): FullSettings {
   return {
@@ -267,5 +271,274 @@ describe("Labs section and Privacy telemetry controls", () => {
     const disabledByHipaa = host.querySelector<HTMLElement>('[aria-label="Extended usage & Labs telemetry"]');
     expect(disabledByHipaa?.getAttribute("aria-checked")).toBe("false");
     expect(disabledByHipaa?.hasAttribute("disabled") || disabledByHipaa?.getAttribute("aria-disabled") === "true").toBe(true);
+  });
+
+  it("toggles HIPAA mode on and off and disables ambient local context when HIPAA is active", async () => {
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+
+    act(() => {
+      root.render(
+        createElement(PrivacyScreen, {
+          s: baseSettings({ hipaaMode: false, contextMetadataEnabled: true, ambientContextEnabled: true }),
+          onUpdate,
+          onClearedWorkspace: () => {},
+        }),
+      );
+    });
+    await settle();
+
+    const hipaaOff = host.querySelector<HTMLElement>('[aria-label="HIPAA mode"]');
+    expect(hipaaOff).not.toBeNull();
+    expect(hipaaOff?.getAttribute("aria-checked")).toBe("false");
+    expect(host.querySelector<HTMLElement>('[aria-label="Ambient local context"]')?.getAttribute("aria-checked")).toBe("true");
+    act(() => hipaaOff!.click());
+    expect(onUpdate).toHaveBeenCalledWith({ hipaaMode: true });
+
+    act(() => {
+      root.render(
+        createElement(PrivacyScreen, {
+          s: baseSettings({ hipaaMode: true, contextMetadataEnabled: true, ambientContextEnabled: true }),
+          onUpdate,
+          onClearedWorkspace: () => {},
+        }),
+      );
+    });
+    await settle();
+
+    const hipaaOn = host.querySelector<HTMLElement>('[aria-label="HIPAA mode"]');
+    expect(hipaaOn?.getAttribute("aria-checked")).toBe("true");
+    const ambientDisabled = host.querySelector<HTMLElement>('[aria-label="Ambient local context"]');
+    expect(ambientDisabled?.getAttribute("aria-checked")).toBe("false");
+    expect(ambientDisabled?.hasAttribute("disabled") || ambientDisabled?.getAttribute("aria-disabled") === "true").toBe(true);
+    act(() => hipaaOn!.click());
+    expect(onUpdate).toHaveBeenCalledWith({ hipaaMode: false });
+  });
+
+  it("shows Windows audio suppression under HIPAA mode and surfaces settingsError in Privacy", async () => {
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    const onRetrySettings = vi.fn();
+
+    document.documentElement.classList.add("platform-win");
+    try {
+      act(() => {
+        root.render(
+          createElement(PrivacyScreen, {
+            s: baseSettings({ hipaaMode: true, saveAudioEnabled: true, meetingSaveAudio: true }),
+            settingsError: "Disk full while saving settings.json",
+            onRetrySettings,
+            onUpdate,
+            onClearedWorkspace: () => {},
+          }),
+        );
+      });
+      await settle();
+
+      const audioGroup = host.querySelector<HTMLElement>('[aria-label="Keep audio recordings"]')!;
+      const btn = (label: string) => [...audioGroup.querySelectorAll<HTMLElement>(".set-seg-btn")].find((b) => b.textContent === label)!;
+      expect(btn("Off").getAttribute("aria-pressed")).toBe("true");
+      expect(btn("On").hasAttribute("disabled")).toBe(true);
+      expect(host.textContent).toContain("Off while HIPAA mode is on.");
+      expect(host.textContent).toContain("audio recordings");
+
+      const alert = host.querySelector<HTMLElement>('.scr-err[role="alert"]');
+      expect(alert?.textContent).toContain("Disk full while saving settings.json");
+      const retry = alert?.querySelector<HTMLButtonElement>("button");
+      await act(async () => {
+        retry!.click();
+      });
+      await settle();
+      expect(onRetrySettings).toHaveBeenCalledTimes(1);
+    } finally {
+      document.documentElement.classList.remove("platform-win");
+    }
+  });
+
+  it("allows disabling an enabled HIPAA-blocked Remote MCP switch while keeping a disabled one locked", async () => {
+    const callMock = vi.mocked(call);
+    const origImpl = callMock.getMockImplementation();
+    const makeRemote = (over: Partial<RemoteMCPStatus> = {}): RemoteMCPStatus => ({
+      enabled: false,
+      running: false,
+      port: null,
+      localUrl: "http://127.0.0.1:19223/mcp",
+      mode: "tailscale_funnel",
+      tunnelState: "blocked_hipaa",
+      tunnelDetail: "Remote MCP URLs and tunnels are disabled while HIPAA mode is enabled.",
+      publicUrl: null,
+      activeUrl: "http://127.0.0.1:19223/mcp",
+      secretPathEnabled: false,
+      secretPathUrl: null,
+      bearerToken: "rmcp_test",
+      pairingCode: "4K9P-7Q2M",
+      customPublicUrl: "",
+      hasCloudflareTunnelToken: false,
+      cloudflaredInstalled: true,
+      tailscaleInstalled: true,
+      tailscaleRunning: true,
+      tailscaleDnsName: "mac.tail1234.ts.net",
+      hipaaBlocked: true,
+      oauthClients: [],
+      claudeCliCommand: "",
+      codexCliCommand: "",
+      httpJsonConfig: "{}",
+      ...over,
+    });
+
+    try {
+      let currentRemote = makeRemote({ enabled: false, hipaaBlocked: true });
+      callMock.mockImplementation(async (method: string) => {
+        if (method === "mcp.remoteStatus") return currentRemote;
+        if (method === "mcp.remoteConfigure") {
+          currentRemote = makeRemote({ enabled: false, hipaaBlocked: true, tunnelState: "off" });
+          return currentRemote;
+        }
+        return {};
+      });
+
+      act(() => {
+        root.render(createElement(MCPRemoteSection, { active: true }));
+      });
+      await settle();
+
+      const isSwitchDisabled = (el: HTMLElement | null) =>
+        Boolean(el && (el.hasAttribute("disabled") || el.getAttribute("aria-disabled") === "true"));
+
+      const disabledSwitch = host.querySelector<HTMLElement>('[aria-label="Enable Remote MCP URL"]');
+      expect(isSwitchDisabled(disabledSwitch)).toBe(true);
+      expect(host.textContent).toContain("Turn it off in Settings → Privacy");
+
+      currentRemote = makeRemote({ enabled: true, hipaaBlocked: true });
+      act(() => root.unmount());
+      root = createRoot(host);
+      act(() => {
+        root.render(createElement(MCPRemoteSection, { active: true }));
+      });
+      await settle();
+
+      const enabledSwitch = host.querySelector<HTMLElement>('[aria-label="Enable Remote MCP URL"]');
+      expect(enabledSwitch).not.toBeNull();
+      expect(isSwitchDisabled(enabledSwitch)).toBe(false);
+      expect(host.textContent).toContain("Turn this switch off to keep it off");
+
+      await act(async () => {
+        enabledSwitch!.click();
+      });
+      await settle();
+
+      expect(callMock).toHaveBeenCalledWith(
+        "mcp.remoteConfigure",
+        expect.objectContaining({ enabled: false }),
+      );
+      expect(isSwitchDisabled(host.querySelector<HTMLElement>('[aria-label="Enable Remote MCP URL"]'))).toBe(true);
+    } finally {
+      if (origImpl) callMock.mockImplementation(origImpl);
+    }
+  });
+
+  it("preserves failed HIPAA update error across rollback reload until explicit retry succeeds", async () => {
+    const callMock = vi.mocked(call);
+    const origImpl = callMock.getMockImplementation();
+    const persisted = baseSettings({ hipaaMode: false });
+
+    try {
+      invalidateFullSettingsCache();
+      callMock.mockImplementation((async (method: string) => {
+        if (method === "settings.full") return persisted;
+        if (method === "settings.update") throw new Error("Failed to write settings.json");
+        if (method === "privacy.excludedApps") return { excluded: [], runningApps: [] };
+        if (method === "personalization.status") {
+          return {
+            hipaaMode: false,
+            cloudExamplesEnabled: false,
+            learnedWordCount: 0,
+            exampleCount: 0,
+          };
+        }
+        return {};
+      }) as unknown as typeof call);
+
+      await act(async () => {
+        root.render(createElement(SettingsScreen, { page: "privacy", onOpenImport: () => {} }));
+      });
+      await settle();
+
+      const hipaaSwitch = host.querySelector<HTMLElement>('[aria-label="HIPAA mode"]');
+      expect(hipaaSwitch?.getAttribute("aria-checked")).toBe("false");
+
+      await act(async () => {
+        hipaaSwitch!.click();
+      });
+      await settle();
+
+      // Error remains visible even after rollback settings.full reload succeeds, and switch rolls back.
+      const alert = host.querySelector<HTMLElement>('.scr-err[role="alert"]');
+      expect(alert?.textContent).toContain("Failed to write settings.json");
+      expect(host.querySelector<HTMLElement>('[aria-label="HIPAA mode"]')?.getAttribute("aria-checked")).toBe("false");
+
+      const retry = alert?.querySelector<HTMLButtonElement>("button");
+      await act(async () => {
+        retry!.click();
+      });
+      await settle();
+
+      expect(host.querySelector<HTMLElement>('.scr-err[role="alert"]')).toBeNull();
+    } finally {
+      invalidateFullSettingsCache();
+      if (origImpl) callMock.mockImplementation(origImpl);
+    }
+  });
+
+  it("shows legacy Share correction examples opt-out in Privacy only when enabled outside HIPAA mode", async () => {
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    const noop = () => {};
+
+    act(() => {
+      root.render(
+        createElement(PrivacyScreen, {
+          s: baseSettings({ cloudPersonalizationExamplesEnabled: false, hipaaMode: false }),
+          onUpdate,
+          onClearedWorkspace: noop,
+        }),
+      );
+    });
+    await settle();
+    expect(host.querySelector("#sec-cloud-examples")).toBeNull();
+
+    act(() => {
+      root.render(
+        createElement(PrivacyScreen, {
+          s: baseSettings({ cloudPersonalizationExamplesEnabled: true, hipaaMode: true }),
+          onUpdate,
+          onClearedWorkspace: noop,
+        }),
+      );
+    });
+    await settle();
+    expect(host.querySelector("#sec-cloud-examples")).toBeNull();
+
+    act(() => {
+      root.render(
+        createElement(PrivacyScreen, {
+          s: baseSettings({ cloudPersonalizationExamplesEnabled: true, hipaaMode: false }),
+          onUpdate,
+          onClearedWorkspace: noop,
+        }),
+      );
+    });
+    await settle();
+
+    const row = host.querySelector<HTMLElement>("#sec-cloud-examples");
+    expect(row).not.toBeNull();
+    expect(row?.textContent).toContain("limited automatic redaction");
+    expect(row?.textContent).toContain("stop sending correction snippets");
+    expect(row?.textContent).not.toContain("keep all corrections on this device");
+    const turnOff = row?.querySelector<HTMLButtonElement>("button");
+    expect(turnOff?.textContent?.trim()).toBe("Turn off");
+
+    act(() => {
+      turnOff?.click();
+    });
+    await settle();
+    expect(onUpdate).toHaveBeenCalledWith({ cloudPersonalizationExamplesEnabled: false });
   });
 });

@@ -1,8 +1,21 @@
-import { useId, useMemo, useState } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { call, type VoiceMergeMemberDTO, type VoiceMergePairEvidenceDTO, type VoiceMergeSuggestionDTO } from "../bridge";
-import { announceIdentityChange, formatPercent, formatSpeech, mergePeopleWithUndo, plural } from "../personIdentity";
+import {
+  announceIdentityChange,
+  expandPersonKeys,
+  formatPercent,
+  formatSpeech,
+  identityNoticeMatchesPerson,
+  mergePeopleWithUndo,
+  plural,
+  useIdentityNotice,
+  useResolvedSuggestionIds,
+  type IdentityNotice,
+  type IdentityNoticeSurface,
+} from "../personIdentity";
 import { Icons } from "./Icons";
 import { PersonFace } from "./PersonFace";
+import { IdentityNoticeRow } from "./PersonIdentity";
 import "./person-merge.css";
 
 const listFormat = new Intl.ListFormat("en", { style: "long", type: "conjunction" });
@@ -234,41 +247,43 @@ function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-/** Multi-way "same person?" card. Settings shows the full card, the Person
- *  screen the `compact` one. Merging and dismissing post the shared notice. */
-export function PersonMergeCard({
+type Outcome = "merged" | "dismissed";
+
+/** The question itself: who, which profile to keep, and the two answers. */
+function MergeForm({
   suggestion,
-  compact = false,
+  personKey,
+  surface,
+  headingId,
+  onStart,
   onResolved,
 }: {
   suggestion: VoiceMergeSuggestionDTO;
-  compact?: boolean;
-  onResolved?: (outcome: "merged" | "dismissed") => void;
+  personKey?: string;
+  surface?: IdentityNoticeSurface;
+  headingId: string;
+  onStart: () => void;
+  onResolved: (outcome: Outcome) => void;
 }) {
   const uid = useId();
   const sel = useMergeSelection(suggestion);
-  const [busy, setBusy] = useState<"merge" | "dismiss" | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [resolvedId, setResolvedId] = useState<string | null>(null);
+  const [{ busy, error }, setStatus] = useState<{ busy: "merge" | "dismiss" | null; error: string | null }>({ busy: null, error: null });
+  const clearError = () => setStatus((s) => ({ ...s, error: null }));
   const names = useMemo(
     () => new Map(suggestion.members.map((m) => [m.key.toLowerCase(), m.email ? `${m.displayName} (${m.email})` : m.displayName])),
     [suggestion.members],
   );
 
-  if (resolvedId === suggestion.id) return null;
-
   const run = async (kind: "merge" | "dismiss", action: () => Promise<void>) => {
     if (busy) return;
-    setBusy(kind);
-    setError(null);
+    onStart();
+    setStatus({ busy: kind, error: null });
     try {
       await action();
-      setResolvedId(suggestion.id);
-      onResolved?.(kind === "merge" ? "merged" : "dismissed");
+      setStatus({ busy: null, error: null });
+      onResolved(kind === "merge" ? "merged" : "dismissed");
     } catch (e) {
-      setError(errorText(e));
-    } finally {
-      setBusy(null);
+      setStatus({ busy: null, error: errorText(e) });
     }
   };
 
@@ -285,18 +300,26 @@ export function PersonMergeCard({
         ...(rejectedKeys.length ? { rejectedKeys } : {}),
       },
       `Merged ${plural(sel.included.length, "profile")} into ${sel.primaryMember ? sel.primaryMember.displayName : primaryKey}`,
+      { surface, origin: "card", suggestionId: suggestion.id, personKey },
     );
   });
 
   const dismiss = () => run("dismiss", async () => {
     const res = await call("org.dismissPersonMerge", { keys: suggestion.members.map((m) => m.key) });
     if (!res.ok) throw new Error("Couldn’t dismiss this suggestion. Try again.");
-    announceIdentityChange({}, { label: "Kept as separate people" });
+    announceIdentityChange({}, {
+      label: "Kept as separate people",
+      ...(personKey ? { personKeys: [personKey] } : {}),
+      surface,
+      origin: "card",
+      suggestionId: suggestion.id,
+      kind: "dismissed",
+    });
   });
 
   return (
-    <section className={"pmc" + (compact ? " compact" : "")} aria-labelledby={`${uid}-q`}>
-      <CardHeader suggestion={suggestion} headingId={`${uid}-q`} />
+    <>
+      <CardHeader suggestion={suggestion} headingId={headingId} />
       <ul className="pmc-list" aria-label="Profiles to merge">
         {suggestion.members.map((m) => (
           <MemberRow
@@ -307,7 +330,7 @@ export function PersonMergeCard({
             similarity={sel.primaryKey ? similarityTo(suggestion, m, sel.primaryKey) : null}
             disabled={busy !== null}
             radioName={`${uid}-primary`}
-            onToggle={() => { setError(null); sel.toggle(m.key); }}
+            onToggle={() => { clearError(); sel.toggle(m.key); }}
             onMakePrimary={() => sel.setPrimary(m.key)}
           />
         ))}
@@ -316,10 +339,211 @@ export function PersonMergeCard({
       {error && (
         <p className="pmc-err" role="alert">
           <span>{error}</span>
-          <button type="button" className="md-link" onClick={() => setError(null)}>Dismiss</button>
+          <button type="button" className="md-link" onClick={clearError}>Dismiss</button>
         </p>
       )}
       <CardFooter count={sel.included.length} primary={sel.primaryMember} busy={busy} onDismiss={() => void dismiss()} onMerge={() => void merge()} />
+    </>
+  );
+}
+
+const MORPH = { duration: 260, easing: "cubic-bezier(.2, 0, 0, 1)" };
+
+/** Eases `el` from `from` px to the height its new content needs. */
+function morphHeight(el: HTMLElement | null, from: number) {
+  const reduced = typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (!el || from === 0 || !("animate" in el) || reduced) return;
+  el.animate([{ height: `${from}px` }, { height: `${el.offsetHeight}px` }], MORPH);
+}
+
+/** One card surface for a suggestion and the notice that answers it. The same
+ *  element carries both, so the question shrinks into its result in place and
+ *  stays put when the reload drops the suggestion a moment later. */
+function MergeShell({
+  suggestion,
+  notice,
+  compact,
+  personKey,
+  surface,
+  onResolved,
+}: {
+  suggestion: VoiceMergeSuggestionDTO | null;
+  notice: IdentityNotice | null;
+  compact?: boolean;
+  personKey?: string;
+  surface?: IdentityNoticeSurface;
+  onResolved?: (outcome: Outcome) => void;
+}) {
+  const headingId = useId();
+  const resolved = useResolvedSuggestionIds();
+  const shell = useRef<HTMLElement>(null);
+  const formHeight = useRef(0);
+  const morphed = notice !== null;
+
+  useLayoutEffect(() => {
+    if (morphed) morphHeight(shell.current, formHeight.current);
+    formHeight.current = 0;
+  }, [morphed]);
+
+  const className = "pmc" + (compact ? " compact" : "");
+  // Both returns are the same <section> to React, so the element carries over.
+  if (notice) {
+    return (
+      <section ref={shell} className={`${className} morphed`} data-phase={notice.phase}>
+        <IdentityNoticeRow notice={notice} />
+      </section>
+    );
+  }
+  if (!suggestion || resolved.has(suggestion.id)) return null;
+  return (
+    <section ref={shell} className={className} aria-labelledby={headingId}>
+      <MergeForm
+        suggestion={suggestion}
+        personKey={personKey}
+        surface={surface}
+        headingId={headingId}
+        onStart={() => { formHeight.current = shell.current ? shell.current.offsetHeight : 0; }}
+        onResolved={(outcome) => {
+          onResolved?.(outcome);
+        }}
+      />
     </section>
+  );
+}
+
+function cardNoticeMatchesScope(
+  notice: IdentityNotice,
+  personKeys: ReadonlySet<string> | undefined,
+  surface: IdentityNoticeSurface | undefined,
+): boolean {
+  if (surface === "settings") return notice.surface === "settings";
+  if (notice.surface === "settings") return false;
+  return !personKeys || identityNoticeMatchesPerson(notice, personKeys);
+}
+
+/** Shared matching rule for card-origin notices across PersonScreen, Settings, and standalone cards. */
+export function cardNoticeMatches(
+  notice: IdentityNotice | null,
+  opts: {
+    suggestionId?: string;
+    personKeys?: ReadonlySet<string>;
+    surface?: IdentityNoticeSurface;
+  },
+): notice is IdentityNotice {
+  if (!notice || notice.origin !== "card") return false;
+  if (!cardNoticeMatchesScope(notice, opts.personKeys, opts.surface)) return false;
+  if (opts.suggestionId === undefined) return true;
+  return notice.suggestionId === opts.suggestionId || (opts.surface === "settings" && !notice.suggestionId);
+}
+
+/** Multi-way "same person?" card. Settings shows the full card, the Person
+ *  screen the `compact` one. Merging or dismissing turns the card into its own
+ *  completion notice. */
+export function PersonMergeCard({
+  suggestion,
+  compact = false,
+  personKey,
+  personKeys,
+  surface,
+  onResolved,
+}: {
+  suggestion: VoiceMergeSuggestionDTO;
+  compact?: boolean;
+  personKey?: string;
+  personKeys?: ReadonlySet<string>;
+  surface?: IdentityNoticeSurface;
+  onResolved?: (outcome: Outcome) => void;
+}) {
+  const notice = useIdentityNotice();
+  const scopedKeys = useMemo(
+    () => personKeys ?? (personKey ? new Set(expandPersonKeys([personKey])) : undefined),
+    [personKeys, personKey],
+  );
+  const matched = cardNoticeMatches(notice, { suggestionId: suggestion.id, personKeys: scopedKeys, surface }) ? notice : null;
+  return (
+    <MergeShell
+      suggestion={suggestion}
+      notice={matched}
+      compact={compact}
+      personKey={personKey}
+      surface={surface}
+      onResolved={onResolved}
+    />
+  );
+}
+
+/** Suggestions still actionable plus the card currently morphing into `notice`. */
+export function visibleMergeSuggestions(
+  suggestions: readonly VoiceMergeSuggestionDTO[],
+  resolved: ReadonlySet<string>,
+  notice: IdentityNotice | null,
+): VoiceMergeSuggestionDTO[] {
+  const answeredId = notice?.suggestionId ?? null;
+  return suggestions.filter((s) => !resolved.has(s.id) || s.id === answeredId);
+}
+
+/** Suggestion cards plus the card `notice` that answers one of them. Once the
+ *  answered suggestion is gone from `suggestions`, its card keeps its key and
+ *  its place in the list until the notice has closed. */
+export function MergeCardList({
+  suggestions,
+  notice,
+  compact,
+  personKey,
+  surface,
+}: {
+  suggestions: VoiceMergeSuggestionDTO[];
+  notice: IdentityNotice | null;
+  compact?: boolean;
+  personKey?: string;
+  surface?: IdentityNoticeSurface;
+}) {
+  const resolved = useResolvedSuggestionIds();
+  const answeredId = notice ? notice.suggestionId || `notice-${notice.id}` : null;
+  const visible = visibleMergeSuggestions(suggestions, resolved, notice);
+  const orphaned = answeredId !== null && !visible.some((s) => s.id === answeredId);
+  const ids = visible.map((s) => s.id).join("\n");
+  const [lastIds, setLastIds] = useState(ids);
+  if (!orphaned && ids !== lastIds) setLastIds(ids);
+
+  const cards: { id: string; suggestion: VoiceMergeSuggestionDTO | null }[] = visible.map((s) => ({ id: s.id, suggestion: s }));
+  if (orphaned) cards.splice(Math.max(0, lastIds.split("\n").indexOf(answeredId)), 0, { id: answeredId, suggestion: null });
+  return cards.map((c) => (
+    <MergeShell
+      key={c.id}
+      suggestion={c.suggestion}
+      notice={c.id === answeredId ? notice : null}
+      compact={compact}
+      personKey={personKey}
+      surface={surface}
+    />
+  ));
+}
+
+/** The Person screen's merge slot: the current suggestion, and the completion
+ *  of the last one when it belongs to this person. */
+export function PersonMergeSlot({
+  suggestion,
+  personKey,
+  personKeys,
+  compact,
+  surface,
+}: {
+  suggestion?: VoiceMergeSuggestionDTO | null;
+  personKey: string;
+  personKeys: ReadonlySet<string>;
+  compact?: boolean;
+  surface?: IdentityNoticeSurface;
+}) {
+  const notice = useIdentityNotice();
+  const matched = cardNoticeMatches(notice, { personKeys, surface }) ? notice : null;
+  return (
+    <MergeCardList
+      suggestions={suggestion ? [suggestion] : []}
+      notice={matched}
+      compact={compact}
+      personKey={personKey}
+      surface={surface}
+    />
   );
 }

@@ -184,18 +184,27 @@ private actor NemotronDictationDecoder: DictationStreamingDecoder {
     init(manager: StreamingNemotronAsrManager, engine: NemotronDictationEngine, id: UUID) {
         self.manager = manager; self.engine = engine; self.id = id
     }
+    private var reusablePCMBuffer: AVAudioPCMBuffer?
+
+    private func enqueueSamples(_ samples: [Float]) async throws {
+        guard !finished else { throw CancellationError() }
+        try Task.checkCancellation()
+        guard !samples.isEmpty else { return }
+        let buffer = try TranscriberAudioSupport.copyIntoReusableMonoPCMBuffer(samples, cache: &reusablePCMBuffer)
+        _ = try await manager.process(audioBuffer: buffer)
+        sampleCount += samples.count
+    }
+
     func append(_ samples: [Float]) async throws -> String {
         guard !finished else { throw CancellationError() }
         try Task.checkCancellation()
-        guard !samples.isEmpty else { return await manager.getPartialTranscript() }
-        guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
-              let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
-              let channel = pcm.floatChannelData?[0] else { throw TranscriberError.transcriptionFailed("Cannot prepare audio") }
-        pcm.frameLength = AVAudioFrameCount(samples.count)
-        samples.withUnsafeBufferPointer { channel.update(from: $0.baseAddress!, count: samples.count) }
-        _ = try await manager.process(audioBuffer: pcm)
-        sampleCount += samples.count
+        try await enqueueSamples(samples)
         return await manager.getPartialTranscript()
+    }
+
+    func finish(remainingSamples: [Float]) async throws -> DetailedTranscription {
+        try await enqueueSamples(remainingSamples)
+        return try await finish()
     }
     func finish() async throws -> DetailedTranscription {
         guard !finished else { throw CancellationError() }

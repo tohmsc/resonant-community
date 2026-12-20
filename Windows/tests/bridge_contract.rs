@@ -224,6 +224,7 @@ async fn end_to_end_rpc_dispatch_and_dpapi_secrets() {
             mixed_16k: vec![0.1; 1600],
             wav_path: None,
             screen_scenes: Vec::new(),
+            captured_prompt_identity: None,
         });
     }
     let rec_err = dispatch_bridge_rpc(
@@ -983,7 +984,7 @@ async fn project_snapshot_aggregates_and_meeting_metadata_contract() {
         .unwrap();
     assert_eq!(hist_item["folderIds"], serde_json::json!([]));
     assert_eq!(hist_item["companyIds"], serde_json::json!(["co_dom_beta.com", "co_dom_sequoia.com"]));
-    assert_eq!(hist_item["notesPreview"], "Heading · Bullet summary");
+    assert_eq!(hist_item["notesPreview"], "Bullet summary");
     assert_eq!(hist_item["hasNotes"], true);
     assert_eq!(hist_item["hasTranscript"], true);
 }
@@ -1308,6 +1309,28 @@ async fn remote_mcp_rpc_configure_rotate_and_revoke() {
     .unwrap();
     assert_eq!(revoked["oauthClients"].as_array().unwrap().len(), 0);
 
+    // Switch to Local Network (LAN) mode before disabling
+    let lan_cfg = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "mcp.remoteConfigure",
+        serde_json::json!({
+            "enabled": true,
+            "mode": "lan",
+            "customPublicUrl": "",
+            "clearCloudflareTunnelToken": false,
+            "secretPathEnabled": false
+        })
+        .as_object()
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(lan_cfg["mode"], "lan");
+    assert!(lan_cfg.get("lanUrl").is_some());
+    assert!(lan_cfg.get("tailscaleIp").is_some());
+
     // Disable cleans up server
     let disabled = dispatch_bridge_rpc(
         Arc::clone(&state),
@@ -1329,6 +1352,111 @@ async fn remote_mcp_rpc_configure_rotate_and_revoke() {
     assert_eq!(disabled["enabled"], false);
     assert_eq!(disabled["running"], false);
     assert_eq!(disabled["hasCloudflareTunnelToken"], false);
+}
+
+#[tokio::test]
+async fn settings_contract_exposes_default_and_patched_auto_open_live_notes() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let state = AppState::new(paths, tokio::runtime::Handle::current()).unwrap();
+
+    let initial = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "settings.full",
+        &serde_json::Map::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(initial["meetingAutoOpenLiveNotes"], true);
+
+    let patched = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "settings.update",
+        serde_json::json!({ "patch": { "meetingAutoOpenLiveNotes": false } })
+            .as_object()
+            .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(patched["meetingAutoOpenLiveNotes"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_lan_and_hipaa_transitions_preserve_privacy_invariants() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let state = AppState::new(paths, tokio::runtime::Handle::current()).unwrap();
+
+    for round in 0..4 {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let s1 = Arc::clone(&state);
+        let s2 = Arc::clone(&state);
+        let lan_task = tokio::spawn(async move {
+            b1.wait().await;
+            dispatch_bridge_rpc(
+                s1,
+                Surface::Main,
+                "mcp.remoteConfigure",
+                serde_json::json!({
+                    "enabled": true,
+                    "mode": "lan",
+                    "customPublicUrl": "",
+                    "clearCloudflareTunnelToken": false,
+                    "secretPathEnabled": false
+                })
+                .as_object()
+                .unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        });
+        let hipaa_task = tokio::spawn(async move {
+            b2.wait().await;
+            dispatch_bridge_rpc(
+                s2,
+                Surface::Main,
+                "settings.update",
+                serde_json::json!({ "patch": { "hipaaMode": true } })
+                    .as_object()
+                    .unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        });
+        let (r1, r2) = tokio::join!(lan_task, hipaa_task);
+        r1.unwrap();
+        r2.unwrap();
+
+        assert!(
+            !state.remote_mcp.is_binding_all_interfaces(),
+            "round {round}: HIPAA mode must immediately stop any wildcard MCP listener"
+        );
+        let status = state.remote_mcp_status_dto();
+        assert!(status.hipaa_blocked, "round {round}: HIPAA must block LAN exposure");
+        assert_eq!(status.tunnel_state, "blocked_hipaa");
+        assert!(status.claude_cli_command.is_empty());
+
+        dispatch_bridge_rpc(
+            Arc::clone(&state),
+            Surface::Main,
+            "settings.update",
+            serde_json::json!({ "patch": { "hipaaMode": false } })
+                .as_object()
+                .unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    state.remote_mcp.shutdown();
 }
 
 #[test]
@@ -1797,6 +1925,7 @@ async fn meeting_continuation_bridge_dto_and_guards() {
             mixed_16k: vec![0.1; 1600],
             screen_scenes: Vec::new(),
             wav_path: None,
+            captured_prompt_identity: None,
         });
     }
     let retry_err = dispatch_bridge_rpc(
@@ -2125,4 +2254,1735 @@ async fn support_submit_validates_inputs_and_self_emails_roundtrip() {
     .await
     .unwrap();
     assert_eq!(snap["selfEmails"], json!(["me@example.com"]));
+}
+
+#[tokio::test]
+async fn folder_emoji_roundtrip_and_bridge_snapshots() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let state = AppState::new(paths, tokio::runtime::Handle::current()).unwrap();
+
+    // 1. Create folder with multi-grapheme input -> normalized to first emoji grapheme.
+    let created = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "org.createFolder",
+        json!({ "name": "Dev Team", "emoji": "👨‍💻 dev team" })
+            .as_object()
+            .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let folder_id = created["folderId"].as_str().unwrap().to_string();
+
+    // 2. Rename without emoji keeps existing emoji; invalid non-empty string also preserves it.
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "org.renameFolder",
+        json!({ "folderId": folder_id, "name": "Engineering" })
+            .as_object()
+            .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "org.renameFolder",
+        json!({ "folderId": folder_id, "name": "Engineering", "emoji": "not-an-emoji" })
+            .as_object()
+            .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let snap = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "home.snapshot",
+        &Map::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    let folders = snap["folders"].as_array().unwrap();
+    let eng = folders.iter().find(|f| f["id"] == folder_id).unwrap();
+    assert_eq!(eng["name"], "Engineering");
+    assert_eq!(eng["emoji"], "👨‍💻");
+    assert_eq!(eng["origin"], "user");
+
+    // 3. Create another folder with plain invalid emoji (omitted) and test Saved meeting savedFolders.
+    let plain = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "org.createFolder",
+        json!({ "name": "Plain", "emoji": "plain" })
+            .as_object()
+            .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let plain_id = plain["folderId"].as_str().unwrap().to_string();
+
+    {
+        let mut m = state.meeting.lock().unwrap();
+        m.phase = Some(resonant::meetings::MeetingPhase::Saved);
+        m.saved_meeting_id = Some("m-saved-emoji".to_string());
+    }
+    let today = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.today",
+        &Map::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    let saved_folders = today["live"]["savedFolders"].as_array().unwrap();
+    let saved_eng = saved_folders.iter().find(|f| f["id"] == folder_id).unwrap();
+    let saved_plain = saved_folders.iter().find(|f| f["id"] == plain_id).unwrap();
+    assert_eq!(saved_eng["emoji"], "👨‍💻");
+    assert!(saved_plain.get("emoji").is_none());
+
+    // 4. Rename updates valid emoji, then clears it on null and whitespace.
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "org.renameFolder",
+        json!({ "folderId": folder_id, "name": "Engineering", "emoji": "🚀" })
+            .as_object()
+            .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let snap2 = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "home.snapshot",
+        &Map::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        snap2["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == folder_id)
+            .unwrap()["emoji"],
+        "🚀"
+    );
+
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "org.renameFolder",
+        json!({ "folderId": folder_id, "name": "Engineering", "emoji": null })
+            .as_object()
+            .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let snap3 = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "home.snapshot",
+        &Map::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        snap3["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == folder_id)
+            .unwrap()
+            .get("emoji")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn dismissing_saved_or_error_meeting_does_not_suppress_active_call_prompt() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let state = AppState::new(paths, tokio::runtime::Handle::current()).unwrap();
+
+    let det = resonant::meetings::DetectedMeetingApp {
+        app_name: "Google Meet".to_string(),
+        process_hint: "msedge".to_string(),
+        window_title: "Meet - abc-defg-hij".to_string(),
+        conferencing_url: Some("https://meet.google.com/abc-defg-hij".to_string()),
+        can_start_room_mode: false,
+    };
+    let active_prompt = resonant::meetings::PromptIdentity::from_detected(&det, None, false);
+    *state.last_detected_prompt_identity.lock().unwrap() = Some(active_prompt.clone());
+
+    {
+        let mut m = state.meeting.lock().unwrap();
+        m.phase = Some(resonant::meetings::MeetingPhase::Saved);
+        m.saved_meeting_id = Some("m-saved-dismiss".to_string());
+    }
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Companion,
+        "meetings.dismiss",
+        &Map::new(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Dismissing the Saved card reset the saved meeting without suppressing the unrelated call prompt.
+    assert_eq!(state.meeting.lock().unwrap().phase, None);
+    let suppressed_after_saved = state
+        .call_prompt_tracker
+        .lock()
+        .unwrap()
+        .should_suppress_dismissed(&active_prompt, &|_| true, Utc::now());
+    assert!(!suppressed_after_saved);
+
+    // Dismissing while idle in detecting phase DOES record the dismissal for the displayed prompt.
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Companion,
+        "meetings.dismiss",
+        &Map::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    let suppressed_after_prompt_dismiss = state
+        .call_prompt_tracker
+        .lock()
+        .unwrap()
+        .should_suppress_dismissed(&active_prompt, &|_| true, Utc::now());
+    assert!(suppressed_after_prompt_dismiss);
+}
+
+#[tokio::test]
+async fn meetings_update_detects_notes_conflict_and_allows_rebased_save() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let state = AppState::new(paths, tokio::runtime::Handle::current()).unwrap();
+
+    let mut meeting = make_contract_meeting("m-conflict", "alice@example.com");
+    meeting.user_notes = Some("Before call line.\nNotes recorded during continuation.".to_string());
+    state.store.insert_meeting(&meeting).unwrap();
+
+    // Stale save carrying pre-continuation expectedUserNotes must reject without overwriting.
+    let conflict = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.update",
+        json!({
+            "id": "m-conflict",
+            "userNotes": "Before call line.\nUser pre-call draft.",
+            "postMeetingNotes": "",
+            "expectedUserNotes": "Before call line.",
+            "expectedPostMeetingNotes": ""
+        })
+        .as_object()
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(conflict["notesConflict"], json!(true));
+    assert_eq!(
+        conflict["latest"]["userNotes"],
+        json!("Before call line.\nNotes recorded during continuation.")
+    );
+    let stored = state.store.get_meeting("m-conflict").unwrap().unwrap();
+    assert_eq!(
+        stored.user_notes.as_deref(),
+        Some("Before call line.\nNotes recorded during continuation.")
+    );
+
+    // Retrying with the latest expected notes commits cleanly.
+    let updated = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.update",
+        json!({
+            "id": "m-conflict",
+            "userNotes": "Before call line.\nNotes recorded during continuation.\n\nUser pre-call draft.",
+            "postMeetingNotes": "",
+            "expectedUserNotes": "Before call line.\nNotes recorded during continuation.",
+            "expectedPostMeetingNotes": ""
+        })
+        .as_object()
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(updated.get("notesConflict").is_none());
+    assert_eq!(
+        updated["userNotes"],
+        json!("Before call line.\nNotes recorded during continuation.\n\nUser pre-call draft.")
+    );
+
+    // Background finalization must preserve concurrent personal edits saved onto the provisional row.
+    let mut provisional = make_contract_meeting("m-finalize-preserve", "bob@example.com");
+    provisional.title = "Provisional Call".to_string();
+    provisional.user_notes = Some("Pre-stop note.".to_string());
+    state.store.insert_meeting(&provisional).unwrap();
+
+    let saved_during_processing = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.update",
+        json!({
+            "id": "m-finalize-preserve",
+            "customTitle": "Renamed During Processing",
+            "userNotes": "Edited personal note during enhancement.",
+            "postMeetingNotes": "Follow-up saved during enhancement.",
+            "expectedUserNotes": "Pre-stop note.",
+            "expectedPostMeetingNotes": ""
+        })
+        .as_object()
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved_during_processing["title"], json!("Renamed During Processing"));
+
+    let mut finalized = provisional;
+    finalized.ended_at = Some("2026-12-01T10:15:00Z".to_string());
+    finalized.summary = Some("Generated summary".to_string());
+    finalized.enhanced_notes = Some("## Overview\nGenerated enhanced notes.".to_string());
+    finalized.transcript_md = Some("**Speaker** (0:01)\nHello".to_string());
+
+    let committed = state
+        .store
+        .upsert_meeting_preserving_user_edits(&finalized)
+        .unwrap();
+    assert_eq!(committed.title, "Renamed During Processing");
+    assert_eq!(
+        committed.user_notes.as_deref(),
+        Some("Edited personal note during enhancement.")
+    );
+    assert_eq!(
+        committed.post_meeting_notes.as_deref(),
+        Some("Follow-up saved during enhancement.")
+    );
+    assert_eq!(committed.summary.as_deref(), Some("Generated summary"));
+    assert_eq!(
+        committed.enhanced_notes.as_deref(),
+        Some("## Overview\nGenerated enhanced notes.")
+    );
+    assert_eq!(committed.transcript_md.as_deref(), Some("**Speaker** (0:01)\nHello"));
+
+    // End-to-end live recording -> rename -> live notes -> initial stop -> retry -> finalization -> owner-aware action completion.
+    {
+        let mut m = state.meeting.lock().unwrap();
+        m.phase = Some(resonant::meetings::recorder::MeetingPhase::Recording);
+        m.session_id = Some("m-live-flow".to_string());
+        m.title = Some("Initial Recording".to_string());
+        m.started_at_iso = Some("2026-12-01T11:00:00Z".to_string());
+        m.notes.clear();
+    }
+    state.persist_active_meeting_row();
+
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.update",
+        json!({
+            "id": "m-live-flow",
+            "customTitle": "Renamed Live Call",
+            "expectedUserNotes": "",
+            "expectedPostMeetingNotes": ""
+        })
+        .as_object()
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    {
+        let m = state.meeting.lock().unwrap();
+        assert_eq!(m.title.as_deref(), Some("Renamed Live Call"));
+    }
+
+    let notes_res = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.notes",
+        json!({
+            "text": "Captured live notes before stop.",
+            "session": "2026-12-01T11:00:00Z"
+        })
+        .as_object()
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(notes_res["ok"], json!(true));
+    let persisted_notes = {
+        let m = state.meeting.lock().unwrap();
+        assert_eq!(m.notes, "Captured live notes before stop.");
+        m.notes.clone()
+    };
+    assert_eq!(
+        state
+            .store
+            .get_meeting("m-live-flow")
+            .unwrap()
+            .and_then(|r| r.user_notes),
+        Some("Captured live notes before stop.".to_string())
+    );
+
+    // Initial stop (`prefer_incoming_user_notes = true`) retains live recorder notes AND SQLite's renamed title.
+    let mut initial_provisional = make_contract_meeting("m-live-flow", "alice@example.com");
+    initial_provisional.title = "Stale Recorder Title".to_string();
+    initial_provisional.user_notes = if persisted_notes.is_empty() {
+        None
+    } else {
+        Some(persisted_notes)
+    };
+    let after_initial_stop = state
+        .store
+        .upsert_provisional_meeting_preserving_user_edits(&initial_provisional, true)
+        .unwrap();
+    assert_eq!(after_initial_stop.title, "Renamed Live Call");
+    assert_eq!(
+        after_initial_stop.user_notes.as_deref(),
+        Some("Captured live notes before stop.")
+    );
+
+    // Seed owner-specific pending action items onto the meeting, mark only Alice done, and edit title/notes post-stop.
+    let mut with_actions = after_initial_stop;
+    with_actions.action_items = vec![
+        ActionItem {
+            id: Some("old-alice".to_string()),
+            text: "Send proposal".to_string(),
+            owner: Some("Alice".to_string()),
+            due: None,
+            done: true,
+            seconds: None,
+        },
+        ActionItem {
+            id: Some("old-bob".to_string()),
+            text: "Send proposal".to_string(),
+            owner: Some("Bob".to_string()),
+            due: None,
+            done: false,
+            seconds: None,
+        },
+    ];
+    state.store.insert_meeting(&with_actions).unwrap();
+
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.update",
+        json!({
+            "id": "m-live-flow",
+            "customTitle": "Renamed After Stop",
+            "userNotes": "Edited personal note before retry.",
+            "postMeetingNotes": "Post note before retry.",
+            "expectedUserNotes": "Captured live notes before stop.",
+            "expectedPostMeetingNotes": ""
+        })
+        .as_object()
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Retry provisional write (`prefer_incoming_user_notes = false`) must NOT restore stale retry payload title or notes.
+    let mut stale_retry_provisional = make_contract_meeting("m-live-flow", "alice@example.com");
+    stale_retry_provisional.title = "Initial Recording".to_string();
+    stale_retry_provisional.user_notes = Some("Captured live notes before stop.".to_string());
+    let after_retry = state
+        .store
+        .upsert_provisional_meeting_preserving_user_edits(&stale_retry_provisional, false)
+        .unwrap();
+    assert_eq!(after_retry.title, "Renamed After Stop");
+    assert_eq!(
+        after_retry.user_notes.as_deref(),
+        Some("Edited personal note before retry.")
+    );
+    assert_eq!(
+        after_retry.post_meeting_notes.as_deref(),
+        Some("Post note before retry.")
+    );
+    let live_orig_path = state.paths.meeting_original_archive_file("m-live-flow").unwrap();
+    assert!(
+        !live_orig_path.exists(),
+        ".original.md must not be created while meeting is still recording or processing"
+    );
+
+    // Background finalization with new action item IDs preserves ONLY Alice's completion and syncs Markdown checkbox.
+    let mut finalized_live = make_contract_meeting("m-live-flow", "alice@example.com");
+    finalized_live.title = "Initial Recording".to_string();
+    finalized_live.ended_at = Some("2026-12-01T11:30:00Z".to_string());
+    finalized_live.transcript_md =
+        Some("**Alice** (0:05)\nPlease send proposal.\n**Bob** (0:10)\nWill do.".to_string());
+    finalized_live.enhanced_notes = Some(
+        "## Actions\n- [ ] Send proposal *(Alice)*\n- [ ] Send proposal *(Bob)*\n".to_string(),
+    );
+    finalized_live.action_items = vec![
+        ActionItem {
+            id: Some("new-alice".to_string()),
+            text: "Send proposal".to_string(),
+            owner: Some("Alice".to_string()),
+            due: None,
+            done: false,
+            seconds: None,
+        },
+        ActionItem {
+            id: Some("new-bob".to_string()),
+            text: "Send proposal".to_string(),
+            owner: Some("Bob".to_string()),
+            due: None,
+            done: false,
+            seconds: None,
+        },
+    ];
+    let committed_live = state
+        .store
+        .upsert_meeting_preserving_user_edits(&finalized_live)
+        .unwrap();
+    assert_eq!(committed_live.title, "Renamed After Stop");
+    assert_eq!(
+        committed_live.user_notes.as_deref(),
+        Some("Edited personal note before retry.")
+    );
+    assert_eq!(
+        committed_live.post_meeting_notes.as_deref(),
+        Some("Post note before retry.")
+    );
+    assert!(committed_live.action_items[0].done);
+    assert!(!committed_live.action_items[1].done);
+    let md = committed_live.enhanced_notes.as_deref().unwrap();
+    assert!(md.contains("- [x] Send proposal *(Alice)*"));
+    assert!(md.contains("- [ ] Send proposal *(Bob)*"));
+
+    // Toggling an action item or renaming a speaker preserves concurrent note updates atomically.
+    let toggled_detail = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.toggleActionItem",
+        json!({
+            "id": "m-live-flow",
+            "actionItemId": "new-bob",
+            "text": "Send proposal",
+            "owner": "Bob",
+            "done": true
+        })
+        .as_object()
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        toggled_detail["userNotes"],
+        json!("Edited personal note before retry.")
+    );
+    let renamed_speaker = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.renameSpeaker",
+        json!({
+            "id": "m-live-flow",
+            "speakerKey": "them",
+            "label": "Alice Manager"
+        })
+        .as_object()
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        renamed_speaker["userNotes"],
+        json!("Edited personal note before retry.")
+    );
+    assert_eq!(
+        renamed_speaker["speakerAliases"]["them"],
+        json!("Alice Manager")
+    );
+
+    // Stale action item ID after finalization still resolves the matching owner instead of toggling Alice's row.
+    let stale_id_toggled = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.toggleActionItem",
+        json!({
+            "id": "m-live-flow",
+            "actionItemId": "old-bob",
+            "text": "Send proposal",
+            "owner": "Bob",
+            "done": false
+        })
+        .as_object()
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let stale_items = stale_id_toggled["actionItems"].as_array().unwrap();
+    assert_eq!(stale_items.len(), 2);
+    assert_eq!(stale_items[0]["done"], json!(true));
+    assert_eq!(stale_items[1]["done"], json!(false));
+
+    let archived = state.archive.write_meeting(&committed_live).unwrap();
+    assert!(archived.original_path.exists());
+    let archived_orig = std::fs::read_to_string(&archived.original_path).unwrap();
+    assert!(archived_orig.contains("Send proposal"));
+}
+
+#[test]
+fn update_meeting_atomic_serializes_concurrent_sqlite_connections() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let store = DataStore::open(&paths.db_path).unwrap();
+    let mut initial = make_contract_meeting("m-sqlite-lock", "alice@example.com");
+    initial.user_notes = Some("initial".to_string());
+    store.insert_meeting(&initial).unwrap();
+
+    let ext_conn = rusqlite::Connection::open(&paths.db_path).unwrap();
+    ext_conn
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    ext_conn
+        .execute_batch("BEGIN IMMEDIATE; UPDATE meetings SET post_meeting_notes = 'from external tx' WHERE id = 'm-sqlite-lock';")
+        .unwrap();
+
+    let db_path = paths.db_path.clone();
+    let (tx_started, rx_started) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let worker_store = DataStore::open(&db_path).unwrap();
+        let _ = tx_started.send(());
+        worker_store
+            .update_meeting_atomic("m-sqlite-lock", None, None, |rec| {
+                rec.user_notes = Some("updated atomically".to_string());
+                Ok(())
+            })
+            .unwrap();
+    });
+
+    rx_started.recv().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(75));
+    ext_conn.execute_batch("COMMIT;").unwrap();
+    worker.join().unwrap();
+
+    let final_rec = store.get_meeting("m-sqlite-lock").unwrap().unwrap();
+    assert_eq!(final_rec.user_notes.as_deref(), Some("updated atomically"));
+    assert_eq!(
+        final_rec.post_meeting_notes.as_deref(),
+        Some("from external tx")
+    );
+}
+
+#[tokio::test]
+async fn continuation_cleared_speaker_alias_is_not_resurrected_on_finalization() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let state = AppState::new(paths, tokio::runtime::Handle::current()).unwrap();
+
+    let mut existing = make_contract_meeting("m-alias-clear", "alice@example.com");
+    existing
+        .speaker_aliases
+        .insert("them".to_string(), "Alice".to_string());
+    existing
+        .speaker_aliases
+        .insert("you".to_string(), "Moderator".to_string());
+    state.store.insert_meeting(&existing).unwrap();
+
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.renameSpeaker",
+        json!({
+            "id": "m-alias-clear",
+            "speakerKey": "them",
+            "label": "   "
+        })
+        .as_object()
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(state.cleared_speaker_alias_keys("m-alias-clear").contains("them"));
+
+    // Finalization with a stale seed map still carrying `them: Alice` must keep `them` cleared.
+    let mut generated = make_contract_meeting("m-alias-clear", "alice@example.com");
+    generated
+        .speaker_aliases
+        .insert("them".to_string(), "Alice".to_string());
+    generated
+        .speaker_aliases
+        .insert("you".to_string(), "Moderator".to_string());
+    let cleared_keys = state.cleared_speaker_alias_keys("m-alias-clear");
+    let committed = state
+        .store
+        .upsert_meeting_preserving_user_edits_with_cleared_aliases(&generated, &cleared_keys)
+        .unwrap();
+    assert!(!committed.speaker_aliases.contains_key("them"));
+    assert_eq!(
+        committed.speaker_aliases.get("you").map(String::as_str),
+        Some("Moderator")
+    );
+
+    // Re-adding a non-empty label clears the tracked deletion key.
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.renameSpeaker",
+        json!({
+            "id": "m-alias-clear",
+            "speakerKey": "them",
+            "label": "Bob"
+        })
+        .as_object()
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(!state.cleared_speaker_alias_keys("m-alias-clear").contains("them"));
+}
+
+#[tokio::test]
+async fn error_pending_retry_defers_archive_and_prepare_for_shutdown_preserves_post_error_edits() {
+    use resonant::meetings::recorder::{MeetingPhase, PendingMeetingRetry};
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let state = AppState::new(paths, tokio::runtime::Handle::current()).unwrap();
+
+    let mut initial = make_contract_meeting("m-error-retry", "alice@example.com");
+    initial.title = "Stale Title".to_string();
+    initial.user_notes = Some("Before stop notes".to_string());
+    initial
+        .speaker_aliases
+        .insert("them".to_string(), "Old Guest".to_string());
+    initial.active_jsonl_path = None;
+    initial.transcript_md = None;
+    state.store.insert_meeting(&initial).unwrap();
+
+    {
+        let mut m = state.meeting.lock().unwrap();
+        m.phase = Some(MeetingPhase::Error);
+        m.session_id = Some("m-error-retry".to_string());
+        m.pending_retry = Some(PendingMeetingRetry {
+            session_id: "m-error-retry".to_string(),
+            title: "Stale Title".to_string(),
+            app_name: Some("Zoom".to_string()),
+            started_at: "2026-12-01T10:00:00Z".to_string(),
+            ended_at: "2026-12-01T10:20:00Z".to_string(),
+            duration_secs: 1200.0,
+            user_notes: "Before stop notes".to_string(),
+            bookmarks: Vec::new(),
+            event_id: None,
+            detect_url: None,
+            scheduled_start: None,
+            scheduled_end: None,
+            organizer: None,
+            calendar_name: None,
+            location: None,
+            people: Vec::new(),
+            continuation_seed: None,
+            mixed_16k: vec![0.0; 1600],
+            wav_path: None,
+            screen_scenes: Vec::new(),
+            captured_prompt_identity: None,
+        });
+    }
+
+    assert!(state.should_defer_meeting_archive(&initial));
+
+    let detail = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.detail",
+        json!({ "id": "m-error-retry" }).as_object().unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(detail["canContinue"], json!(false));
+
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.update",
+        json!({
+            "id": "m-error-retry",
+            "customTitle": "Edited After Error",
+            "userNotes": "Edited notes after error",
+            "postMeetingNotes": "Post note after error",
+            "expectedUserNotes": "Before stop notes",
+            "expectedPostMeetingNotes": ""
+        })
+        .as_object()
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.toggleActionItem",
+        json!({
+            "id": "m-error-retry",
+            "actionItemId": "err-act-1",
+            "text": "Retry follow-up",
+            "done": true
+        })
+        .as_object()
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.renameSpeaker",
+        json!({
+            "id": "m-error-retry",
+            "speakerKey": "them",
+            "label": ""
+        })
+        .as_object()
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let orig_path = state
+        .paths
+        .meeting_original_archive_file("m-error-retry")
+        .unwrap();
+    assert!(
+        !orig_path.exists(),
+        ".original.md must stay deferred while pending_retry is active"
+    );
+
+    state.prepare_for_shutdown();
+
+    let persisted = state.store.get_meeting("m-error-retry").unwrap().unwrap();
+    assert_eq!(persisted.title, "Edited After Error");
+    assert_eq!(
+        persisted.user_notes.as_deref(),
+        Some("Edited notes after error")
+    );
+    assert_eq!(
+        persisted.post_meeting_notes.as_deref(),
+        Some("Post note after error")
+    );
+    assert!(!persisted.speaker_aliases.contains_key("them"));
+    assert_eq!(persisted.action_items.len(), 1);
+    assert!(persisted.action_items[0].done);
+    assert!(
+        !orig_path.exists(),
+        "shutdown flush of error retry with no transcript must not lock empty .original.md"
+    );
+}
+
+#[tokio::test]
+async fn continuation_error_retry_shutdown_preserves_prior_segment_and_post_error_edits() {
+    use resonant::meetings::continuation::MeetingContinuationSeed;
+    use resonant::meetings::recorder::{MeetingPhase, PendingMeetingRetry};
+
+    fn write_test_stereo_wav(path: &std::path::Path, frames: usize, sample_val: i16) {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(path, spec).unwrap();
+        for _ in 0..frames {
+            writer.write_sample(sample_val).unwrap();
+            writer.write_sample(sample_val).unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let state = AppState::new(paths, tokio::runtime::Handle::current()).unwrap();
+
+    let prior_wav_path = tmp.path().join("prior-segment.wav");
+    write_test_stereo_wav(&prior_wav_path, 1_600, 100);
+    let seg2_wav_path = tmp.path().join("seg2-segment.wav");
+    write_test_stereo_wav(&seg2_wav_path, 3_200, 200);
+
+    let mut prior = make_contract_meeting("m-cont-retry", "alice@example.com");
+    prior.title = "Prior Part 1".to_string();
+    prior.duration_seconds = 600.0;
+    prior.word_count = 5;
+    prior.summary = Some("Part 1 summary".to_string());
+    prior.enhanced_notes = Some("## Part 1\nKey decisions".to_string());
+    prior.user_notes = Some("Part 1 notes".to_string());
+    prior.post_meeting_notes = Some("Part 1 post note".to_string());
+    prior.transcript_md = Some("**Alice** (0:05)\nPrior segment words here.".to_string());
+    prior.refined_transcript_md =
+        Some("**Alice** (0:05)\nPrior refined segment words here.".to_string());
+    prior
+        .speaker_aliases
+        .insert("them".to_string(), "Alice".to_string());
+    prior
+        .speaker_aliases
+        .insert("you".to_string(), "Host".to_string());
+    prior.has_audio = true;
+    prior.audio_path = Some(prior_wav_path.to_string_lossy().to_string());
+    state.store.insert_meeting(&prior).unwrap();
+
+    let seed = MeetingContinuationSeed::from_record(&prior);
+
+    {
+        let mut m = state.meeting.lock().unwrap();
+        m.phase = Some(MeetingPhase::Error);
+        m.session_id = Some("m-cont-retry".to_string());
+        m.pending_retry = Some(PendingMeetingRetry {
+            session_id: "m-cont-retry".to_string(),
+            title: "Prior Part 1".to_string(),
+            app_name: Some("Zoom".to_string()),
+            started_at: "2026-12-01T10:30:00Z".to_string(),
+            ended_at: "2026-12-01T10:45:00Z".to_string(),
+            duration_secs: 120.0,
+            user_notes: "Part 1 notes".to_string(),
+            bookmarks: Vec::new(),
+            event_id: None,
+            detect_url: None,
+            scheduled_start: None,
+            scheduled_end: None,
+            organizer: None,
+            calendar_name: None,
+            location: None,
+            people: Vec::new(),
+            continuation_seed: Some(seed.clone()),
+            mixed_16k: vec![0.0; 1600],
+            wav_path: Some(seg2_wav_path.clone()),
+            screen_scenes: Vec::new(),
+            captured_prompt_identity: None,
+        });
+    }
+
+    // Provisional retry upsert must honor cleared speaker aliases instead of resurrecting from seed.
+    state.record_speaker_alias_edit("m-cont-retry", "them", true);
+    let _ = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.renameSpeaker",
+        json!({
+            "id": "m-cont-retry",
+            "speakerKey": "them",
+            "label": ""
+        })
+        .as_object()
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut provisional_retry = make_contract_meeting("m-cont-retry", "alice@example.com");
+    provisional_retry.speaker_aliases = seed.prior_speaker_aliases.clone();
+    provisional_retry.user_notes = Some("Part 1 notes".to_string());
+    let cleared_set = state.cleared_speaker_alias_keys("m-cont-retry");
+    let after_provisional = state
+        .store
+        .upsert_provisional_meeting_preserving_user_edits_with_cleared_aliases(
+            &provisional_retry,
+            false,
+            &cleared_set,
+        )
+        .unwrap();
+    assert!(!after_provisional.speaker_aliases.contains_key("them"));
+    assert_eq!(
+        after_provisional.speaker_aliases.get("you").map(String::as_str),
+        Some("Host")
+    );
+
+    // Edit title & notes while Error/pending_retry is active, then quit cleanly.
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.update",
+        json!({
+            "id": "m-cont-retry",
+            "customTitle": "Renamed Continuation Retry",
+            "userNotes": "Updated notes after continuation error",
+            "expectedUserNotes": "Part 1 notes",
+            "expectedPostMeetingNotes": "Part 1 post note"
+        })
+        .as_object()
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    state.prepare_for_shutdown();
+
+    let persisted = state.store.get_meeting("m-cont-retry").unwrap().unwrap();
+    assert_eq!(persisted.title, "Renamed Continuation Retry");
+    assert_eq!(
+        persisted.user_notes.as_deref(),
+        Some("Updated notes after continuation error")
+    );
+    assert_eq!(
+        persisted.post_meeting_notes.as_deref(),
+        Some("Part 1 post note")
+    );
+    assert_eq!(persisted.summary.as_deref(), Some("Part 1 summary"));
+    assert_eq!(
+        persisted.enhanced_notes.as_deref(),
+        Some("## Part 1\nKey decisions")
+    );
+    assert_eq!(
+        persisted.refined_transcript_md.as_deref(),
+        Some("**Alice** (0:05)\nPrior refined segment words here.")
+    );
+    assert!(persisted
+        .transcript_md
+        .as_deref()
+        .is_some_and(|t| t.contains("Prior segment words here.")));
+    assert_eq!(
+        persisted.audio_path.as_deref(),
+        Some(prior_wav_path.to_string_lossy().as_ref())
+    );
+    assert!(persisted.has_audio);
+    let merged_reader = hound::WavReader::open(&prior_wav_path).unwrap();
+    assert_eq!(
+        merged_reader.duration(),
+        4_800,
+        "shutdown retry flush must merge prior (1600) + segment 2 (3200) WAV frames"
+    );
+    assert!(!seg2_wav_path.exists());
+    assert!((persisted.duration_seconds - 720.0).abs() < 0.01);
+    assert!(!persisted.speaker_aliases.contains_key("them"));
+    assert_eq!(
+        persisted.speaker_aliases.get("you").map(String::as_str),
+        Some("Host")
+    );
+}
+
+#[tokio::test]
+async fn regenerate_notes_rejects_overlap_during_finalization_and_preserves_marker() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let state = AppState::new(paths, tokio::runtime::Handle::current()).unwrap();
+
+    let mut rec = make_contract_meeting("m-regen-overlap", "alice@example.com");
+    rec.transcript_md = Some("**Alice** (0:05)\nPrior continuation transcript.".to_string());
+    rec.active_jsonl_path = None;
+    state.store.insert_meeting(&rec).unwrap();
+
+    {
+        let mut set = state.enhancing_meeting_ids.lock().unwrap();
+        set.insert("m-regen-overlap".to_string());
+    }
+
+    let err = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.regenerateNotes",
+        json!({ "id": "m-regen-overlap" }).as_object().unwrap(),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.message.contains("processing") || err.message.contains("generated"));
+    assert!(
+        state
+            .enhancing_meeting_ids
+            .lock()
+            .unwrap()
+            .contains("m-regen-overlap"),
+        "Rejected overlap must leave finalization's enhancing marker intact"
+    );
+    let orig_path = state
+        .paths
+        .meeting_original_archive_file("m-regen-overlap")
+        .unwrap();
+    assert!(
+        !orig_path.exists(),
+        "Rejected overlap must not write an immutable archive before finalization completes"
+    );
+}
+
+#[tokio::test]
+async fn db_transaction_keeps_cleared_speaker_alias_authoritative_without_pre_snapshot() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let state = AppState::new(paths, tokio::runtime::Handle::current()).unwrap();
+
+    let mut existing = make_contract_meeting("m-alias-race", "alice@example.com");
+    existing
+        .speaker_aliases
+        .insert("them".to_string(), "Alice".to_string());
+    existing
+        .speaker_aliases
+        .insert("you".to_string(), "Moderator".to_string());
+    state.store.insert_meeting(&existing).unwrap();
+
+    // Finalization takes an earlier snapshot with stale aliases and zero cleared keys.
+    let stale_generated = existing.clone();
+
+    // User clears `them` via renameSpeaker before finalization commits its DB transaction.
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.renameSpeaker",
+        json!({
+            "id": "m-alias-race",
+            "speakerKey": "them",
+            "label": ""
+        })
+        .as_object()
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Even calling the bare upsert without pre-snapshotted `cleared_alias_keys` must NOT resurrect `them`.
+    let committed = state
+        .store
+        .upsert_meeting_preserving_user_edits(&stale_generated)
+        .unwrap();
+    assert!(!committed.speaker_aliases.contains_key("them"));
+    assert_eq!(
+        committed.speaker_aliases.get("you").map(String::as_str),
+        Some("Moderator")
+    );
+}
+
+#[tokio::test]
+async fn continuation_and_regeneration_enforce_atomic_mutual_exclusion() {
+    use resonant::meetings::recorder::MeetingPhase;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let state = AppState::new(paths, tokio::runtime::Handle::current()).unwrap();
+
+    let mut rec = make_contract_meeting("m-cont-regen-race", "alice@example.com");
+    rec.transcript_md = Some("**Alice** (0:05)\nPrior segment.".to_string());
+    rec.summary = Some("Old summary before regen".to_string());
+    rec.enhanced_notes = Some("## Old Notes".to_string());
+    rec.active_jsonl_path = None;
+    state.store.insert_meeting(&rec).unwrap();
+
+    // Case 1: Seed is checked while idle, then regeneration claims `enhancing_meeting_ids`
+    // before `claim_continued_session_slot` acquires the locks. Continuation must abort cleanly.
+    let _stale_precheck = state.build_continuation_seed("m-cont-regen-race").unwrap();
+    {
+        let mut set = state.enhancing_meeting_ids.lock().unwrap();
+        set.insert("m-cont-regen-race".to_string());
+    }
+    let err = state
+        .claim_continued_session_slot("m-cont-regen-race", None, None, false, None, None)
+        .unwrap_err();
+    assert!(err.to_string().contains("finalizing or regenerating"));
+    {
+        let m = state.meeting.lock().unwrap();
+        assert!(m.phase.is_none());
+        assert!(m.session_id.is_none());
+    }
+
+    // Case 2: Regeneration finishes after precheck and commits new summary/enhanced_notes/template_id,
+    // releasing `enhancing_meeting_ids`. `claim_continued_session_slot` must reload the fresh seed.
+    state
+        .store
+        .update_meeting_atomic("m-cont-regen-race", None, None, |r| {
+            r.summary = Some("Freshly regenerated summary".to_string());
+            r.enhanced_notes = Some("## Regenerated Decisions".to_string());
+            r.template_id = Some("executive".to_string());
+            Ok(())
+        })
+        .unwrap();
+    {
+        let mut set = state.enhancing_meeting_ids.lock().unwrap();
+        set.remove("m-cont-regen-race");
+    }
+    let claimed = state
+        .claim_continued_session_slot("m-cont-regen-race", None, None, false, None, None)
+        .unwrap();
+    assert!(claimed.is_some());
+    {
+        let m = state.meeting.lock().unwrap();
+        assert_eq!(m.phase, Some(MeetingPhase::Starting));
+        assert_eq!(m.session_id.as_deref(), Some("m-cont-regen-race"));
+        let seed_loaded = m.continuation_seed.as_ref().unwrap();
+        assert_eq!(seed_loaded.prior_summary.as_deref(), Some("Freshly regenerated summary"));
+        assert_eq!(seed_loaded.prior_enhanced_notes.as_deref(), Some("## Regenerated Decisions"));
+        assert_eq!(seed_loaded.prior_template_id.as_deref(), Some("executive"));
+    }
+
+    // Case 3: While continuation holds Starting phase, `meetings.regenerateNotes` must reject
+    // before inserting into `enhancing_meeting_ids`.
+    let regen_err = dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.regenerateNotes",
+        json!({ "id": "m-cont-regen-race" }).as_object().unwrap(),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(regen_err.message.contains("recording or processing"));
+    assert!(
+        !state
+            .enhancing_meeting_ids
+            .lock()
+            .unwrap()
+            .contains("m-cont-regen-race"),
+        "Rejected regeneration must not leak an enhancing marker"
+    );
+}
+
+#[tokio::test]
+async fn late_edit_deferred_during_processing_is_reconciled_to_archive_when_ready() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let state = AppState::new(paths, tokio::runtime::Handle::current()).unwrap();
+
+    let mut rec = make_contract_meeting("m-late-archive", "alice@example.com");
+    rec.title = "Initial Archived Title".to_string();
+    rec.user_notes = Some("Initial note".to_string());
+    rec.transcript_md = Some("**Alice** (0:05)\nTranscript body.".to_string());
+    rec.active_jsonl_path = None;
+    state.store.insert_meeting(&rec).unwrap();
+    state.archive.write_meeting(&rec).unwrap();
+
+    // Hold enhancement marker as if finalization/regeneration has just committed SQLite
+    // and is about to release ownership.
+    {
+        let mut set = state.enhancing_meeting_ids.lock().unwrap();
+        set.insert("m-late-archive".to_string());
+    }
+
+    // Late edit hits SQLite while archive write is deferred.
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.update",
+        json!({
+            "id": "m-late-archive",
+            "customTitle": "Late Intervening Title",
+            "userNotes": "Late intervening note"
+        })
+        .as_object()
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let md_path = state.paths.meeting_archive_file("m-late-archive").unwrap();
+    let before_reconcile = std::fs::read_to_string(&md_path).unwrap();
+    assert!(before_reconcile.contains("Initial Archived Title"));
+    assert!(!before_reconcile.contains("Late Intervening Title"));
+
+    // Release processing lock and reconcile: Markdown archive must now receive the late edits.
+    {
+        let mut set = state.enhancing_meeting_ids.lock().unwrap();
+        set.remove("m-late-archive");
+    }
+    state.sync_meeting_archive_if_ready("m-late-archive");
+
+    let after_reconcile = std::fs::read_to_string(&md_path).unwrap();
+    assert!(after_reconcile.contains("Late Intervening Title"));
+    assert!(after_reconcile.contains("Late intervening note"));
+}
+
+#[tokio::test]
+async fn dismissing_error_meeting_closes_companion_and_suppresses_reprompt() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let state = AppState::new(paths, tokio::runtime::Handle::current()).unwrap();
+
+    let det = resonant::meetings::DetectedMeetingApp {
+        app_name: "Google Meet".to_string(),
+        process_hint: "msedge".to_string(),
+        window_title: "Meet - abc-defg-hij".to_string(),
+        conferencing_url: Some("https://meet.google.com/abc-defg-hij".to_string()),
+        can_start_room_mode: false,
+    };
+    let active_prompt = resonant::meetings::PromptIdentity::from_detected(&det, None, false);
+    *state.last_detected_prompt_identity.lock().unwrap() = Some(active_prompt.clone());
+
+    {
+        let mut m = state.meeting.lock().unwrap();
+        m.phase = Some(resonant::meetings::MeetingPhase::Error);
+        m.app_name = Some("Google Meet".to_string());
+        m.title = Some("Meet - abc-defg-hij".to_string());
+        m.detect_url = Some("https://meet.google.com/abc-defg-hij".to_string());
+        m.error_message = Some("Microphone isn't responding".to_string());
+    }
+    state.companion.lock().unwrap().set_mode("detect");
+
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Companion,
+        "meetings.dismiss",
+        &Map::new(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(state.meeting.lock().unwrap().phase, None);
+    assert_eq!(
+        state.companion.lock().unwrap().mode,
+        resonant::meetings::CompanionMode::Closed
+    );
+    let suppressed = state
+        .call_prompt_tracker
+        .lock()
+        .unwrap()
+        .should_suppress_dismissed(&active_prompt, &|_| true, Utc::now());
+    assert!(suppressed);
+}
+
+#[tokio::test]
+async fn calendar_dismissal_preserves_unrelated_error_and_retry_audio() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let state = AppState::new(paths, tokio::runtime::Handle::current()).unwrap();
+
+    let ev_a = resonant::meetings::CalendarEvent {
+        id: "ev-calendar-a".to_string(),
+        title: "Design Review".to_string(),
+        start: Utc::now().to_rfc3339(),
+        end: (Utc::now() + chrono::Duration::minutes(30)).to_rfc3339(),
+        url: None,
+        organizer: None,
+        location: None,
+        calendar_name: None,
+        attendees: 0,
+        attendee_names: Vec::new(),
+    };
+    let ev_b = resonant::meetings::CalendarEvent {
+        id: "ev-recording-b".to_string(),
+        title: "Zoom Call".to_string(),
+        ..ev_a.clone()
+    };
+    let zoom_det = resonant::meetings::DetectedMeetingApp {
+        app_name: "Zoom".to_string(),
+        process_hint: "Zoom.exe".to_string(),
+        window_title: "Zoom Call".to_string(),
+        conferencing_url: None,
+        can_start_room_mode: false,
+    };
+    let prompt_a = resonant::meetings::PromptIdentity::calendar_only(&ev_a);
+    let prompt_b = resonant::meetings::PromptIdentity::from_detected(&zoom_det, Some(&ev_b), false);
+
+    {
+        let mut m = state.meeting.lock().unwrap();
+        m.phase = Some(resonant::meetings::MeetingPhase::Error);
+        m.app_name = Some("Zoom".to_string());
+        m.title = Some("Zoom Call".to_string());
+        m.event_id = Some("ev-recording-b".to_string());
+        m.error_message = Some("Transcription failed".to_string());
+        m.pending_retry = Some(resonant::meetings::PendingMeetingRetry {
+            session_id: "sess-b".to_string(),
+            title: "Zoom Call".to_string(),
+            app_name: Some("Zoom".to_string()),
+            started_at: Utc::now().to_rfc3339(),
+            ended_at: Utc::now().to_rfc3339(),
+            duration_secs: 0.1,
+            user_notes: String::new(),
+            bookmarks: Vec::new(),
+            event_id: Some("ev-recording-b".to_string()),
+            detect_url: None,
+            scheduled_start: None,
+            scheduled_end: None,
+            organizer: None,
+            calendar_name: None,
+            location: None,
+            people: Vec::new(),
+            continuation_seed: None,
+            mixed_16k: vec![0.25; 1600],
+            wav_path: None,
+            screen_scenes: Vec::new(),
+            captured_prompt_identity: None,
+        });
+    }
+
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "meetings.dismiss",
+        json!({ "eventId": "ev-calendar-a" }).as_object().unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    {
+        let m = state.meeting.lock().unwrap();
+        assert_eq!(m.phase, Some(resonant::meetings::MeetingPhase::Error));
+        assert_eq!(
+            m.pending_retry.as_ref().map(|r| r.mixed_16k.len()),
+            Some(1600)
+        );
+    }
+    let mut tracker = state.call_prompt_tracker.lock().unwrap();
+    assert!(tracker.should_suppress_dismissed(&prompt_a, &|_| true, Utc::now()));
+    assert!(!tracker.should_suppress_dismissed(&prompt_b, &|_| true, Utc::now()));
+}
+
+#[tokio::test]
+async fn transcription_retry_does_not_record_manual_dismissal() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let state = AppState::new(paths, tokio::runtime::Handle::current()).unwrap();
+
+    let det = resonant::meetings::DetectedMeetingApp {
+        app_name: "Google Meet".to_string(),
+        process_hint: "msedge.exe".to_string(),
+        window_title: "Meet - retry-test".to_string(),
+        conferencing_url: Some("https://meet.google.com/abc-defg-hij".to_string()),
+        can_start_room_mode: false,
+    };
+    let prompt_id = resonant::meetings::PromptIdentity::from_detected(&det, None, false);
+
+    {
+        let mut m = state.meeting.lock().unwrap();
+        m.phase = Some(resonant::meetings::MeetingPhase::Error);
+        m.app_name = Some("Google Meet".to_string());
+        m.title = Some("Meet - retry-test".to_string());
+        m.detect_url = Some("https://meet.google.com/abc-defg-hij".to_string());
+        m.error_message = Some("Transcription failed".to_string());
+        m.pending_retry = Some(resonant::meetings::PendingMeetingRetry {
+            session_id: "sess-retry".to_string(),
+            title: "Meet - retry-test".to_string(),
+            app_name: Some("Google Meet".to_string()),
+            started_at: Utc::now().to_rfc3339(),
+            ended_at: Utc::now().to_rfc3339(),
+            duration_secs: 0.01,
+            user_notes: String::new(),
+            bookmarks: Vec::new(),
+            event_id: None,
+            detect_url: Some("https://meet.google.com/abc-defg-hij".to_string()),
+            scheduled_start: None,
+            scheduled_end: None,
+            organizer: None,
+            calendar_name: None,
+            location: None,
+            people: Vec::new(),
+            continuation_seed: None,
+            mixed_16k: vec![0.0; 160],
+            wav_path: None,
+            screen_scenes: Vec::new(),
+            captured_prompt_identity: None,
+        });
+    }
+
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Companion,
+        "meetings.keepRecording",
+        &Map::new(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let suppressed = state
+        .call_prompt_tracker
+        .lock()
+        .unwrap()
+        .should_suppress_dismissed(&prompt_id, &|_| true, Utc::now());
+    assert!(!suppressed);
+}
+
+#[tokio::test]
+async fn same_event_calendar_dismissal_preserves_retryable_error_audio() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let state = AppState::new(paths, tokio::runtime::Handle::current()).unwrap();
+
+    let ev_same = resonant::meetings::CalendarEvent {
+        id: "ev-same-1".to_string(),
+        title: "Design Review".to_string(),
+        start: Utc::now().to_rfc3339(),
+        end: (Utc::now() + chrono::Duration::minutes(30)).to_rfc3339(),
+        url: None,
+        organizer: None,
+        location: None,
+        calendar_name: None,
+        attendees: 0,
+        attendee_names: Vec::new(),
+    };
+    let prompt_same = resonant::meetings::PromptIdentity::calendar_only(&ev_same);
+
+    {
+        let mut m = state.meeting.lock().unwrap();
+        m.phase = Some(resonant::meetings::MeetingPhase::Error);
+        m.app_name = Some("Zoom".to_string());
+        m.title = Some("Design Review".to_string());
+        m.event_id = Some("ev-same-1".to_string());
+        m.error_message = Some("Transcription failed".to_string());
+        m.pending_retry = Some(resonant::meetings::PendingMeetingRetry {
+            session_id: "sess-same".to_string(),
+            title: "Design Review".to_string(),
+            app_name: Some("Zoom".to_string()),
+            started_at: Utc::now().to_rfc3339(),
+            ended_at: Utc::now().to_rfc3339(),
+            duration_secs: 0.1,
+            user_notes: String::new(),
+            bookmarks: Vec::new(),
+            event_id: Some("ev-same-1".to_string()),
+            detect_url: None,
+            scheduled_start: None,
+            scheduled_end: None,
+            organizer: None,
+            calendar_name: None,
+            location: None,
+            people: Vec::new(),
+            continuation_seed: None,
+            mixed_16k: vec![0.5; 1600],
+            wav_path: None,
+            screen_scenes: Vec::new(),
+            captured_prompt_identity: None,
+        });
+    }
+    state.companion.lock().unwrap().set_mode("detect");
+
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Companion,
+        "meetings.dismiss",
+        json!({ "eventId": "ev-same-1" }).as_object().unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    {
+        let m = state.meeting.lock().unwrap();
+        assert_eq!(m.phase, Some(resonant::meetings::MeetingPhase::Error));
+        assert_eq!(
+            m.pending_retry.as_ref().map(|r| r.mixed_16k.len()),
+            Some(1600)
+        );
+    }
+    assert_eq!(
+        state.companion.lock().unwrap().mode,
+        resonant::meetings::CompanionMode::Detect
+    );
+    assert!(state
+        .call_prompt_tracker
+        .lock()
+        .unwrap()
+        .should_suppress_dismissed(&prompt_same, &|_| true, Utc::now()));
+}
+
+#[tokio::test]
+async fn stale_companion_calendar_dismissal_does_not_close_newer_detected_prompt() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let state = AppState::new(paths, tokio::runtime::Handle::current()).unwrap();
+
+    let meet_b = resonant::meetings::DetectedMeetingApp {
+        app_name: "Google Meet".to_string(),
+        process_hint: "msedge.exe".to_string(),
+        window_title: "Meet - xyz-uvwx-rst - Microsoft Edge".to_string(),
+        conferencing_url: Some("https://meet.google.com/xyz-uvwx-rst".to_string()),
+        can_start_room_mode: false,
+    };
+    let meet_b_prompt = resonant::meetings::PromptIdentity::from_detected(&meet_b, None, false);
+    *state.displayed_prompt_identity.lock().unwrap() = Some(meet_b_prompt);
+    state.companion.lock().unwrap().set_mode("detect");
+
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Companion,
+        "meetings.dismiss",
+        json!({ "eventId": "ev-cal-a" }).as_object().unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        state.companion.lock().unwrap().mode,
+        resonant::meetings::CompanionMode::Detect
+    );
+    assert_eq!(
+        state
+            .displayed_prompt_identity
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|id| id.url_key.as_deref()),
+        Some("url::https://meet.google.com/xyz-uvwx-rst")
+    );
+}
+
+#[tokio::test]
+async fn bridge_companion_mode_rejects_stale_detect_during_active_recording_for_both_styles() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(tmp.path());
+    let state = AppState::new(paths, tokio::runtime::Handle::current()).unwrap();
+
+    // 1. screenEdge recording keeps Dock and rejects stale Detect.
+    state
+        .settings
+        .update(|s| {
+            s.meeting_recording_enabled = true;
+            s.meeting_join_prompt_enabled = true;
+            s.labs_all_indicators_enabled = false;
+            s.meeting_auto_open_floating_notes = false;
+        })
+        .unwrap();
+    {
+        let mut m = state.meeting.lock().unwrap();
+        m.session_id = Some("m-bridge-detect-edge".to_string());
+        m.start_generation = 1;
+        m.phase = Some(resonant::meetings::MeetingPhase::Recording);
+        m.cancel_requested = false;
+    }
+    state.companion.lock().unwrap().set_mode("dock");
+    state.displayed_prompt_identity.lock().unwrap().take();
+
+    let current_gen = Some(state.current_generation());
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Companion,
+        "companion.mode",
+        json!({ "mode": "detect" }).as_object().unwrap(),
+        current_gen,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        state.companion.lock().unwrap().mode,
+        resonant::meetings::CompanionMode::Dock
+    );
+    assert!(state.displayed_prompt_identity.lock().unwrap().is_none());
+
+    // 2. bottomPill recording keeps Closed and rejects stale Detect.
+    state
+        .settings
+        .update(|s| {
+            s.meeting_recording_enabled = true;
+            s.meeting_join_prompt_enabled = true;
+            s.labs_all_indicators_enabled = true;
+            s.meeting_indicator_style = "bottomPill".to_string();
+            s.meeting_auto_open_floating_notes = false;
+        })
+        .unwrap();
+    state.companion.lock().unwrap().set_mode("closed");
+
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Companion,
+        "companion.mode",
+        json!({ "mode": "detect" }).as_object().unwrap(),
+        current_gen,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        state.companion.lock().unwrap().mode,
+        resonant::meetings::CompanionMode::Closed
+    );
+    assert!(state.displayed_prompt_identity.lock().unwrap().is_none());
+
+    // 3. Idle recorder rejects Detect while recording is disabled.
+    state.meeting.lock().unwrap().reset_to_idle();
+    state
+        .settings
+        .update(|s| {
+            s.meeting_recording_enabled = false;
+        })
+        .unwrap();
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Companion,
+        "companion.mode",
+        json!({ "mode": "detect" }).as_object().unwrap(),
+        current_gen,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        state.companion.lock().unwrap().mode,
+        resonant::meetings::CompanionMode::Closed
+    );
+
+    // 4. Idle recorder accepts Detect when recording and join prompts are enabled.
+    state
+        .settings
+        .update(|s| {
+            s.meeting_recording_enabled = true;
+            s.meeting_join_prompt_enabled = true;
+        })
+        .unwrap();
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Companion,
+        "companion.mode",
+        json!({ "mode": "detect" }).as_object().unwrap(),
+        current_gen,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        state.companion.lock().unwrap().mode,
+        resonant::meetings::CompanionMode::Detect
+    );
+
+    // 5. Disabling meetingRecordingEnabled via settings.update closes open Detect
+    // and clears displayed_prompt_identity.
+    let det = resonant::meetings::DetectedMeetingApp {
+        app_name: "Google Meet".to_string(),
+        process_hint: "msedge.exe".to_string(),
+        window_title: "Meet - abc-defg-hij - Microsoft Edge".to_string(),
+        conferencing_url: None,
+        can_start_room_mode: false,
+    };
+    *state.displayed_prompt_identity.lock().unwrap() =
+        Some(resonant::meetings::PromptIdentity::from_detected(&det, None, false));
+    dispatch_bridge_rpc(
+        Arc::clone(&state),
+        Surface::Main,
+        "settings.update",
+        json!({ "patch": { "meetingRecordingEnabled": false } })
+            .as_object()
+            .unwrap(),
+        current_gen,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        state.companion.lock().unwrap().mode,
+        resonant::meetings::CompanionMode::Closed
+    );
+    assert!(state.displayed_prompt_identity.lock().unwrap().is_none());
 }

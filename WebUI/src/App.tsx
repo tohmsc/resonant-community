@@ -1,6 +1,5 @@
-import { cloneElement, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { cloneElement, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Tabs } from "@base-ui/react/tabs";
-import { Menu } from "@base-ui/react/menu";
 import { ImportDialog } from "./components/Import";
 import { COMMANDS_HIDDEN, SettingsScreen, sidebarPageFor, type SettingsPage } from "./screens/Settings";
 import { SettingsSearchField, SettingsSidebarNav, SettingsSubviewHeader, firstSettingsMatch, useSlashToFocus } from "./components/SettingsLayout";
@@ -31,7 +30,9 @@ import {
   type FolderSummary,
   type HideableSection,
   type HomeSnapshot,
+  type LiveMeeting,
   type MCPStatus,
+  type MeetingEvent,
   type PersonSummary,
   type ProjectTemplateSummary,
   type SidebarOrder,
@@ -41,17 +42,25 @@ import {
   type WebNavigationRoute,
 } from "./bridge";
 import { applySidebarOrderUpdate, DEFAULT_SIDEBAR_ORDER, normalizeSidebarOrder, sortSidebarItems } from "./sidebarOrder";
+import { readStored, stringsIn, useCollapsedSections, useProjectDisclosure, writeStored } from "./sidebarDisclosure";
 import { Icons } from "./components/Icons";
 import { Mark } from "./components/Mark";
 import { BrandMark } from "./components/AppLogo";
 import { MeetingController } from "./components/MeetingController";
-import { DictationStatus } from "./components/DictationStatus";
-import { TriggerKeyItem } from "./components/TriggerKeyItem";
+import { SidebarFooter, SidebarUpdateStrip } from "./components/SidebarFooter";
 import { Keys } from "./components/Keys";
 import { BotLogo } from "./components/BrandLogos";
 import { commandBot, commandSidebarTooltip, describeCommandConnection, folderDisplay } from "./commands";
 import { announceSettingsChanged, useHotkeyInfo } from "./hotkeys";
-import { liveElapsed, useMeetings } from "./meetings";
+import { fetchFullSettings } from "./settingsCache";
+import {
+  createLiveAutoOpenTrackingState,
+  liveRecordingSessionKey,
+  shouldApplyNativeAutoLiveRoute,
+  stepLiveMeetingAutoOpen,
+} from "./liveMeetingAutoOpen";
+import { clearAllMeetingEditDrafts, clearMeetingEditDraft } from "./meetingEditDrafts";
+import { eventStatus, liveElapsed, useMeetings, useMeetingsNow } from "./meetings";
 import { CommandPalette, type Command } from "./components/CommandPalette";
 import {
   AppContextMenuHost,
@@ -103,14 +112,22 @@ import { MeetingDetailScreen } from "./screens/MeetingDetail";
 import { emailDomain } from "./components/PersonFace";
 import { invalidatePersonPhotos } from "./components/faceIcons";
 import { CompanyScreen, isUnfiledRecentMeeting, PersonScreen, ProjectScreen, UnfiledScreen } from "./screens/Entity";
-import { clearSnapshotMergeSuggestions, meetingHasPerson, personIdentityKeys, subscribeIdentityChanges } from "./personIdentity";
+import {
+  clearSnapshotMergeSuggestions,
+  currentSuggestionResolutionGen,
+  keysIntersect,
+  personIdentityKeys,
+  reconcileSnapshotSuggestions,
+  subscribeIdentityChanges,
+} from "./personIdentity";
 import { HomeWelcome, SectionWelcome } from "./components/Welcome";
 import { isYoungVault } from "./welcome";
 import { buildFeedGroups, formatFeedTime, rowHoverMeta } from "./homeFeed";
-import { HomeFeedGroup } from "./components/HomeFeedGroup";
+import { buildCalendarEventMenuSpec, HomeFeedGroup } from "./components/HomeFeedGroup";
 import "./organize.css";
 import { WinCaption } from "./components/WinCaption";
-import { byPlatform, isWindowsPlatform, modShortcut, thisDevice } from "./platform";
+import { FolderGlyph } from "./components/FolderEmoji";
+import { byPlatform, isWindowsPlatform, modShortcut } from "./platform";
 
 export type VisibleFeedKind = FeedKind;
 type Filter = "all" | FeedKind;
@@ -140,12 +157,66 @@ function greeting(): string {
   return h < 5 ? "Good evening" : h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening";
 }
 
+function noticeErrorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+async function executeNoticeUndo(
+  notice: { undo?: EntityRuleUndo | null; onUndo?: (() => Promise<void>) | null },
+  load: () => Promise<unknown>,
+): Promise<boolean> {
+  if (notice.onUndo) {
+    await notice.onUndo();
+    return true;
+  }
+  if (!notice.undo) return true;
+  const res = await call("org.undoEntityRule", notice.undo);
+  await load();
+  return res.changed !== false;
+}
+
+function buildCalendarMenuRefreshKey(
+  live: { phase?: string; eventId?: string | null; meetingId?: string | null } | null | undefined,
+  recording: boolean,
+  busy: boolean,
+  now: number,
+  events: readonly MeetingEvent[] | undefined,
+): string {
+  const liveKey = live ? `${live.phase || ""}:${live.eventId || ""}:${live.meetingId || ""}` : "";
+  const eventKey = events
+    ? events
+        .map((e) => `${e.id}=${e.end}:${e.url || ""}:${e.recordedMeetingId || ""}:${eventStatus(e, now)}`)
+        .join(",")
+    : "";
+  return `${liveKey}|${recording ? 1 : 0}|${busy ? 1 : 0}|${eventKey}`;
+}
+
+function isFloatingSidebarNotice(
+  notice: { floating?: boolean } | null,
+  sideMode: string,
+  sidebarInline: boolean,
+  drawerOpen: boolean,
+): boolean {
+  if (!notice) return false;
+  return Boolean(notice.floating) || sideMode === "settings" || (!sidebarInline && !drawerOpen);
+}
+
+function isDockedSidebarNotice<T extends { floating?: boolean }>(notice: T | null): notice is T {
+  return notice !== null && !notice.floating;
+}
+
+function hasSidebarNoticeUndo(
+  notice: { undo?: EntityRuleUndo | null; onUndo?: (() => Promise<void>) | null },
+): boolean {
+  return Boolean(notice.undo || notice.onUndo);
+}
+
 // ── pieces ────────────────────────────────────────────────────────────────
 
 /** How long the tag button's tooltip says what a right-click auto-tag did. */
 const AUTO_TAG_FEEDBACK_MS = 2400;
 
-export function Row({
+export const Row = memo(function Row({
   it,
   open,
   onToggle,
@@ -303,7 +374,7 @@ export function Row({
           It opens the Organize popover (folders and tags), so the rail never changes width. */}
       <span className="row-acts">
         {it.people && it.people.length > 0 && <Faces people={it.people} selfEmails={selfEmails} />}
-        {hoverMeta && <span className={"row-meta" + (hoverMeta.mono ? " mono" : "")}>{hoverMeta.text}</span>}
+        {hoverMeta && <span className={"row-meta" + (hoverMeta.tabular ? " tabular" : "")}>{hoverMeta.text}</span>}
         {isCommand && canRunCommand && (
           <IconTip label={rerun?.state === "busy" ? "Sending…" : `Run again in ${bot?.name ?? "your agent"}`}>
             <button
@@ -421,6 +492,11 @@ export function Row({
       )}
     </div>
   );
+});
+
+function SideLiveElapsed({ live }: { live: LiveMeeting }) {
+  const now = useMeetingsNow();
+  return <>{liveElapsed(live, now)}</>;
 }
 
 const pluralRules = new Intl.PluralRules();
@@ -450,17 +526,6 @@ function IconTip({ label, children }: { label: string; children: React.ReactElem
   return cloneElement(children, { "data-tip": label });
 }
 
-/** One icon in the sidebar's bottom strip. */
-function SideTool({ label, current, onClick, children }: { label: string; current?: boolean; onClick: () => void; children: React.ReactNode }) {
-  return (
-    <IconTip label={label}>
-      <button type="button" className="side-tool" aria-label={label} aria-current={current ? "page" : undefined} onClick={onClick}>
-        {children}
-      </button>
-    </IconTip>
-  );
-}
-
 /** The Settings page behind the gear on each visible feed kind's tab. */
 export const FILTER_SETTINGS: Record<FeedKind, { label: string; page: SettingsPage }> = {
   dictation: { label: "Dictation settings", page: "dictation" },
@@ -471,9 +536,20 @@ export const FILTER_SETTINGS: Record<FeedKind, { label: string; page: SettingsPa
 
 // ── app ───────────────────────────────────────────────────────────────────
 
+const EXPLICIT_INITIAL_FLAGS = ["settings", "vocabulary", "mcp", "vault", "insights", "unfiled"] as const;
+const EXPLICIT_INITIAL_PARAMS = ["meeting", "folder", "company", "person", "app", "tag"] as const;
+
+function hasExplicitInitialRouteParam(search: string): boolean {
+  const p = new URLSearchParams(search);
+  return EXPLICIT_INITIAL_FLAGS.some((k) => p.has(k)) || EXPLICIT_INITIAL_PARAMS.some((k) => Boolean(p.get(k)));
+}
+
 export function App() {
   const [snap, setSnap] = useState<HomeSnapshot | null>(null);
   const [filter, setFilter] = useState<Filter>("all");
+  const liveAutoOpenRef = useRef(
+    createLiveAutoOpenTrackingState(hasExplicitInitialRouteParam(location.search)),
+  );
   const [view, setView] = useState<View>(() => {
     const p = new URLSearchParams(location.search);
     if (p.has("settings") || p.has("vocabulary") || p.has("mcp")) return "settings";
@@ -520,8 +596,9 @@ export function App() {
   }, [drawerOpen]);
   const onWindows = isWindowsPlatform();
   const sidebarKey = modShortcut("\\");
+  const onKeyRef = useRef<(e: KeyboardEvent) => void>(() => {});
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
+    onKeyRef.current = (e: KeyboardEvent) => {
       // ⌘\ and ⌃⌘S, the Mac's "Show/Hide Sidebar"; Ctrl+\ and Ctrl+Shift+S on Windows.
       const key = e.key.toLowerCase();
       if (e.metaKey && (e.key === "\\" || (e.ctrlKey && key === "s"))) { e.preventDefault(); toggleSidebar(); }
@@ -544,9 +621,12 @@ export function App() {
         if (view === "settings" && !editing) goHome();
       }
     };
+  });
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => onKeyRef.current(e);
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
-  });
+  }, []);
   const setScope = useCallback((s: Scope) => {
     if (s.type === "folder") setView("project");
     else if (s.type === "company") setView("company");
@@ -615,50 +695,35 @@ export function App() {
     id: number;
     message: string;
     undo?: EntityRuleUndo | null;
+    onUndo?: (() => Promise<void>) | null;
     undoBusy?: boolean;
+    floating?: boolean;
   } | null>(null);
   const sidebarRuleTimerRef = useRef<number | null>(null);
   const sidebarRuleNoticeIdRef = useRef(0);
-  const [skipSmallCompanyAssignConfirm, setSkipSmallCompanyAssignConfirm] = useState<boolean>(() => {
-    try { return localStorage.getItem("resonant.skipSmallCompanyAssignConfirm.v1") === "1"; } catch { return false; }
-  });
-  const [collapsedProjectFolders, setCollapsedProjectFolders] = useState<Set<string>>(() => {
-    try {
-      const saved = localStorage.getItem("resonant.collapsedProjectCompanies.v1");
-      return saved ? new Set(JSON.parse(saved) as string[]) : new Set();
-    } catch {
-      return new Set();
-    }
-  });
+  const [skipSmallCompanyAssignConfirm, setSkipSmallCompanyAssignConfirm] = useState(() => readStored("resonant.skipSmallCompanyAssignConfirm.v1") === 1);
   const [tagging, setTagging] = useState<FeedItem | null>(null);
   const [deleting, setDeleting] = useState<FolderSummary | null>(null);
   const [deletingItem, setDeletingItem] = useState<FeedItem | null>(null);
-  const [collapsedSections, setCollapsedSections] = useState<Set<string>>(() => {
-    try {
-      const saved = localStorage.getItem("resonant.sidebar.collapsed");
-      return saved ? new Set(JSON.parse(saved) as string[]) : new Set();
-    } catch {
-      return new Set();
-    }
+  const { collapsedSections, adoptSavedSections, toggleSectionCollapse, setAllSectionsCollapsed } = useCollapsedSections((list) => {
+    void call("ui.setSidebarPrefs", { collapsedSections: list }).catch(() => undefined);
   });
-  const collapsedInitializedRef = useRef((() => {
-    try { return localStorage.getItem("resonant.sidebar.collapsed.set") === "1"; } catch { return false; }
-  })());
-  const [hiddenShortcuts, setHiddenShortcuts] = useState<string[]>(() => {
-    try {
-      const saved = localStorage.getItem("resonant.sidebar.hiddenShortcuts");
-      return saved ? (JSON.parse(saved) as string[]).filter((k) => k !== "home") : [];
-    } catch {
-      return [];
-    }
-  });
+  const [hiddenShortcuts, setHiddenShortcuts] = useState<string[]>(() => stringsIn(readStored("resonant.sidebar.hiddenShortcuts")).filter((k) => k !== "home"));
   const [pinnedHiddenShortcut, setPinnedHiddenShortcut] = useState<FeedKind | null>(null);
   const [query, setQuery] = useState("");
   const [openId, setOpenId] = useState<string | null>(null);
   // The meeting page: clicking a meeting anywhere opens it and remembers where to return.
   const [meetingId, setMeetingId] = useState<string | null>(() => new URLSearchParams(location.search).get("meeting"));
-  const [meetingOpenTab, setMeetingOpenTab] = useState<"notes" | "transcript">("notes");
-  const [meetingOpenQuery, setMeetingOpenQuery] = useState("");
+  const [meetingOpenSpec, setMeetingOpenSpec] = useState<{
+    tab: "notes" | "transcript";
+    query: string;
+    seq: number;
+  }>({ tab: "notes", query: "", seq: 0 });
+  const [meetingEditorDirty, setMeetingEditorDirty] = useState(false);
+  const meetingDirtyRef = useRef(false);
+  useEffect(() => {
+    meetingDirtyRef.current = meetingEditorDirty;
+  }, [meetingEditorDirty]);
   const returnViewRef = useRef<"feed" | "project" | "company" | "person" | "unfiled">("feed");
   const mainScroll = useRef<HTMLDivElement>(null);
   const feedScroll = useRef(0);
@@ -667,8 +732,7 @@ export function App() {
       returnViewRef.current = view;
       feedScroll.current = mainScroll.current?.scrollTop ?? 0;
     }
-    setMeetingOpenTab(initialTab);
-    setMeetingOpenQuery(initialQuery);
+    setMeetingOpenSpec((prev) => ({ tab: initialTab, query: initialQuery, seq: prev.seq + 1 }));
     setMeetingId(id);
     setView("meeting");
     setDrawerOpen(false);
@@ -692,29 +756,45 @@ export function App() {
   useSlashToFocus(settingsSearchRef, view === "settings");
   // The dictation language and primed languages, for ⌘K's one-click language switch
   // and the overview's summary. Refreshed when ⌘K opens and whenever Settings change.
-  const [langSettings, setLangSettings] = useState<Pick<FullSettings, "transcriptionLanguage" | "primedLanguages"> | null>(null);
-  const loadLangSettings = useCallback(() => {
-    call("settings.full")
-      .then((r) => setLangSettings({ transcriptionLanguage: r.transcriptionLanguage, primedLanguages: r.primedLanguages }))
-      .catch(() => undefined);
+  const [langSettings, setLangSettings] = useState<(Partial<Pick<FullSettings, "transcriptionLanguage" | "primedLanguages">> & { meetingAutoOpenLiveNotes?: boolean }) | null>(null);
+  const autoOpenLiveNotes = langSettings === null ? null : langSettings.meetingAutoOpenLiveNotes !== false;
+  const autoOpenLiveNotesRef = useRef<boolean | null>(null);
+  useEffect(() => {
+    autoOpenLiveNotesRef.current = autoOpenLiveNotes;
+  }, [autoOpenLiveNotes]);
+  const loadLangSettings = useCallback((force = false) => {
+    fetchFullSettings({ force })
+      .then((r) => {
+        setLangSettings({
+          transcriptionLanguage: r.transcriptionLanguage,
+          primedLanguages: r.primedLanguages,
+          meetingAutoOpenLiveNotes: r.meetingAutoOpenLiveNotes !== false,
+        });
+      })
+      .catch(() =>
+        setLangSettings((prev) => prev ?? { meetingAutoOpenLiveNotes: true }),
+      );
   }, []);
   useEffect(() => {
-    if (cmdkOpen || view === "settings") loadLangSettings();
+    loadLangSettings(false);
+  }, [loadLangSettings]);
+  useEffect(() => {
+    if (cmdkOpen || view === "settings") loadLangSettings(false);
   }, [cmdkOpen, view, settingsPage, loadLangSettings]);
   useEffect(() => {
-    addEventListener("resonant:settings-changed", loadLangSettings);
-    return () => removeEventListener("resonant:settings-changed", loadLangSettings);
+    const onChanged = () => loadLangSettings(true);
+    addEventListener("resonant:settings-changed", onChanged);
+    return () => removeEventListener("resonant:settings-changed", onChanged);
   }, [loadLangSettings]);
   const setDictationLanguage = (code: string) => {
     setLangSettings((prev) => (prev ? { ...prev, transcriptionLanguage: code } : prev));
     void call("settings.update", { patch: { transcriptionLanguage: code } })
       .then(() => announceSettingsChanged())
-      .catch(() => loadLangSettings());
+      .catch(() => loadLangSettings(true));
   };
   const [recordingSince, setRecordingSince] = useState<string | null>(null);
   const [audioSource, setAudioSource] = useState<AudioSource | null>(null);
   const hotkey = useHotkeyInfo();
-  const [activeMicName, setActiveMicName] = useState<string | null>(null);
   const [commandSettings, setCommandSettings] = useState<{
     enabled: boolean;
     defaultBotId: string;
@@ -744,7 +824,7 @@ export function App() {
     if (COMMANDS_HIDDEN) return;
     const seq = ++commandLoadSeq.current;
     void Promise.all([
-      call("settings.full").catch(() => null),
+      fetchFullSettings().catch(() => null),
       call("commands.targets").catch(() => null),
       call("commands.webhooks.list").catch(() => null),
     ]).then(([settingsRes, targetsRes, webhooksRes]) => {
@@ -781,29 +861,25 @@ export function App() {
   const load = useCallback((): Promise<HomeSnapshot | null> => {
     const seq = ++loadSeq.current;
     const tagGen = currentTagMutationGen();
+    const sugGen = currentSuggestionResolutionGen();
     const request = call("home.snapshot").then(
       (s): HomeSnapshot | null => {
         if (seq !== loadSeq.current) return null;
         reconcileSnapshotTags(s.items, tagGen);
+        reconcileSnapshotSuggestions(s.people, s.hiddenPeople, sugGen);
         confirmedSidebarOrderRef.current = normalizeSidebarOrder(s.sidebarOrder);
         setSnap(s);
         setRecording(s.isRecording);
         setRecordingSince(s.recordingStartedAt);
         setAudioSource(s.activeAudioSource ?? null);
-        setActiveMicName(s.activeMicName ?? null);
         if (Array.isArray(s.sidebarHiddenShortcuts)) {
           const nextHidden = s.sidebarHiddenShortcuts.filter((k) => k !== "home");
           if (isNative || nextHidden.length > 0) {
             setHiddenShortcuts(nextHidden);
-            try { localStorage.setItem("resonant.sidebar.hiddenShortcuts", JSON.stringify(nextHidden)); } catch {}
+            writeStored("resonant.sidebar.hiddenShortcuts", nextHidden);
           }
         }
-        if (Array.isArray(s.sidebarCollapsedSections) && s.sidebarCollapsedSections.length > 0) {
-          setCollapsedSections(new Set(s.sidebarCollapsedSections));
-          collapsedInitializedRef.current = true;
-        } else if (!collapsedInitializedRef.current && (s.tags?.length ?? 0) > 8) {
-          setCollapsedSections(new Set(["tags"]));
-        }
+        adoptSavedSections(s.sidebarCollapsedSections);
         let changed = false;
         for (const [section, reqSeq] of pendingSectionSeq.current) {
           if (reqSeq < seq) {
@@ -831,7 +907,7 @@ export function App() {
     );
     latestLoadRef.current = request;
     return request;
-  }, []);
+  }, [adoptSavedSections]);
   const loadLatest = useCallback(async (): Promise<HomeSnapshot | null> => {
     let result = await load();
     while (result === null && latestLoadRef.current) {
@@ -870,6 +946,10 @@ export function App() {
   }, [loadLatest, setScope]);
   const applyRoute = useCallback((route: WebNavigationRoute) => {
     setDrawerOpen(false);
+    const isAutoLive = route.reason === "auto_live" || route.reason === "auto_live_reopen";
+    if (!liveAutoOpenRef.current.hydratedOnce && route.screen !== "home" && !isAutoLive) {
+      liveAutoOpenRef.current = { ...liveAutoOpenRef.current, hasExplicitInitialRoute: true };
+    }
     if (route.screen === "home") {
       setScopeState({ type: "all" });
       setFilter("all");
@@ -884,17 +964,29 @@ export function App() {
       return;
     }
     if (route.screen === "meetings") {
-      if (route.itemId) {
-        setMeetingOpenTab("notes");
-        setMeetingOpenQuery("");
-        setMeetingId(route.itemId);
-        setView("meeting");
-        void loadLatest();
-      } else {
+      if (!route.itemId) {
         setScopeState({ type: "all" });
         setFilter("meeting");
         setView("feed");
+        return;
       }
+      if (isAutoLive) {
+        if (!shouldApplyNativeAutoLiveRoute({
+          enabled: autoOpenLiveNotesRef.current,
+          reason: route.reason,
+          itemId: route.itemId,
+          alreadyOpenedKey: liveAutoOpenRef.current.alreadyOpenedKey,
+          hasExplicitInitialRoute: liveAutoOpenRef.current.hasExplicitInitialRoute,
+          hasDirtyEditor: meetingDirtyRef.current,
+        })) {
+          return;
+        }
+        liveAutoOpenRef.current = { ...liveAutoOpenRef.current, alreadyOpenedKey: route.itemId };
+      }
+      setMeetingOpenSpec((prev) => ({ tab: "notes", query: "", seq: prev.seq + 1 }));
+      setMeetingId(route.itemId);
+      setView("meeting");
+      void loadLatest();
       return;
     }
     if (route.screen === "people") {
@@ -937,7 +1029,6 @@ export function App() {
         setRecording(e.payload.isRecording);
         setRecordingSince(e.payload.startedAt);
         if (e.payload.source !== undefined) setAudioSource(e.payload.source);
-        if (e.payload.micName !== undefined) setActiveMicName(e.payload.micName);
       }
       if (e.name === "mcp.changed") setMcpStatus(e.payload);
       if (e.name === "update.changed") setAppUpdate(e.payload);
@@ -948,7 +1039,7 @@ export function App() {
   useEffect(() => subscribeIdentityChanges((change) => {
     load().catch((err: unknown) => console.warn("home.snapshot refresh after identity change failed", err));
     const primary = change.primaryKey;
-    if (scope.type === "person" && primary && (change.consumedKeys ?? []).some((k) => k.toLowerCase() === scope.key.toLowerCase())) {
+    if (scope.type === "person" && primary && keysIntersect(change.consumedKeys ?? [], [scope.key])) {
       setScope({ type: "person", key: primary });
     }
   }), [load, scope, setScope]);
@@ -1128,6 +1219,26 @@ export function App() {
   const meetings = useMeetings();
   const live = meetings.data?.live;
   const liveOn = !!live && live.phase !== "saved" && live.phase !== "error";
+  const liveMeetingId = liveRecordingSessionKey(live);
+  const openMeetingRef = useRef(openMeeting);
+  useEffect(() => {
+    openMeetingRef.current = openMeeting;
+  });
+  useEffect(() => {
+    if (!meetings.data || autoOpenLiveNotes === null) return;
+    const { nextState, decision } = stepLiveMeetingAutoOpen({
+      state: liveAutoOpenRef.current,
+      live,
+      enabled: autoOpenLiveNotes,
+      currentView: view,
+      currentMeetingId: meetingId,
+      hasDirtyEditor: meetingEditorDirty,
+    });
+    liveAutoOpenRef.current = nextState;
+    if (decision.action === "open") {
+      openMeetingRef.current(decision.meetingId, "notes");
+    }
+  }, [meetings.data, live, autoOpenLiveNotes, view, meetingId, meetingEditorDirty]);
 
   const apps = useMemo<AppSummary[]>(() => {
     const map = new Map<string, AppSummary>();
@@ -1170,6 +1281,8 @@ export function App() {
   const templates = snap?.templates ?? [];
   const rules = useMemo(() => snap?.rules ?? [], [snap?.rules]);
   const liveFolderIds = useMemo(() => new Set(folders.map((f) => f.id)), [folders]);
+  const openProjectId = scope.type === "folder" ? scope.id : scopeCompany ? findCompanyProjectRule(scopeCompany, rules, liveFolderIds)?.folderId ?? null : null;
+  const { collapsedProjectFolders, setProjectExpanded } = useProjectDisclosure(folders, openProjectId);
   const groupedCompanies = useMemo(
     () => groupCompaniesByProject(snap?.companies ?? [], rules, folders),
     [snap?.companies, rules, folders],
@@ -1178,7 +1291,7 @@ export function App() {
   const { sidebarFolders, projectMeetingsTotal } = useMemo(() => {
     const items = snap?.items ?? [];
     const uniqueIds = new Set<string>();
-    let extraFromBackend = 0;
+    const extraByFolder: number[] = [];
     const nextFolders = folders.map((f) => {
       const matched = getProjectMeetings({
         folderId: f.id,
@@ -1189,12 +1302,12 @@ export function App() {
       });
       for (const it of matched) uniqueIds.add(it.id);
       const count = Math.max(f.count, matched.length);
-      if (f.count > matched.length) extraFromBackend += f.count - matched.length;
+      extraByFolder.push(count - matched.length);
       return { ...f, count };
     });
     return {
       sidebarFolders: nextFolders,
-      projectMeetingsTotal: uniqueIds.size + extraFromBackend,
+      projectMeetingsTotal: extraByFolder.reduce((sum, n) => sum + n, uniqueIds.size),
     };
   }, [folders, snap?.items, rules, allCompanies, selfEmailSet]);
   const projectMeetingIds = useMemo(() => {
@@ -1254,40 +1367,17 @@ export function App() {
       items,
       events: isHomeAllFeed ? meetings.data?.events : undefined,
       live: isHomeAllFeed ? live : null,
-      nowMs: meetings.now,
+      nowMs: meetings.statusNow,
       groupHomeMeetings: isHomeAllFeed,
     });
-  }, [snap, filter, query, scope, scopeCompany, projectMeetingIds, folders, allCompanies, meetings.data?.events, live, meetings.now]);
+  }, [snap, filter, query, scope, scopeCompany, projectMeetingIds, folders, allCompanies, meetings.data?.events, live, meetings.statusNow]);
 
-  const toggleProjectFolderExpand = useCallback((folderId: string) => {
-    setCollapsedProjectFolders((prev) => {
-      const next = new Set(prev);
-      if (next.has(folderId)) next.delete(folderId);
-      else next.add(folderId);
-      try {
-        localStorage.setItem("resonant.collapsedProjectCompanies.v1", JSON.stringify([...next]));
-      } catch {
-        // Ignore private-browsing storage failure
-      }
-      return next;
-    });
-  }, []);
-
-  const ensureProjectFolderExpanded = useCallback((folderId: string) => {
-    setCollapsedProjectFolders((prev) => {
-      if (!prev.has(folderId)) return prev;
-      const next = new Set(prev);
-      next.delete(folderId);
-      try {
-        localStorage.setItem("resonant.collapsedProjectCompanies.v1", JSON.stringify([...next]));
-      } catch {
-        // Ignore private-browsing storage failure
-      }
-      return next;
-    });
-  }, []);
-
-  const flashSidebarRuleNotice = useCallback((notice: { message: string; undo?: EntityRuleUndo | null }) => {
+  const flashSidebarRuleNotice = useCallback((notice: {
+    message: string;
+    undo?: EntityRuleUndo | null;
+    onUndo?: (() => Promise<void>) | null;
+    floating?: boolean;
+  }) => {
     const noticeId = ++sidebarRuleNoticeIdRef.current;
     if (sidebarRuleTimerRef.current !== null) {
       window.clearTimeout(sidebarRuleTimerRef.current);
@@ -1300,30 +1390,58 @@ export function App() {
     }, 12_000);
   }, []);
 
+  const clearSidebarNotice = useCallback((noticeId: number) => {
+    setSidebarRuleNotice((prev) => (prev?.id === noticeId ? null : prev));
+    if (sidebarRuleTimerRef.current !== null) {
+      window.clearTimeout(sidebarRuleTimerRef.current);
+      sidebarRuleTimerRef.current = null;
+    }
+  }, []);
+
   const handleUndoSidebarRuleNotice = useCallback(async () => {
-    const noticeId = sidebarRuleNotice?.id;
-    const undo = sidebarRuleNotice?.undo;
-    if (!undo || noticeId === undefined || sidebarRuleNotice?.undoBusy) return;
-    setSidebarRuleNotice((prev) => (prev && prev.id === noticeId ? { ...prev, undoBusy: true } : prev));
+    const notice = sidebarRuleNotice;
+    if (!notice || notice.undoBusy) return;
+    if (!notice.undo && !notice.onUndo) return;
+    const noticeId = notice.id;
+    const floating = Boolean(notice.floating);
+    setSidebarRuleNotice((prev) => (prev?.id === noticeId ? { ...prev, undoBusy: true } : prev));
     try {
-      const res = await call("org.undoEntityRule", undo);
-      await load();
+      const changed = await executeNoticeUndo(notice, load);
       if (sidebarRuleNoticeIdRef.current !== noticeId) return;
-      if (res.changed === false) {
-        flashSidebarRuleNotice({ message: "Couldn’t undo — organization changed since then." });
-      } else {
-        setSidebarRuleNotice((prev) => (prev?.id === noticeId ? null : prev));
-        if (sidebarRuleTimerRef.current !== null) {
-          window.clearTimeout(sidebarRuleTimerRef.current);
-          sidebarRuleTimerRef.current = null;
-        }
-      }
+      if (!changed) flashSidebarRuleNotice({ message: "Couldn’t undo — organization changed since then.", floating });
+      else clearSidebarNotice(noticeId);
     } catch (err) {
       if (sidebarRuleNoticeIdRef.current === noticeId) {
-        flashSidebarRuleNotice({ message: err instanceof Error ? err.message : String(err) });
+        flashSidebarRuleNotice({ message: noticeErrorMessage(err), floating });
       }
     }
-  }, [sidebarRuleNotice, load, flashSidebarRuleNotice]);
+  }, [sidebarRuleNotice, load, flashSidebarRuleNotice, clearSidebarNotice]);
+
+  const handleRemoveCalendarEvent = useCallback(async (ev: MeetingEvent) => {
+    try {
+      await meetings.setEventHidden(ev.id, true);
+      flashSidebarRuleNotice({
+        message: `Removed “${ev.title}” from Today`,
+        onUndo: () => meetings.setEventHidden(ev.id, false),
+        floating: true,
+      });
+    } catch (err) {
+      flashSidebarRuleNotice({ message: noticeErrorMessage(err), floating: true });
+    }
+  }, [meetings, flashSidebarRuleNotice]);
+
+  const handleRecordCalendarEvent = useCallback(async (eventId: string) => {
+    try {
+      await meetings.record(eventId);
+    } catch (err) {
+      flashSidebarRuleNotice({ message: noticeErrorMessage(err), floating: true });
+    }
+  }, [meetings, flashSidebarRuleNotice]);
+
+  const handleContinueCalendarEvent = useCallback(async (meetingId: string) => {
+    const err = await meetings.continueMeeting(meetingId);
+    if (err) flashSidebarRuleNotice({ message: err, floating: true });
+  }, [meetings, flashSidebarRuleNotice]);
 
   const executeAssignCompanyToProject = useCallback(
     async (
@@ -1378,14 +1496,10 @@ export function App() {
         }
         if (opts.skipFutureSmallPrompts) {
           setSkipSmallCompanyAssignConfirm(true);
-          try {
-            localStorage.setItem("resonant.skipSmallCompanyAssignConfirm.v1", "1");
-          } catch {
-            // Ignore private-browsing storage failure
-          }
+          writeStored("resonant.skipSmallCompanyAssignConfirm.v1", 1);
         }
         if (targetFolderId) {
-          ensureProjectFolderExpanded(targetFolderId);
+          setProjectExpanded(targetFolderId, true);
         }
         setPendingCompanyAssign(null);
         await load();
@@ -1409,7 +1523,7 @@ export function App() {
         setAssignCompanyBusy(false);
       }
     },
-    [folders, rules, liveFolderIds, snap?.items, ensureProjectFolderExpanded, load, flashSidebarRuleNotice],
+    [folders, rules, liveFolderIds, snap?.items, setProjectExpanded, load, flashSidebarRuleNotice],
   );
 
   const requestAssignCompanyToProject = useCallback(
@@ -1510,37 +1624,6 @@ export function App() {
     }
   }, [snap, scope, view, scopeFolder, scopeApp, scopePerson, scopeCompany, scopeTag]);
 
-  const toggleSectionCollapse = (sectionId: string) => {
-    collapsedInitializedRef.current = true;
-    setCollapsedSections((prev) => {
-      const next = new Set(prev);
-      if (next.has(sectionId)) next.delete(sectionId);
-      else next.add(sectionId);
-      const list = [...next];
-      try {
-        localStorage.setItem("resonant.sidebar.collapsed", JSON.stringify(list));
-        localStorage.setItem("resonant.sidebar.collapsed.set", "1");
-      } catch {
-        // ignore storage failure
-      }
-      void call("ui.setSidebarPrefs", { collapsedSections: list }).catch(() => undefined);
-      return next;
-    });
-  };
-
-  const setAllSectionsCollapsed = (collapsed: boolean) => {
-    collapsedInitializedRef.current = true;
-    const list = collapsed ? ["projects", "companies", "people", "tags"] : [];
-    setCollapsedSections(new Set(list));
-    try {
-      localStorage.setItem("resonant.sidebar.collapsed", JSON.stringify(list));
-      localStorage.setItem("resonant.sidebar.collapsed.set", "1");
-    } catch {
-      // ignore storage failure
-    }
-    void call("ui.setSidebarPrefs", { collapsedSections: list }).catch(() => undefined);
-  };
-
   const setShortcutVisible = (key: FeedKind, visible: boolean) => {
     if (!visible && view === "feed" && scope.type === "all" && filter === key) {
       setPinnedHiddenShortcut(key);
@@ -1551,7 +1634,7 @@ export function App() {
       const next = visible
         ? prev.filter((x) => x !== key)
         : [...new Set([...prev.filter((x) => x !== "home"), key])];
-      try { localStorage.setItem("resonant.sidebar.hiddenShortcuts", JSON.stringify(next)); } catch {}
+      writeStored("resonant.sidebar.hiddenShortcuts", next);
       void call("ui.setSidebarPrefs", { hiddenShortcuts: next }).catch(() => undefined);
       return next;
     });
@@ -1570,18 +1653,6 @@ export function App() {
       origin: "template",
       ...(itemId ? { itemId } : {}),
     });
-  };
-
-  const askAboutItems = (matches: FeedItem[]) => {
-    const withTranscript = matches.find((it) => it.kind === "meeting" && it.hasTranscript);
-    if (withTranscript) {
-      openMeeting(withTranscript.id, "transcript");
-      requestAnimationFrame(() => requestAnimationFrame(() => window.dispatchEvent(new CustomEvent("resonant:focus-ask"))));
-    } else if (matches[0]) {
-      openMeeting(matches[0].id, "notes");
-    } else {
-      setCmdkOpen(true);
-    }
   };
 
   const showInSidebarSubmenu = (): MenuEntry => ({
@@ -1612,12 +1683,6 @@ export function App() {
     return {
       entries: [
         { type: "item", label: "Open", onSelect: () => setScope({ type: "company", domain: cid }) },
-        {
-          type: "item",
-          label: `Ask About ${co.name}…`,
-          icon: <Icons.chat />,
-          onSelect: () => askAboutItems((snap?.items ?? []).filter((it) => (it.companyIds ?? []).includes(cid))),
-        },
         { type: "separator" },
         {
           type: "item",
@@ -1693,13 +1758,6 @@ export function App() {
               },
             ]
           : []),
-        {
-          type: "item",
-          label: `Ask About ${person.name}…`,
-          icon: <Icons.chat />,
-          onSelect: () =>
-            askAboutItems((snap?.items ?? []).filter((it) => meetingHasPerson(it, personIdentityKeys(person)))),
-        },
         ...(person.email
           ? [{ type: "item" as const, label: "Copy Email", icon: <Icons.copy />, onSelect: () => { void call("clipboard.write", { text: person.email! }); } }]
           : []),
@@ -1805,6 +1863,22 @@ export function App() {
           }
         : undefined,
       onDelete: handleDeleteItem,
+    });
+  };
+
+  const calendarEventMenuFor = (id: string): MenuSpec | null => {
+    const ev = (meetings.data?.events ?? []).find((x) => x.id === id);
+    if (!ev) return null;
+    return buildCalendarEventMenuSpec(ev, {
+      now: meetings.statusNow,
+      live,
+      recording: meetings.recording,
+      busy: meetings.busy,
+      onOpenMeeting: (mid) => openMeeting(mid, "notes"),
+      onJoin: meetings.join,
+      onRecord: (eventId) => { void handleRecordCalendarEvent(eventId); },
+      onContinue: (mid) => { void handleContinueCalendarEvent(mid); },
+      onRemove: (target) => { void handleRemoveCalendarEvent(target); },
     });
   };
 
@@ -1994,6 +2068,8 @@ export function App() {
         const it = (snap?.items ?? []).find((x) => x.id === id);
         return it ? rowMenuSpecFor(it, el) : null;
       }
+      case "calendar-event":
+        return calendarEventMenuFor(id);
       case "turn": {
         const text = el.getAttribute("data-turn-text") ?? "";
         const ts = el.getAttribute("data-turn-time") ?? "";
@@ -2044,27 +2120,27 @@ export function App() {
     }));
   };
   // ⌘K: switch the next dictation's language in one step (Auto, then each primed language).
-  const primedForPalette = normalizePrimedLanguages(langSettings?.primedLanguages);
-  const activeLang = (langSettings?.transcriptionLanguage ?? "auto").trim().toLowerCase() || "auto";
-  const languageCommands: Command[] = [
-    {
-      id: "lang:auto", group: "Actions",
-      label: `Dictation language: Auto-detect${activeLang === "auto" ? " (current)" : ""}`,
-      icon: <Icons.dictation />, keywords: "language auto detect transcription switch",
-      run: () => setDictationLanguage("auto"),
-    },
-    ...primedForPalette.map((code): Command => ({
-      id: `lang:${code}`, group: "Actions",
-      label: `Prime next dictation: ${languageLabel(code)}${activeLang === code ? " (current)" : ""}`,
-      icon: <Icons.dictation />, keywords: `language prime switch transcription ${code} ${languageLabel(code)}`,
-      run: () => setDictationLanguage(code),
-    })),
-    ...(primedForPalette.length === 0
-      ? [{ id: "lang:setup", group: "Go to" as const, label: "Prime dictation languages…", icon: <Icons.dictation />, keywords: "language primed second german english switch", run: () => openSettings("dictation", { anchor: "sec-languages" }) }]
-      : []),
-  ];
   const commands: Command[] = [];
-  {
+  if (cmdkOpen) {
+    const primedForPalette = normalizePrimedLanguages(langSettings?.primedLanguages);
+    const activeLang = (langSettings?.transcriptionLanguage ?? "auto").trim().toLowerCase() || "auto";
+    const languageCommands: Command[] = [
+      {
+        id: "lang:auto", group: "Actions",
+        label: `Dictation language: Auto-detect${activeLang === "auto" ? " (current)" : ""}`,
+        icon: <Icons.dictation />, keywords: "language auto detect transcription switch",
+        run: () => setDictationLanguage("auto"),
+      },
+      ...primedForPalette.map((code): Command => ({
+        id: `lang:${code}`, group: "Actions",
+        label: `Prime next dictation: ${languageLabel(code)}${activeLang === code ? " (current)" : ""}`,
+        icon: <Icons.dictation />, keywords: `language prime switch transcription ${code} ${languageLabel(code)}`,
+        run: () => setDictationLanguage(code),
+      })),
+      ...(primedForPalette.length === 0
+        ? [{ id: "lang:setup", group: "Go to" as const, label: "Prime dictation languages…", icon: <Icons.dictation />, keywords: "language primed second german english switch", run: () => openSettings("dictation", { anchor: "sec-languages" }) }]
+        : []),
+    ];
     const m = meetings;
     const f = m.focus;
     const near = f && (m.focusStatus === "now" || m.focusStatus === "soon");
@@ -2102,7 +2178,7 @@ export function App() {
       { id: "diagnostics", group: "Actions", label: "Export diagnostic report", icon: <Icons.download />, keywords: "logs bug", run: () => void call("app.exportDiagnostics").catch((e: unknown) => flashSidebarRuleNotice({ message: e instanceof Error ? e.message : String(e) })) },
     );
     nav.forEach(([key, label, Icon]) => commands.push({ id: `nav:${key}`, group: "Go to", label, icon: <Icon />, run: () => goTo({ type: "all" }, key) }));
-    folders.forEach((fo) => commands.push({ id: `folder:${fo.id}`, group: "Go to", label: fo.name, icon: <Icons.folder />, keywords: "folder", run: () => goTo({ type: "folder", id: fo.id }) }));
+    folders.forEach((fo) => commands.push({ id: `folder:${fo.id}`, group: "Go to", label: fo.name, icon: <FolderGlyph emoji={fo.emoji} />, keywords: "folder", run: () => goTo({ type: "folder", id: fo.id }) }));
     allPeople.forEach((p) => commands.push({ id: `person:${p.key}`, group: "Go to", label: p.name, icon: <Icons.account />, keywords: `person people ${p.email ?? ""}`, run: () => goTo({ type: "person", key: p.key }) }));
     allCompanies.forEach((c) => {
       const cid = c.id || `co_dom_${c.domain}`;
@@ -2115,8 +2191,8 @@ export function App() {
       { id: "vault", group: "Go to", label: "Vault", icon: <Icons.vault />, keywords: "transcripts archive", run: openVault },
       { id: "writing", group: "Go to", label: "Dictation › Writing style", icon: <Icons.pen />, keywords: "polish smart links personalization style writing verbatim clean", run: () => openSettings("writing") },
       { id: "privacy", group: "Go to", label: "Privacy", icon: <Icons.shield />, keywords: "retention excluded apps hipaa local api audio recordings analytics telemetry", run: () => openSettings("privacy") },
-      { id: "privacy:share-correction-examples", group: "Go to", label: "Share correction examples", icon: <Icons.shield />, keywords: "personalization privacy cloud correction examples snippets redaction hipaa", run: () => openSettings("dictation", { anchor: "personalization" }) },
-      { id: "privacy:reset-learned-memory", group: "Go to", label: "Reset learned memory", icon: <Icons.shield />, keywords: "personalization clear reset memory habits formatting privacy", run: () => openSettings("dictation", { anchor: "personalization" }) },
+      { id: "writing:style-rules", group: "Go to", label: "Writing style rules", icon: <Icons.pen />, keywords: "personalization per app site surface formatting lowercase period bullets ai note", run: () => openSettings("dictation", { anchor: "personalization" }) },
+      { id: "privacy:reset-learned-memory", group: "Go to", label: "Reset learned memory", icon: <Icons.shield />, keywords: "personalization clear reset memory habits formatting privacy", run: () => openSettings("vocabulary", { anchor: "learned-terms" }) },
       { id: "vocabulary", group: "Go to", label: "Dictation › Vocabulary", icon: <Icons.words />, keywords: "settings dictionary words vocabulary auto-learn learned terms suppress restore", run: () => openSettings("vocabulary") },
       { id: "vocabulary:learned-terms", group: "Go to", label: "Learned terms", icon: <Icons.words />, keywords: "personalization dictionary vocabulary learned from your use suppress turn off restore", run: () => openSettings("vocabulary", { anchor: "learned-terms" }) },
       { id: "account", group: "Go to", label: "Back up & import", icon: <Icons.support />, keywords: "backup vault export import support offline", run: () => openSettings("general", { anchor: "sec-backup-import" }) },
@@ -2128,7 +2204,6 @@ export function App() {
   const mcpHealth = mcpStatus?.health ?? (mcpActive ? "unknown" : "off");
   const mcpTip = !mcpActive ? "Connect Claude, Codex and other AI apps (MCP)"
     : mcpHealth === "ok" ? "AI apps connected" : mcpHealth === "warn" ? "An AI app needs a refresh" : mcpHealth === "error" ? "Resonant's MCP server isn't answering" : "AI apps (MCP)";
-  const effectiveMicName = activeMicName ?? (meetings.recording ? live?.micName ?? null : null);
 
   const visibleNav = nav.filter(
     ([key]) =>
@@ -2138,7 +2213,10 @@ export function App() {
   );
 
   return (
-    <AppContextMenuHost resolveMenu={resolveMenu}>
+    <AppContextMenuHost
+      resolveMenu={resolveMenu}
+      refreshKey={buildCalendarMenuRefreshKey(live, meetings.recording, meetings.busy, meetings.statusNow, meetings.data?.events)}
+    >
       <div className={"win" + (sidebarInline ? "" : " no-side") + (drawerOpen ? " drawer-open" : "")}>
         {drawerOpen && <div className="drawer-scrim" onClick={() => setDrawerOpen(false)} aria-hidden="true" />}
         <aside className="side" ref={sideRef} aria-label="Sidebar" {...(!sidebarInline && !drawerOpen ? { inert: true } : {})}>
@@ -2194,7 +2272,7 @@ export function App() {
                   }}
                   aria-label="Search everything"
                 />
-                {!query && <button className="search-k" onClick={() => setCmdkOpen(true)} aria-label={`${modShortcut("K")}, open command menu`} title={`Command menu (${modShortcut("K")})`}><Keys size="inline" compact keys={[onWindows ? "Ctrl" : "⌘ Command", "K"]} /></button>}
+                {!query && <button className="search-k" onClick={() => setCmdkOpen(true)} aria-label={`${modShortcut("K")}, open command menu`} title={`Command menu (${modShortcut("K")})`}>{byPlatform("⌘K", "Ctrl K")}</button>}
               </label>
               <div className={"side-scroll side-mode" + (sideAnim ? ` in-${sideAnim}` : "")} key="home" data-ctx="sidebar">
                 {onWindows && live && live.phase && (
@@ -2222,7 +2300,7 @@ export function App() {
                           : "Meeting issue"}
                       </span>
                       <span className="side-live-time">
-                        {live.phase === "recording" ? liveElapsed(live, meetings.now)
+                        {live.phase === "recording" ? <SideLiveElapsed live={live} />
                           : live.phase === "processing" ? (live.processing?.find((p) => p.state === "active")?.title ?? "Processing")
                           : live.phase === "saved" ? "Open"
                           : live.phase === "detecting" ? "Start" : ""}
@@ -2276,15 +2354,17 @@ export function App() {
                   collapsedSections={collapsedSections}
                   onToggleSection={toggleSectionCollapse}
                   collapsedFolders={collapsedProjectFolders}
-                  onToggleFolderExpand={toggleProjectFolderExpand}
+                  onToggleFolderExpand={(id) => setProjectExpanded(id, collapsedProjectFolders.has(id))}
                   onDropCompanyToFolder={(co, fo) => requestAssignCompanyToProject(co, fo.id)}
                   onDropCompanyToUnassign={(co) => requestAssignCompanyToProject(co, null)}
                   sidebarNotice={
-                    sidebarRuleNotice
+                    isDockedSidebarNotice(sidebarRuleNotice)
                       ? {
                           message: sidebarRuleNotice.message,
                           undoBusy: sidebarRuleNotice.undoBusy,
-                          onUndo: sidebarRuleNotice.undo ? () => { void handleUndoSidebarRuleNotice(); } : undefined,
+                          onUndo: hasSidebarNoticeUndo(sidebarRuleNotice)
+                            ? () => { void handleUndoSidebarRuleNotice(); }
+                            : undefined,
                           onDismiss: () => setSidebarRuleNotice(null),
                         }
                       : null
@@ -2297,56 +2377,17 @@ export function App() {
               </div>
             </>
           )}
-          {/* Utilities live in one quiet strip above you, the same in both modes. */}
-          <div className="side-tools" role="toolbar" aria-label="Insights, Vault, Support, Discord and Settings">
-            <SideTool label="Insights" current={view === "insights"} onClick={openInsights}><Icons.insights /></SideTool>
-            <SideTool label="Vault" current={view === "vault"} onClick={openVault}><Icons.vault /></SideTool>
-            <SideTool label="Support" onClick={() => openSettings("general", { keepDrawer: true, anchor: "sec-help" })}><Icons.support /></SideTool>
-            <SideTool label="Discord community" onClick={() => void call("app.openCommunity")}><Icons.discord /></SideTool>
-            <SideTool label="Settings" current={view === "settings"} onClick={() => openSettings(view === "settings" ? settingsPage : "general", { keepDrawer: true })}><Icons.gear /></SideTool>
-          </div>
-          {appUpdate?.available && (
-            <div className="side-upd" role="status">
-              <span className="side-upd-txt">
-                {appUpdate.canRelaunch
-                  ? "Update ready"
-                  : appUpdate.phase === "downloading"
-                    ? "Downloading update…"
-                    : `Update ${appUpdate.displayVersion ?? ""}`.trim()}
-              </span>
-              {appUpdate.canRelaunch ? (
-                <button type="button" className="btn p sm" onClick={() => void call("app.relaunchForUpdate")}>
-                  Restart
-                </button>
-              ) : (
-                <button type="button" className="btn g sm" onClick={() => openSettings("general")}>
-                  View
-                </button>
-              )}
-            </div>
-          )}
-          <div className="side-foot">
-            <Menu.Root>
-              <Menu.Trigger className="who">
-                <span className="av">{(snap?.firstName ?? "R").slice(0, 1).toUpperCase()}</span>
-                <span className="who-t"><b>{snap?.firstName ?? "Resonant"}</b><small>On {thisDevice()}</small></span>
-              </Menu.Trigger>
-              <Menu.Portal>
-                <Menu.Positioner side="top" align="start" sideOffset={6}>
-                  <Menu.Popup className="menu">
-                    <TriggerKeyItem onOpen={() => openSettings("dictation")} />
-                    <div className="msep" />
-                    <Menu.Item className="mi" onClick={() => openSettings("general")}><Icons.gear />Settings…</Menu.Item>
-                    <Menu.Item className="mi" onClick={() => setImportOpen(true)}><Icons.download />Import from…</Menu.Item>
-                    <Menu.Item className="mi" onClick={() => openSettings("general", { anchor: "sec-help" })}><Icons.support />Support &amp; Backup</Menu.Item>
-                    <Menu.Item className="mi" onClick={() => call("vault.reveal")}><Icons.folder />Reveal Local Vault</Menu.Item>
-                    <div className="msep" />
-                    <Menu.Item className="mi" onClick={() => void call("app.exportDiagnostics").catch((e: unknown) => flashSidebarRuleNotice({ message: e instanceof Error ? e.message : String(e) }))}>Export diagnostic report</Menu.Item>
-                  </Menu.Popup>
-                </Menu.Positioner>
-              </Menu.Portal>
-            </Menu.Root>
-          </div>
+          <SidebarUpdateStrip update={appUpdate} onView={() => openSettings("general")} />
+          <SidebarFooter
+            firstName={snap?.firstName}
+            view={view}
+            onInsights={openInsights}
+            onSettings={() => openSettings(view === "settings" ? settingsPage : "general", { keepDrawer: true })}
+            onVault={openVault}
+            onImport={() => setImportOpen(true)}
+            onSettingsPage={(page, anchor) => openSettings(page, anchor ? { anchor } : undefined)}
+            onError={(message) => flashSidebarRuleNotice({ message })}
+          />
         </aside>
 
         <main className="main" {...(drawerOpen ? { inert: true } : {})}>
@@ -2362,6 +2403,7 @@ export function App() {
             </span>
             <MeetingController
               onOpenMeetings={() => { setScope({ type: "all" }); setFilter("meeting"); }}
+              onOpenLiveMeeting={liveMeetingId ? () => openMeeting(liveMeetingId, "notes") : undefined}
               audioRecording={recording}
               audioSource={audioSource}
               audioStartedAt={recordingSince} onError={(message) => flashSidebarRuleNotice({ message })}
@@ -2377,17 +2419,10 @@ export function App() {
                 <Icons.mcpLogo size={16} />
                 {mcpActive && mcpHealth !== "unknown" && mcpHealth !== "off" && <span className={"mcp-dot h-" + mcpHealth} aria-hidden="true" />}
               </button>
-              <DictationStatus
-                recording={recording}
-                startedAt={recordingSince}
-                source={audioSource}
-                micName={effectiveMicName}
-                meetingRecording={meetings.recording && !live?.paused}
-              />
               {onWindows && <span className="win-caption win-caption-space" aria-hidden="true" />}
             </span>
           </div>
-          <div className="main-body">{sidebarRuleNotice && (sideMode === "settings" || (!sidebarInline && !drawerOpen)) && <div className="nav-notice" role="status" style={{ position: "fixed", right: 16, bottom: 16, zIndex: 90, maxWidth: 360 }}><span className="nav-notice-t">{sidebarRuleNotice.message}</span>{sidebarRuleNotice.undo && <button type="button" className="nav-notice-btn" disabled={sidebarRuleNotice.undoBusy} onClick={() => { void handleUndoSidebarRuleNotice(); }}>Undo</button>}<button type="button" className="nav-notice-x" aria-label="Dismiss notification" onClick={() => setSidebarRuleNotice(null)}><Icons.x /></button></div>}
+          <div className="main-body">{sidebarRuleNotice && isFloatingSidebarNotice(sidebarRuleNotice, sideMode, sidebarInline, drawerOpen) && <div className="nav-notice floating" role="status"><span className="nav-notice-t">{sidebarRuleNotice.message}</span>{hasSidebarNoticeUndo(sidebarRuleNotice) && <button type="button" className="nav-notice-btn" disabled={sidebarRuleNotice.undoBusy} onClick={() => { void handleUndoSidebarRuleNotice(); }}>Undo</button>}<button type="button" className="nav-notice-x" aria-label="Dismiss notification" onClick={() => clearSidebarNotice(sidebarRuleNotice.id)}><Icons.x /></button></div>}
             <div
               className={
                 "content" +
@@ -2413,6 +2448,8 @@ export function App() {
                     onOpenImport={() => setImportOpen(true)}
                     onNavigate={(pg, anchor) => openSettings(pg, { anchor: anchor ?? null })}
                     onClearedWorkspace={() => {
+                      clearAllMeetingEditDrafts();
+                      setMeetingEditorDirty(false);
                       setScope({ type: "all" });
                       setFilter("all");
                       void load();
@@ -2441,8 +2478,9 @@ export function App() {
                   companies={allCompanies}
                   allTags={allTags}
                   selfEmails={selfEmailSet}
-                  initialTab={meetingOpenTab}
-                  initialQuery={meetingOpenQuery}
+                  initialTab={meetingOpenSpec.tab}
+                  initialQuery={meetingOpenSpec.query}
+                  openSeq={meetingOpenSpec.seq}
                   backLabel={scope.type === "folder" ? scopeFolder?.name ?? "Back"
                     : scope.type === "unfiled" ? "Unfiled"
                     : scope.type === "person" ? scopePerson?.name ?? "Back"
@@ -2451,6 +2489,7 @@ export function App() {
                     : scope.type === "tag" ? `#${scope.name}`
                     : filter === "meeting" ? "Meetings" : "Home"}
                   onBack={closeMeeting}
+                  onDirtyChange={setMeetingEditorDirty}
                   onOpenPerson={(key) => goTo({ type: "person", key })}
                   onOpenScope={goTo}
                   onAutoTagged={load}
@@ -2470,6 +2509,7 @@ export function App() {
                   sidebarCompanies={snap?.companies ?? []}
                   items={snap?.items ?? []}
                   selfEmails={selfEmailSet}
+                  ownDomains={snap?.ownDomains ?? []}
                   headerMenu={buildProjectMenuSpec(scopeFolder, {
                     onOpen: () => setScope({ type: "folder", id: scopeFolder.id }),
                     onRename: (fo) => setRenaming(fo),
@@ -2478,12 +2518,9 @@ export function App() {
                   })}
                   rowMenuSpec={(it) => rowMenuSpecFor(it)}
                   onBack={goHome}
-                  onOpenCompany={(cid) => setScope({ type: "company", domain: cid })}
                   onOpenMeeting={(id, initialTab, initialQuery) => openMeeting(id, initialTab, initialQuery ?? "")}
-                  onAsk={(mtgs) => askAboutItems(mtgs)}
-                  onAddCompany={(co) => requestAssignCompanyToProject(co, scopeFolder.id)}
-                  onRemoveCompany={(co) => requestAssignCompanyToProject(co, null)}
                   onOpenRules={() => setRulesFolder(scopeFolder)}
+                  onError={(message) => flashSidebarRuleNotice({ message })}
                 />
               ) : view === "company" && scopeCompany ? (
                 <CompanyScreen
@@ -2512,10 +2549,6 @@ export function App() {
                   onOpenMeeting={(id, initialTab, initialQuery) => openMeeting(id, initialTab, initialQuery ?? "")}
                   onRemoveDomain={(dom) => handleRemoveCompanyDomain(scopeCompany.id || `co_dom_${scopeCompany.domain}`, dom)}
                   onAssignToProject={(folderId) => requestAssignCompanyToProject(scopeCompany, folderId)}
-                  onAsk={() => {
-                    const cid = scopeCompany.id || `co_dom_${scopeCompany.domain}`;
-                    askAboutItems((snap?.items ?? []).filter((it) => (it.companyIds ?? []).includes(cid)));
-                  }}
                 />
               ) : view === "person" && scopePerson ? (
                 <PersonScreen
@@ -2532,7 +2565,6 @@ export function App() {
                   onOpenPerson={(key) => setScope({ type: "person", key })}
                   onOpenCompany={(cid) => setScope({ type: "company", domain: cid })}
                   onOpenMeeting={(id, initialTab, initialQuery) => openMeeting(id, initialTab, initialQuery ?? "")}
-                  onAsk={() => askAboutItems((snap?.items ?? []).filter((it) => meetingHasPerson(it, personIdentityKeys(scopePerson))))}
                 />
               ) : view === "unfiled" ? (
                 <UnfiledScreen
@@ -2549,8 +2581,7 @@ export function App() {
                 <section className="col">
                   {scope.type === "all" ? (
                     <>
-                      <span className="eyebrow">{new Date().toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" })}</span>
-                      <h1>{greeting()}{snap?.firstName ? `, ${snap.firstName}` : ""}.</h1>
+                      <h1 className="home-h1">{greeting()}{snap?.firstName ? `, ${snap.firstName}` : ""}</h1>
                       {!query && isYoungVault(snap?.counts) && (
                         <HomeWelcome onOpenVault={openVault} onOpenSupport={() => openSettings("account")} />
                       )}
@@ -2618,13 +2649,13 @@ export function App() {
                     <HomeFeedGroup
                       key={g.key}
                       group={g}
-                      now={meetings.now}
+                      now={meetings.statusNow}
                       live={live}
                       busy={meetings.busy}
                       recording={meetings.recording}
                       onJoin={meetings.join}
-                      onRecord={(eventId) => { void meetings.record(eventId); }}
-                      onContinue={(id) => { void meetings.continueMeeting(id).then((err) => { if (err) flashSidebarRuleNotice({ message: err }); }); }}
+                      onRecord={(eventId) => { void handleRecordCalendarEvent(eventId); }}
+                      onContinue={(id) => { void handleContinueCalendarEvent(id); }}
                       onOpenMeeting={(id) => openMeeting(id, "notes")}
                       renderRow={(it) => (
                         <Row
@@ -2657,16 +2688,17 @@ export function App() {
         onOpenChange={(o) => !o && setNewFolderFor(null)}
         title="New project"
         submitLabel="Create project"
-        onSubmit={(name) => call("org.createFolder", { name, ...(newFolderFor && newFolderFor !== "sidebar" ? { itemId: newFolderFor.id } : {}) })}
+        onSubmit={(name, emoji) => call("org.createFolder", { name, ...(emoji ? { emoji } : {}), ...(newFolderFor && newFolderFor !== "sidebar" ? { itemId: newFolderFor.id } : {}) })}
       />
       <ImportDialog open={importOpen} onOpenChange={setImportOpen} onImported={load} />
       <FolderNameDialog
         open={renaming !== null}
         onOpenChange={(o) => !o && setRenaming(null)}
-        title="Rename project"
-        submitLabel="Rename"
+        title="Edit project"
+        submitLabel="Save"
         initial={renaming?.name ?? ""}
-        onSubmit={(name) => call("org.renameFolder", { folderId: renaming!.id, name })}
+        initialEmoji={renaming?.emoji ?? null}
+        onSubmit={(name, emoji) => (renaming ? call("org.renameFolder", { folderId: renaming.id, name, emoji }) : Promise.resolve())}
       />
       <DeleteFolderDialog folder={deleting} onOpenChange={(o) => !o && setDeleting(null)} />
       <FilingRulesDialog
@@ -2717,8 +2749,14 @@ export function App() {
         item={deletingItem}
         onOpenChange={(o) => !o && setDeletingItem(null)}
         onDeleted={() => {
-          if (deletingItem && openId === deletingItem.id) setOpenId(null);
-          if (deletingItem && view === "meeting" && meetingId === deletingItem.id) closeMeeting();
+          if (deletingItem) {
+            clearMeetingEditDraft(deletingItem.id);
+            if (openId === deletingItem.id) setOpenId(null);
+            if (view === "meeting" && meetingId === deletingItem.id) {
+              setMeetingEditorDirty(false);
+              closeMeeting();
+            }
+          }
           load();
         }}
       />

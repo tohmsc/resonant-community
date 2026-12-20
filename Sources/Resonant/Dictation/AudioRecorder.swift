@@ -576,17 +576,19 @@ final class AudioRecorder: NSObject {
             guard owns(context) else { throw CancellationError() }
             guard !context.cancellationRequested else { throw CancellationError() }
 
-            let resolvedDeviceName = AudioInputDeviceManager.resolveCaptureDevice(
-                uid: selectedInputDeviceUID
-            )?.localizedName
+            let defaultAudioDevice = AVCaptureDevice.default(for: .audio)
+            let defaultMicUID = defaultAudioDevice?.uniqueID
+            let resolvedDevice = selectedInputDeviceUID.map {
+                AudioInputDeviceManager.resolveCaptureDevice(uid: $0)
+            } ?? defaultAudioDevice
+            let resolvedDeviceName = resolvedDevice?.localizedName
             SentryManager.shared.micCaptureStart(deviceName: resolvedDeviceName)
 
             // Promote a matching warm session when available. Concrete device
             // requests always bind that device; only nil opts into OS routing.
-            let defaultMicUID = AVCaptureDevice.default(for: .audio)?.uniqueID
             let resolvedUID = selectedInputDeviceUID ?? defaultMicUID
             lastCaptureDeviceName = resolvedDeviceName
-                ?? AVCaptureDevice.default(for: .audio)?.localizedName
+                ?? defaultAudioDevice?.localizedName
             lastCaptureDeviceIsSystemDefault = selectedInputDeviceUID == nil
                 || selectedInputDeviceUID == defaultMicUID
 
@@ -1310,14 +1312,8 @@ final class AudioRecorder: NSObject {
     /// its disk append and its signal metadata, so the final word is not cut by
     /// the capture graph or in-flight write.
     private func drainCaptureTail(for token: UInt64, requestedAt: TimeInterval) async {
-        let deadline = requestedAt + Self.stopTailDrainTimeout
-        while ProcessInfo.processInfo.systemUptime < deadline {
-            if let committed = captureSink.lastCommittedDeliveryUptime(for: token),
-               committed >= requestedAt {
-                return
-            }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
+        let remaining = requestedAt + Self.stopTailDrainTimeout - ProcessInfo.processInfo.systemUptime
+        await captureSink.waitForCommittedDelivery(for: token, atOrAfter: requestedAt, timeout: remaining)
     }
 
     private func stopSystemDefaultRecording(context: AudioCaptureContext) async throws -> URL? {

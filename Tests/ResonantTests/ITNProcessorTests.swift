@@ -1218,4 +1218,15 @@ final class ITNProcessorTests: XCTestCase {
             "There are\n1. Buy milk\n2. Call john"
         )
     }
+
+    func testUnicodeDecimalDigitsPreservePercentSpacingAndCurrencyGrouping() {
+        XCTAssertEqual(ITNProcessor().process("٢٥ %"), "٢٥%")
+        XCTAssertEqual(ITNProcessor().process("€１２３４"), "€１,２３４")
+    }
+
+    func testWhitelistAndMultiSpaceTriggerParity() {
+        XCTAssertEqual(ITNProcessor().process("misses jones"), "mrs. jones")
+        XCTAssertEqual(ITNProcessor().process("twenty  per  cent"), "20%")
+        XCTAssertEqual(ITNProcessor().process("for  example five"), "for  example 5")
+    }
 }

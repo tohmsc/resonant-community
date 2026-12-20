@@ -28,8 +28,6 @@ final class CoreMediaIOMeetingCameraSignalSource: MeetingCameraSignalSource, @un
     let signals: AsyncStream<Bool>
 
     init() {
-        Self.enableDALDevices()
-
         var stream: AsyncStream<Bool>!
         var capturedContinuation: AsyncStream<Bool>.Continuation!
 
@@ -38,15 +36,17 @@ final class CoreMediaIOMeetingCameraSignalSource: MeetingCameraSignalSource, @un
         }
 
         signals = stream
+        continuation = capturedContinuation
 
         listenerQueue.setSpecific(key: Self.queueKey, value: ObjectIdentifier(self))
 
-        listenerQueue.sync {
-            continuation = capturedContinuation
-            installSystemDeviceListener()
-            refreshObservedDevices(emitIfChanged: false)
-            lastEmittedValue = deviceIDs.contains { Self.isDeviceRunning($0) }
-            startPollingFallback()
+        listenerQueue.async { [weak self] in
+            guard let self else { return }
+            Self.enableDALDevices()
+            self.installSystemDeviceListener()
+            self.refreshObservedDevices(emitIfChanged: false)
+            self.lastEmittedValue = self.deviceIDs.contains { Self.isDeviceRunning($0) }
+            self.startPollingFallback()
         }
     }
 
@@ -122,7 +122,7 @@ final class CoreMediaIOMeetingCameraSignalSource: MeetingCameraSignalSource, @un
     private func startPollingFallback() {
         guard pollTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: listenerQueue)
-        timer.schedule(deadline: .now() + .seconds(5), repeating: .seconds(5), leeway: .seconds(1))
+        timer.schedule(deadline: .now() + .seconds(30), repeating: .seconds(30), leeway: .seconds(5))
         timer.setEventHandler { [weak self] in
             self?.refreshObservedDevices(emitIfChanged: true)
         }

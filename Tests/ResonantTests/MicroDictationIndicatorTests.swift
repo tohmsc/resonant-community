@@ -1215,7 +1215,10 @@ final class MicroDictationIndicatorTests: XCTestCase {
         for _ in 0..<40 where controller.presentationForTesting.isPresented {
             try await Task.sleep(for: .milliseconds(15))
         }
-        XCTAssertFalse(controller.hasActiveOrbDragForTesting)
+        XCTAssertFalse(
+            controller.hasActiveOrbDragForTesting,
+            "diag isVisible=\(panel.isVisible) ignoresMouse=\(panel.ignoresMouseEvents) presented=\(controller.presentationForTesting.isPresented) recovery=\(controller.hasPendingStaleOrbDragRecoveryForTesting) pressed=\(pressedButtons)"
+        )
         XCTAssertTrue(panel.ignoresMouseEvents)
     }
 
@@ -1419,7 +1422,10 @@ final class MicroDictationIndicatorTests: XCTestCase {
             pressure: 0
         )!
         panel.sendEvent(upEvent)
-        XCTAssertFalse(controller.hasActiveOrbDragForTesting)
+        XCTAssertFalse(
+            controller.hasActiveOrbDragForTesting,
+            "diag isVisible=\(panel.isVisible) ignoresMouse=\(panel.ignoresMouseEvents) presented=\(controller.presentationForTesting.isPresented) recovery=\(controller.hasPendingStaleOrbDragRecoveryForTesting) pressed=\(pressedButtons)"
+        )
         XCTAssertEqual(pressCount, 1)
 
         // Truly lost mouseUp (no release event delivered) must recover via watchdog + grace without pointer moves.
@@ -1432,7 +1438,10 @@ final class MicroDictationIndicatorTests: XCTestCase {
         while ContinuousClock().now < deadline, controller.hasActiveOrbDragForTesting || !panel.ignoresMouseEvents {
             try await Task.sleep(for: .milliseconds(20))
         }
-        XCTAssertFalse(controller.hasActiveOrbDragForTesting)
+        XCTAssertFalse(
+            controller.hasActiveOrbDragForTesting,
+            "diag isVisible=\(panel.isVisible) ignoresMouse=\(panel.ignoresMouseEvents) presented=\(controller.presentationForTesting.isPresented) recovery=\(controller.hasPendingStaleOrbDragRecoveryForTesting) pressed=\(pressedButtons)"
+        )
         XCTAssertTrue(panel.ignoresMouseEvents)
     }
 
@@ -1563,7 +1572,10 @@ final class MicroDictationIndicatorTests: XCTestCase {
             pressure: 0
         )!
         panel.sendEvent(upEvent)
-        XCTAssertFalse(controller.hasActiveOrbDragForTesting)
+        XCTAssertFalse(
+            controller.hasActiveOrbDragForTesting,
+            "diag isVisible=\(panel.isVisible) ignoresMouse=\(panel.ignoresMouseEvents) presented=\(controller.presentationForTesting.isPresented) recovery=\(controller.hasPendingStaleOrbDragRecoveryForTesting) pressed=\(pressedButtons)"
+        )
         XCTAssertFalse(controller.hasPendingStaleOrbDragRecoveryForTesting)
         XCTAssertEqual(pressCount, 1)
 
@@ -1639,7 +1651,10 @@ final class MicroDictationIndicatorTests: XCTestCase {
             pressure: 0
         )!
         panel.sendEvent(realDragUpEvent)
-        XCTAssertFalse(controller.hasActiveOrbDragForTesting)
+        XCTAssertFalse(
+            controller.hasActiveOrbDragForTesting,
+            "diag isVisible=\(panel.isVisible) ignoresMouse=\(panel.ignoresMouseEvents) presented=\(controller.presentationForTesting.isPresented) recovery=\(controller.hasPendingStaleOrbDragRecoveryForTesting) pressed=\(pressedButtons)"
+        )
         XCTAssertFalse(controller.presentationForTesting.isDragging)
         XCTAssertEqual(pressCount, 1)
         XCTAssertEqual(settings.glassOrbPosition.x, GlassOrbGeometry.defaultPosition.x, accuracy: 0.01)
@@ -1697,7 +1712,10 @@ final class MicroDictationIndicatorTests: XCTestCase {
             pressure: 0
         )!
         panel.sendEvent(settleUpEvent)
-        XCTAssertFalse(controller.hasActiveOrbDragForTesting)
+        XCTAssertFalse(
+            controller.hasActiveOrbDragForTesting,
+            "diag isVisible=\(panel.isVisible) ignoresMouse=\(panel.ignoresMouseEvents) presented=\(controller.presentationForTesting.isPresented) recovery=\(controller.hasPendingStaleOrbDragRecoveryForTesting) pressed=\(pressedButtons)"
+        )
         XCTAssertEqual(pressCount, 2)
     }
 

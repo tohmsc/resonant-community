@@ -1,3 +1,4 @@
+import Accelerate
 @preconcurrency import AVFoundation
 import CoreMedia
 import Foundation
@@ -419,12 +420,19 @@ enum MeetingMicrophoneAudioMeter {
         guard frameLength > 0 else { return 0 }
 
         if let channelData = buffer.floatChannelData {
-            return rms(frameLength: frameLength, channelCount: channelCount) { frame, channel in
-                if buffer.format.isInterleaved {
-                    return channelData[0][(frame * channelCount) + channel]
+            var sum: Float = 0
+            if buffer.format.isInterleaved {
+                vDSP_svesq(channelData[0], 1, &sum, vDSP_Length(frameLength * channelCount))
+            } else {
+                let len = vDSP_Length(frameLength)
+                for channel in 0..<channelCount {
+                    var channelSum: Float = 0
+                    vDSP_svesq(channelData[channel], 1, &channelSum, len)
+                    sum += channelSum
                 }
-                return channelData[channel][frame]
             }
+            let sampleCount = Float(frameLength * channelCount)
+            return sampleCount > 0 ? sqrt(sum / sampleCount) : 0
         }
 
         if let channelData = buffer.int16ChannelData {

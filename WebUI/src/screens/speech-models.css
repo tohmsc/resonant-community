@@ -86,8 +86,8 @@
 .cat-row .mdl-act .set-badge { height: var(--ctl-sm); }
 .cat-row .mdl-act .btn:disabled { opacity: .4; }
 .cat-row .mdl-rm-cell { display: grid; place-items: center; }
-.cat-date { font: 500 11.5px var(--mono); font-variant-numeric: tabular-nums; color: var(--ink-3); white-space: nowrap; }
-.cat-meta-narrow { display: none; font: 500 11.5px/16px var(--mono); font-variant-numeric: tabular-nums; color: var(--ink-3); }
+.cat-date { font: 12px var(--sans); font-variant-numeric: tabular-nums; color: var(--ink-3); white-space: nowrap; }
+.cat-meta-narrow { display: none; font: 12px/16px var(--sans); font-variant-numeric: tabular-nums; color: var(--ink-3); }
 .cat-langs-cell { min-width: 0; display: flex; }
 .cat-langs-one { font-size: 12px; color: var(--ink-2); white-space: nowrap; }
 .cat-langs-btn { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; gap: var(--s-1); height: var(--ctl-sm); margin-left: calc(var(--s-2) * -1); padding: 0 var(--s-2); border-radius: 7px; font: 500 12px var(--sans); color: var(--ink-2); white-space: nowrap; cursor: default; transition: background .12s, color .12s; }

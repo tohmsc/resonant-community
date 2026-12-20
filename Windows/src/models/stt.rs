@@ -76,6 +76,8 @@ pub struct TranscriptionOutput {
     pub backend: String,
     pub model_id: String,
     pub execution_backend: ExecutionBackend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_language: Option<String>,
 }
 
 static OPTIMAL_CPU_THREADS: OnceLock<usize> = OnceLock::new();
@@ -312,6 +314,7 @@ struct CachedSttSlot {
 #[derive(Default)]
 struct SttSlotMeta {
     loaded: Option<(String, ExecutionBackend)>,
+    slot_generation: u64,
     pending_attempt: Option<(u64, String)>,
     transcription_attempt: Option<(u64, String)>,
     active_transcriptions: usize,
@@ -417,6 +420,23 @@ impl LocalSttEngine {
 
     pub fn is_loaded(&self, model_id: &str) -> bool {
         self.loaded_model_id().as_deref() == Some(model_id)
+    }
+
+    /// Returns `(model_id, slot_generation)` for the currently loaded slot, incrementing
+    /// `slot_generation` whenever the slot is loaded, replaced, unloaded, or changes backend.
+    pub fn loaded_slot_token(&self) -> Option<(String, u64)> {
+        self.slot_meta
+            .lock()
+            .ok()
+            .and_then(|m| m.loaded.as_ref().map(|(id, _)| (id.clone(), m.slot_generation)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_loaded_stub_for_test(&self, model_id: &str) {
+        if let Ok(mut meta) = self.slot_meta.lock() {
+            meta.loaded = Some((model_id.to_string(), ExecutionBackend::Cpu));
+            meta.slot_generation = meta.slot_generation.wrapping_add(1);
+        }
     }
 
     pub fn active_backend(&self) -> Option<ExecutionBackend> {
@@ -631,7 +651,11 @@ impl LocalSttEngine {
     pub fn unload(&self) {
         let evicted = if let Ok(mut guard) = self.slot.lock() {
             let prev = guard.take();
+            let had_prev = prev.is_some();
             self.update_meta(|m| {
+                if had_prev || m.loaded.is_some() {
+                    m.slot_generation = m.slot_generation.wrapping_add(1);
+                }
                 m.loaded = None;
                 m.pending_attempt = None;
                 m.transcription_attempt = None;
@@ -652,9 +676,13 @@ impl LocalSttEngine {
             } else {
                 None
             };
+            let had_prev = prev.is_some();
             self.update_meta(|m| {
                 if m.loaded.as_ref().map(|(id, _)| id.as_str()) == Some(model_id) {
                     m.loaded = None;
+                    m.slot_generation = m.slot_generation.wrapping_add(1);
+                } else if had_prev {
+                    m.slot_generation = m.slot_generation.wrapping_add(1);
                 }
                 if m.pending_attempt.as_ref().is_some_and(|(_, id)| id == model_id) {
                     m.pending_attempt = None;
@@ -805,6 +833,9 @@ impl LocalSttEngine {
             // Take any previous model out of `slot` and drop it after releasing `slot` + `slot_meta`
             // so slow destructors never stall status queries or timeout cancellation.
             let prev = guard.take();
+            if prev.is_some() || meta.loaded.is_some() {
+                meta.slot_generation = meta.slot_generation.wrapping_add(1);
+            }
             meta.loaded = None;
             meta.in_flight_native_loads += 1;
             break (
@@ -891,6 +922,7 @@ impl LocalSttEngine {
             let backend = loaded.backend;
             let replaced = guard.replace(loaded);
             meta.loaded = Some((model_id.to_string(), backend));
+            meta.slot_generation = meta.slot_generation.wrapping_add(1);
             if meta
                 .pending_attempt
                 .as_ref()
@@ -1017,6 +1049,7 @@ impl LocalSttEngine {
                 backend: format!("{model_id} ({backend})"),
                 model_id: model_id.to_string(),
                 execution_backend: backend,
+                detected_language: None,
             });
         }
 
@@ -1047,6 +1080,7 @@ impl LocalSttEngine {
         let mut execution_backend = slot.backend;
         let mut backend_label = format!("{} ({})", slot.model_id, execution_backend);
 
+        let mut detected_language: Option<String> = None;
         let (text, tokens) = match &mut slot.model {
             LoadedSttModel::ParakeetTdt(tdt) => {
                 transcribe_parakeet_chunks(samples_16k_mono, 60, 50, |slice| {
@@ -1131,11 +1165,16 @@ impl LocalSttEngine {
                 );
                 let drop_slot = res.is_err() && !cohere2.is_usable();
                 match res {
-                    Ok((txt, toks, used_backend)) => {
+                    Ok((txt, toks, used_backend, det_lang)) => {
+                        let backend_changed = slot.backend != used_backend;
                         execution_backend = used_backend;
                         slot.backend = used_backend;
                         backend_label = format!("{} ({})", slot.model_id, execution_backend);
+                        detected_language = det_lang;
                         self.update_meta(|m| {
+                            if backend_changed {
+                                m.slot_generation = m.slot_generation.wrapping_add(1);
+                            }
                             m.loaded = Some((model_id.to_string(), used_backend));
                         });
                         (txt, toks)
@@ -1144,6 +1183,9 @@ impl LocalSttEngine {
                         let evicted = if drop_slot {
                             let prev = guard.take();
                             self.update_meta(|m| {
+                                if prev.is_some() || m.loaded.is_some() {
+                                    m.slot_generation = m.slot_generation.wrapping_add(1);
+                                }
                                 m.loaded = None;
                             });
                             self.load_cv.notify_all();
@@ -1168,6 +1210,7 @@ impl LocalSttEngine {
             backend: backend_label,
             model_id: model_id.to_string(),
             execution_backend,
+            detected_language,
         })
     }
 }
@@ -2208,5 +2251,25 @@ mod tests {
                 "slice length {len} exceeded 50s cap"
             );
         }
+    }
+
+    #[test]
+    fn loaded_slot_token_changes_on_unload_and_reload_of_same_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = LocalSttEngine::new(tmp.path().to_path_buf());
+        assert_eq!(engine.loaded_slot_token(), None);
+
+        engine.mark_loaded_stub_for_test("cohere-transcribe-2-nano-q8");
+        let (id1, gen1) = engine.loaded_slot_token().unwrap();
+        assert_eq!(id1, "cohere-transcribe-2-nano-q8");
+
+        // Reloading / unloading same model ID bumps the generation token.
+        engine.unload();
+        assert_eq!(engine.loaded_slot_token(), None);
+
+        engine.mark_loaded_stub_for_test("cohere-transcribe-2-nano-q8");
+        let (id2, gen2) = engine.loaded_slot_token().unwrap();
+        assert_eq!(id2, "cohere-transcribe-2-nano-q8");
+        assert_ne!(gen1, gen2);
     }
 }

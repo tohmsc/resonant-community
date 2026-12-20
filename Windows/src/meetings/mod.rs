@@ -7,14 +7,16 @@ pub mod network;
 pub mod qa;
 pub mod recorder;
 pub mod screen_context;
+pub mod summary_gist;
 pub mod synthesizer;
 pub mod templates;
 pub mod webhooks;
 
 pub use boundary::{
     assess_transcript_closure, call_identity_key, decide_windows_meeting_entry,
-    match_calendar_event, normalize_meeting_url, should_auto_start_windows_meeting,
-    should_handoff_windows_call, windows_meeting_poll_interval, TranscriptClosureAssessment,
+    match_calendar_event, normalize_meeting_url, normalize_window_title_for_identity,
+    normalized_detected_own_url, should_auto_start_windows_meeting, should_handoff_windows_call,
+    windows_meeting_poll_interval, CallPromptTracker, PromptIdentity, TranscriptClosureAssessment,
     WinEventWakeup, WindowsMeetingEntryAction, WindowsMeetingEntryInput,
     AUTO_START_MIC_SETTLE_DELAY, MEETING_POLL_FAST, MEETING_POLL_IDLE, MEETING_POLL_MIC_WAIT,
 };

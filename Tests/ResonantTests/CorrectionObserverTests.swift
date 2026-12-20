@@ -1,4 +1,6 @@
 import ApplicationServices
+import os
+import SwiftData
 import XCTest
 @testable import Resonant
 
@@ -1998,5 +2000,622 @@ final class CorrectionObserverTests: XCTestCase {
         let settledOutcome = await observer.captureProvisionalSampleOutcomeForTesting()
         XCTAssertEqual(settledOutcome, .stop)
         XCTAssertTrue(dictionaryStore.correctionSnapshot().contains { $0.written == "Grafana" })
+    }
+
+    func testSensitiveEmailCorrectionsAreNotSuggestedOrAutoLearned() async {
+        let settings = SettingsManager.shared
+        let original = settings.autoLearnVocabularyEnabled
+        settings.autoLearnVocabularyEnabled = true
+        defer { settings.autoLearnVocabularyEnabled = original }
+
+        let dictionaryStore = DictionaryStore()
+        let memoryStore = PersonalizationMemoryStore()
+        var suggestionPairs: [(spoken: String, written: String)] = []
+        var exemplarActivations: [EditExemplarActivation] = []
+        memoryStore.onEditExemplarLearned = { exemplarActivations.append($0) }
+
+        let autoLearnNotifications = OSAllocatedUnfairLock(initialState: 0)
+        let token = NotificationCenter.default.addObserver(
+            forName: DictionaryStore.didAutoLearnWordNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            autoLearnNotifications.withLock { $0 += 1 }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        let observer = CorrectionObserver(
+            dictionaryStore: dictionaryStore,
+            pasteManager: PasteManager(),
+            personalizationLearningEngine: memoryStore,
+            outcomeRecorder: { _ in .finalized }
+        )
+        observer.learnSuggestionSink = { candidate in
+            suggestionPairs.append((candidate.spoken, candidate.written))
+        }
+        let provider = StubAmbientFieldProvider(content: "Please email alic@example.com today.")
+        observer.ambientFieldContentProvider = provider
+
+        for _ in 0..<3 {
+            provider.content = "Please email alic@example.com today."
+            let started = await startSafeObservation(
+                observer,
+                provider: provider,
+                pastedText: "Please email alic@example.com today."
+            )
+            XCTAssertTrue(started)
+            provider.content = "Please email alice@example.com today."
+            await observer.flushBeforeDictation()
+        }
+
+        XCTAssertTrue(dictionaryStore.allWords.isEmpty)
+        XCTAssertTrue(suggestionPairs.isEmpty)
+        XCTAssertEqual(autoLearnNotifications.withLock { $0 }, 0)
+        XCTAssertTrue(exemplarActivations.isEmpty)
+
+        // Control: non-sensitive corrections on the same observer still learn normally.
+        provider.content = "We use grafanna daily."
+        let controlStarted = await startSafeObservation(
+            observer,
+            provider: provider,
+            pastedText: "We use grafanna daily."
+        )
+        XCTAssertTrue(controlStarted)
+        provider.content = "We use Grafana daily."
+        await observer.flushBeforeDictation()
+        XCTAssertTrue(dictionaryStore.allWords.contains { $0.written == "Grafana" })
+    }
+
+    func testSuggestionSinkAndDeclineStayBlockedWhenDictionarySetupFails() async throws {
+        let settings = SettingsManager.shared
+        let prevAutoLearn = settings.autoLearnVocabularyEnabled
+        let prevHipaa = settings.hipaaMode
+        settings.autoLearnVocabularyEnabled = true
+        settings.hipaaMode = false
+        defer {
+            settings.autoLearnVocabularyEnabled = prevAutoLearn
+            settings.hipaaMode = prevHipaa
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Resonant-SuggestFail-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer {
+            do {
+                try FileManager.default.removeItem(at: tempDir)
+            } catch {}
+        }
+
+        let storeURL = tempDir.appendingPathComponent("Resonant.store")
+        let dataStore = DataStore(storeURLOverride: storeURL)
+        await dataStore.setup()
+        XCTAssertTrue(dataStore.isReady)
+
+        let seeded = await dataStore.performBackgroundWrite { context in
+            context.insert(DictionaryWord(
+                spoken: "teece",
+                written: "Thijs",
+                isAutoLearned: true,
+                isSuppressed: true
+            ))
+            return true
+        }
+        XCTAssertEqual(seeded, true)
+
+        struct InjectedDictionarySetupError: Error {}
+        dataStore.preFetchHookForTesting = { operation in
+            if operation == "dictionary_store_setup_async" || operation == "dictionary_store_setup" {
+                throw InjectedDictionarySetupError()
+            }
+        }
+        defer { dataStore.preFetchHookForTesting = nil }
+
+        let dictionaryStore = DictionaryStore()
+        await dictionaryStore.setupAsync(store: dataStore)
+        XCTAssertTrue(dictionaryStore.isSuppressionStateUnverified)
+        XCTAssertTrue(dictionaryStore.isAutoLearningBlocked)
+
+        let observer = CorrectionObserver(
+            dictionaryStore: dictionaryStore,
+            pasteManager: PasteManager(),
+            outcomeRecorder: { _ in .finalized }
+        )
+        var suggestionCount = 0
+        observer.learnSuggestionSink = { _ in suggestionCount += 1 }
+        let provider = StubAmbientFieldProvider(content: "I met teece today")
+        observer.ambientFieldContentProvider = provider
+
+        let started = await startSafeObservation(
+            observer,
+            provider: provider,
+            pastedText: "I met teece today"
+        )
+        XCTAssertTrue(started)
+        provider.content = "I met Thijs today"
+        await observer.flushBeforeDictation()
+        XCTAssertEqual(suggestionCount, 0)
+
+        let appState = AppState(audioInputDeviceManager: AudioInputDeviceManager(
+            deviceProvider: { [] },
+            lidStateProvider: { false },
+            observeHardware: false
+        ))
+        defer {
+            appState.wordLearningPromptCoordinator.teardown()
+            appState.shutdown()
+        }
+        XCTAssertTrue(appState.shouldOfferLearnedWordSuggestion())
+        appState.dictionaryStore.isSuppressionStateUnverified = true
+        XCTAssertFalse(appState.shouldOfferLearnedWordSuggestion())
+        await appState.offerToLearnWord(CorrectionDiffEngine.Candidate(
+            spoken: "teece",
+            written: "Thijs",
+            spokenIsRealWord: false,
+            writtenIsProperNoun: true,
+            isCaseDowncase: false
+        ))
+        XCTAssertNil(appState.wordLearningPromptCoordinator.activePrompt)
+        XCTAssertEqual(appState.wordLearningPromptCoordinator.pendingCountForTesting, 0)
+        appState.dictionaryStore.isSuppressionStateUnverified = false
+
+        appState.dictionaryStore.isWorkspaceWriteSuspended = true
+        XCTAssertFalse(appState.shouldOfferLearnedWordSuggestion())
+        appState.dictionaryStore.isWorkspaceWriteSuspended = false
+
+        // Declining while blocked must not recreate an entry in memory or create a duplicate row on disk.
+        dictionaryStore.declineSuggestion(spoken: "teece", written: "Thijs")
+        await dictionaryStore.saveChanges()
+        XCTAssertFalse(dictionaryStore.hasEntry(spoken: "teece"))
+
+        dataStore.preFetchHookForTesting = nil
+        let persistedCount = await dataStore.performBackgroundWrite { context in
+            try context.fetch(FetchDescriptor<DictionaryWord>())
+                .filter { $0.spoken.lowercased() == "teece" }
+                .count
+        }
+        XCTAssertEqual(persistedCount, 1)
+
+        // After storage recovers, the original declined entry stays loaded and continues blocking suggestions.
+        await dictionaryStore.setupAsync(store: dataStore)
+        XCTAssertFalse(dictionaryStore.isSuppressionStateUnverified)
+        XCTAssertTrue(dictionaryStore.hasEntry(spoken: "teece"))
+
+        let recoveredStarted = await startSafeObservation(
+            observer,
+            provider: provider,
+            pastedText: "I met teece today"
+        )
+        XCTAssertTrue(recoveredStarted)
+        provider.content = "I met Thijs today"
+        await observer.flushBeforeDictation()
+        XCTAssertEqual(suggestionCount, 0)
+    }
+
+    func testExistingSuggestionConfirmAndQueuedPromptAreRejectedWhenDictionarySetupFails() async throws {
+        let settings = SettingsManager.shared
+        let prevAutoLearn = settings.autoLearnVocabularyEnabled
+        let prevHipaa = settings.hipaaMode
+        settings.autoLearnVocabularyEnabled = true
+        settings.hipaaMode = false
+        defer {
+            settings.autoLearnVocabularyEnabled = prevAutoLearn
+            settings.hipaaMode = prevHipaa
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Resonant-ConfirmFail-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer {
+            do {
+                try FileManager.default.removeItem(at: tempDir)
+            } catch {}
+        }
+
+        let storeURL = tempDir.appendingPathComponent("Resonant.store")
+        let dataStore = DataStore(storeURLOverride: storeURL)
+        await dataStore.setup()
+        XCTAssertTrue(dataStore.isReady)
+
+        let seeded = await dataStore.performBackgroundWrite { context in
+            context.insert(DictionaryWord(
+                spoken: "teece",
+                written: "Thijs",
+                isAutoLearned: true,
+                isSuppressed: true
+            ))
+            return true
+        }
+        XCTAssertEqual(seeded, true)
+
+        let appState = AppState(audioInputDeviceManager: AudioInputDeviceManager(
+            deviceProvider: { [] },
+            lidStateProvider: { false },
+            observeHardware: false
+        ))
+        defer {
+            appState.wordLearningPromptCoordinator.teardown()
+            appState.shutdown()
+        }
+        appState.wordLearningPromptCoordinator.start()
+        XCTAssertTrue(appState.wordLearningPromptCoordinator.enqueueSuggestion(
+            spoken: "teece",
+            written: "Thijs"
+        ))
+        let promptID = try XCTUnwrap(appState.wordLearningPromptCoordinator.activePrompt?.id)
+
+        struct InjectedDictionarySetupError: Error {}
+        dataStore.preFetchHookForTesting = { operation in
+            if operation == "dictionary_store_setup_async" || operation == "dictionary_store_setup" {
+                throw InjectedDictionarySetupError()
+            }
+        }
+        defer { dataStore.preFetchHookForTesting = nil }
+
+        // Reload fails after the prompt is already displayed; confirming must recede without
+        // showing "Saved" or creating a duplicate unsuppressed entry.
+        await appState.dictionaryStore.setupAsync(store: dataStore)
+        XCTAssertTrue(appState.dictionaryStore.isSuppressionStateUnverified)
+        XCTAssertTrue(appState.dictionaryStore.isAutoLearningBlocked)
+
+        appState.wordLearningPromptCoordinator.handleAction(.confirm, promptID: promptID)
+        await appState.wordLearningPromptCoordinator.waitForPendingConfirmForTesting()
+        XCTAssertNil(appState.wordLearningPromptCoordinator.activePrompt)
+        XCTAssertFalse(appState.dictionaryStore.hasEntry(spoken: "teece"))
+        let acceptedWhileFailed = await appState.acceptLearnedWordSuggestionConfirmingPersistence(
+            WordLearningPair(spoken: "teece", written: "Thijs")
+        )
+        XCTAssertFalse(acceptedWhileFailed)
+        await appState.dictionaryStore.saveChanges()
+
+        dataStore.preFetchHookForTesting = nil
+        let persistedRows = await dataStore.performBackgroundWrite { context in
+            try context.fetch(FetchDescriptor<DictionaryWord>())
+                .filter { $0.spoken.lowercased() == "teece" }
+                .map(\.isSuppressed)
+        }
+        XCTAssertEqual(persistedRows, [true])
+
+        // A queued suggestion enqueued before setup fails is skipped rather than presented when flushed later.
+        let queuedAppState = AppState(audioInputDeviceManager: AudioInputDeviceManager(
+            deviceProvider: { [] },
+            lidStateProvider: { false },
+            observeHardware: false
+        ))
+        defer {
+            queuedAppState.wordLearningPromptCoordinator.teardown()
+            queuedAppState.shutdown()
+        }
+        XCTAssertTrue(queuedAppState.wordLearningPromptCoordinator.enqueueSuggestion(
+            spoken: "savior",
+            written: "Xavier"
+        ))
+        XCTAssertEqual(queuedAppState.wordLearningPromptCoordinator.pendingCountForTesting, 1)
+        queuedAppState.dictionaryStore.isSuppressionStateUnverified = true
+        queuedAppState.wordLearningPromptCoordinator.start()
+        XCTAssertNil(queuedAppState.wordLearningPromptCoordinator.activePrompt)
+        XCTAssertEqual(queuedAppState.wordLearningPromptCoordinator.pendingCountForTesting, 0)
+
+        // Recovery keeps the original suppressed entry loaded and continues blocking acceptSuggestion.
+        await appState.dictionaryStore.setupAsync(store: dataStore)
+        XCTAssertFalse(appState.dictionaryStore.isSuppressionStateUnverified)
+        XCTAssertTrue(appState.dictionaryStore.hasEntry(spoken: "teece"))
+        let acceptedAfterRecovery = await appState.acceptLearnedWordSuggestionConfirmingPersistence(
+            WordLearningPair(spoken: "teece", written: "Thijs")
+        )
+        XCTAssertFalse(acceptedAfterRecovery)
+    }
+
+    func testSuggestionConfirmAwaitsPersistenceAndRollsBackOnSaveFailure() async throws {
+        let settings = SettingsManager.shared
+        let prevAutoLearn = settings.autoLearnVocabularyEnabled
+        let prevHipaa = settings.hipaaMode
+        settings.autoLearnVocabularyEnabled = true
+        settings.hipaaMode = false
+        defer {
+            settings.autoLearnVocabularyEnabled = prevAutoLearn
+            settings.hipaaMode = prevHipaa
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Resonant-ConfirmPersist-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer {
+            do {
+                try FileManager.default.removeItem(at: tempDir)
+            } catch {}
+        }
+
+        let storeURL = tempDir.appendingPathComponent("Resonant.store")
+        let dataStore = DataStore(storeURLOverride: storeURL)
+        await dataStore.setup()
+        XCTAssertTrue(dataStore.isReady)
+
+        struct InjectedDictionarySaveError: Error {}
+
+        let failingAppState = AppState(audioInputDeviceManager: AudioInputDeviceManager(
+            deviceProvider: { [] },
+            lidStateProvider: { false },
+            observeHardware: false
+        ))
+        defer {
+            failingAppState.wordLearningPromptCoordinator.teardown()
+            failingAppState.shutdown()
+        }
+        await failingAppState.dictionaryStore.setupAsync(store: dataStore)
+        XCTAssertFalse(failingAppState.dictionaryStore.isSuppressionStateUnverified)
+        failingAppState.wordLearningPromptCoordinator.start()
+        XCTAssertTrue(failingAppState.wordLearningPromptCoordinator.enqueueSuggestion(
+            spoken: "teece",
+            written: "Thijs"
+        ))
+        let failingPromptID = try XCTUnwrap(failingAppState.wordLearningPromptCoordinator.activePrompt?.id)
+
+        dataStore.preSaveHookForTesting = { _ in
+            throw InjectedDictionarySaveError()
+        }
+        defer { dataStore.preSaveHookForTesting = nil }
+
+        failingAppState.wordLearningPromptCoordinator.handleAction(.confirm, promptID: failingPromptID)
+        await failingAppState.wordLearningPromptCoordinator.waitForPendingConfirmForTesting()
+
+        XCTAssertNil(failingAppState.wordLearningPromptCoordinator.activePrompt)
+        XCTAssertFalse(failingAppState.dictionaryStore.hasEntry(spoken: "teece"))
+
+        dataStore.preSaveHookForTesting = nil
+        let persistedAfterFailure = await dataStore.performBackgroundWrite { context in
+            try context.fetch(FetchDescriptor<DictionaryWord>())
+                .filter { $0.spoken.lowercased() == "teece" }
+                .count
+        }
+        XCTAssertEqual(persistedAfterFailure, 0)
+
+        // Control: when SwiftData persistence succeeds, the prompt shows "Saved" and persists on disk.
+        let succeedingAppState = AppState(audioInputDeviceManager: AudioInputDeviceManager(
+            deviceProvider: { [] },
+            lidStateProvider: { false },
+            observeHardware: false
+        ))
+        defer {
+            succeedingAppState.wordLearningPromptCoordinator.teardown()
+            succeedingAppState.shutdown()
+        }
+        await succeedingAppState.dictionaryStore.setupAsync(store: dataStore)
+        succeedingAppState.wordLearningPromptCoordinator.start()
+        XCTAssertTrue(succeedingAppState.wordLearningPromptCoordinator.enqueueSuggestion(
+            spoken: "teece",
+            written: "Thijs"
+        ))
+        let succeedingPromptID = try XCTUnwrap(
+            succeedingAppState.wordLearningPromptCoordinator.activePrompt?.id
+        )
+
+        succeedingAppState.wordLearningPromptCoordinator.handleAction(
+            .confirm,
+            promptID: succeedingPromptID
+        )
+        await succeedingAppState.wordLearningPromptCoordinator.waitForPendingConfirmForTesting()
+
+        XCTAssertEqual(
+            succeedingAppState.wordLearningPromptCoordinator.activePrompt?.feedback,
+            .confirmed(label: "Saved")
+        )
+        XCTAssertTrue(succeedingAppState.dictionaryStore.hasEntry(spoken: "teece"))
+        let persistedAfterSuccess = await dataStore.performBackgroundWrite { context in
+            try context.fetch(FetchDescriptor<DictionaryWord>())
+                .filter { $0.spoken.lowercased() == "teece" }
+                .map { "\($0.written)|\($0.isSuppressed)" }
+        }
+        XCTAssertEqual(persistedAfterSuccess, ["Thijs|false"])
+    }
+
+    @MainActor
+    func testSuggestionConfirmAndUndoPreserveConcurrentEditsAndRemovals() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Resonant-ConcurrentPersist-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer {
+            do {
+                try FileManager.default.removeItem(at: tempDir)
+            } catch {}
+        }
+
+        let storeURL = tempDir.appendingPathComponent("Resonant.store")
+        let dataStore = DataStore(storeURLOverride: storeURL)
+        await dataStore.setup()
+        XCTAssertTrue(dataStore.isReady)
+
+        struct InjectedDictionarySaveError: Error {}
+
+        let appState = AppState(audioInputDeviceManager: AudioInputDeviceManager(
+            deviceProvider: { [] },
+            lidStateProvider: { false },
+            observeHardware: false
+        ))
+        defer {
+            dataStore.preSaveHookForTesting = nil
+            appState.wordLearningPromptCoordinator.teardown()
+            appState.shutdown()
+        }
+        await appState.dictionaryStore.setupAsync(store: dataStore)
+        appState.wordLearningPromptCoordinator.start()
+
+        // 1. Concurrent add() replacement during a failing confirm save must not roll back the new entry.
+        XCTAssertTrue(appState.wordLearningPromptCoordinator.enqueueSuggestion(
+            spoken: "teece",
+            written: "Thijs"
+        ))
+        let replacePromptID = try XCTUnwrap(appState.wordLearningPromptCoordinator.activePrompt?.id)
+        let replaceGate = SaveHookGate()
+        dataStore.preSaveHookForTesting = { _ in try replaceGate.enterAndWait() }
+
+        appState.wordLearningPromptCoordinator.handleAction(.confirm, promptID: replacePromptID)
+        await replaceGate.waitUntilEntered()
+        dataStore.preSaveHookForTesting = nil
+        appState.dictionaryStore.add(spoken: "teece", written: "Thys")
+        replaceGate.resume(error: InjectedDictionarySaveError())
+
+        await appState.wordLearningPromptCoordinator.waitForPendingConfirmForTesting()
+        await appState.dictionaryStore.waitForScheduledAndActivePersistence()
+
+        XCTAssertNil(appState.wordLearningPromptCoordinator.activePrompt)
+        XCTAssertEqual(appState.dictionaryStore.words["teece"]?.written, "Thys")
+        let persistedAfterReplace = await dataStore.performBackgroundWrite { context in
+            try context.fetch(FetchDescriptor<DictionaryWord>())
+                .filter { $0.spoken.lowercased() == "teece" }
+                .map { "\($0.written)|\($0.isSuppressed)" }
+        }
+        XCTAssertEqual(persistedAfterReplace, ["Thys|false"])
+
+        // 2. Concurrent remove() during a succeeding confirm save dismisses "Saved" and deletes from disk.
+        appState.wordLearningPromptCoordinator.clear()
+        XCTAssertTrue(appState.wordLearningPromptCoordinator.enqueueSuggestion(
+            spoken: "grafanna",
+            written: "Grafana"
+        ))
+        let deletePromptID = try XCTUnwrap(appState.wordLearningPromptCoordinator.activePrompt?.id)
+        let deleteGate = SaveHookGate()
+        dataStore.preSaveHookForTesting = { _ in try deleteGate.enterAndWait() }
+
+        appState.wordLearningPromptCoordinator.handleAction(.confirm, promptID: deletePromptID)
+        await deleteGate.waitUntilEntered()
+        dataStore.preSaveHookForTesting = nil
+        appState.dictionaryStore.remove(spoken: "grafanna")
+        deleteGate.resume(error: nil)
+
+        await appState.wordLearningPromptCoordinator.waitForPendingConfirmForTesting()
+        await appState.dictionaryStore.waitForScheduledAndActivePersistence()
+
+        XCTAssertNil(appState.wordLearningPromptCoordinator.activePrompt)
+        XCTAssertFalse(appState.dictionaryStore.hasEntry(spoken: "grafanna"))
+        let persistedAfterDelete = await dataStore.performBackgroundWrite { context in
+            try context.fetch(FetchDescriptor<DictionaryWord>())
+                .filter { $0.spoken.lowercased() == "grafanna" }
+                .count
+        }
+        XCTAssertEqual(persistedAfterDelete, 0)
+
+        // 3. Concurrent add() during a failing undo save preserves the manual entry instead of rolling back.
+        appState.dictionaryStore.recordAutoCorrection(
+            spoken: "api",
+            written: "API",
+            spokenIsRealWord: false
+        )
+        let seededSave = await appState.dictionaryStore.saveChanges()
+        XCTAssertTrue(seededSave)
+
+        let undoGate = SaveHookGate()
+        dataStore.preSaveHookForTesting = { _ in try undoGate.enterAndWait() }
+        let undoTask = Task { @MainActor in
+            await appState.dictionaryStore.suppressAutoLearnedConfirmingPersistence(
+                pairs: [WordLearningPair(spoken: "api", written: "API")]
+            )
+        }
+        await undoGate.waitUntilEntered()
+        dataStore.preSaveHookForTesting = nil
+        appState.dictionaryStore.add(spoken: "api", written: "APIs")
+        undoGate.resume(error: InjectedDictionarySaveError())
+
+        let undoResult = await undoTask.value
+        await appState.dictionaryStore.waitForScheduledAndActivePersistence()
+
+        XCTAssertFalse(undoResult)
+        XCTAssertEqual(appState.dictionaryStore.words["api"]?.written, "APIs")
+        XCTAssertEqual(appState.dictionaryStore.words["api"]?.isSuppressed, false)
+        let persistedAfterUndoRace = await dataStore.performBackgroundWrite { context in
+            try context.fetch(FetchDescriptor<DictionaryWord>())
+                .filter { $0.spoken.lowercased() == "api" }
+                .map { "\($0.written)|\($0.isSuppressed)" }
+        }
+        XCTAssertEqual(persistedAfterUndoRace, ["APIs|false"])
+    }
+
+    @MainActor
+    func testNotificationConfirmedSuggestionShowsSavedFeedbackWithoutUndo() throws {
+        let notch = NotchCoordinator()
+        notch.silenceCheckSleep = nil
+        var undoCalls = 0
+        let coordinator = WordLearningPromptCoordinator(
+            notchCoordinator: notch,
+            surfaceProvider: { .glassCircle },
+            promptDuration: 5,
+            feedbackDuration: 1,
+            onUndo: { _, _ in undoCalls += 1 }
+        )
+        coordinator.start()
+        defer { coordinator.teardown() }
+
+        let pair = WordLearningPair(spoken: "teece", written: "Thijs")
+        XCTAssertTrue(coordinator.presentConfirmedSuggestion(pair))
+        let idlePrompt = try XCTUnwrap(coordinator.activePrompt)
+        XCTAssertEqual(idlePrompt.kind, .confirmSuggestion(pair: pair))
+        XCTAssertEqual(idlePrompt.feedback, .confirmed(label: "Saved"))
+        XCTAssertFalse(idlePrompt.isUndoable)
+        coordinator.handleAction(.undo, promptID: idlePrompt.id)
+        XCTAssertEqual(undoCalls, 0)
+        XCTAssertEqual(coordinator.activePrompt?.feedback, .confirmed(label: "Saved"))
+
+        // If the matching suggestion prompt is already onscreen, confirm it in-place without making it undoable.
+        coordinator.clear()
+        XCTAssertTrue(coordinator.enqueueSuggestion(spoken: "grafanna", written: "Grafana"))
+        let shownID = try XCTUnwrap(coordinator.activePrompt?.id)
+        let matchingPair = WordLearningPair(spoken: "grafanna", written: "Grafana")
+        XCTAssertTrue(coordinator.presentConfirmedSuggestion(matchingPair))
+        let updated = try XCTUnwrap(coordinator.activePrompt)
+        XCTAssertEqual(updated.id, shownID)
+        XCTAssertEqual(updated.kind, .confirmSuggestion(pair: matchingPair))
+        XCTAssertEqual(updated.feedback, .confirmed(label: "Saved"))
+        XCTAssertFalse(updated.isUndoable)
+        coordinator.handleAction(.undo, promptID: updated.id)
+        XCTAssertEqual(undoCalls, 0)
+    }
+}
+
+private final class SaveHookGate: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var entered = false
+    private var released = false
+    private var injectedError: Error?
+    private var enterWaiter: CheckedContinuation<Void, Never>?
+
+    func enterAndWait() throws {
+        let waiter: CheckedContinuation<Void, Never>?
+        condition.lock()
+        entered = true
+        waiter = enterWaiter
+        enterWaiter = nil
+        condition.unlock()
+
+        waiter?.resume()
+
+        condition.lock()
+        while !released {
+            condition.wait()
+        }
+        let error = injectedError
+        condition.unlock()
+        if let error {
+            throw error
+        }
+    }
+
+    func waitUntilEntered() async {
+        await withCheckedContinuation { continuation in
+            condition.lock()
+            if entered {
+                condition.unlock()
+                continuation.resume()
+            } else {
+                enterWaiter = continuation
+                condition.unlock()
+            }
+        }
+    }
+
+    func resume(error: Error? = nil) {
+        condition.lock()
+        injectedError = error
+        released = true
+        condition.broadcast()
+        condition.unlock()
     }
 }

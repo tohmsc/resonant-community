@@ -2,6 +2,7 @@
 import Defaults
 import Foundation
 import os
+import ResonantSync
 import Security
 import SwiftData
 import XCTest
@@ -3298,6 +3299,1647 @@ final class MeetingPipelineHardeningTests: XCTestCase {
                 authorizationStatus: .denied
             )
         )
+    }
+
+    func testMergeFinalizationUserEditsPreservesProcessingChangesAndArchiveOverrides() {
+        let endDate = Date(timeIntervalSince1970: 1_764_000_000)
+        let afterEnd = endDate.addingTimeInterval(5)
+        let aliceID = UUID()
+        let bobID = UUID()
+
+        let merged = AppState.mergeFinalizationUserEdits(
+            cleanedSuggestedTitle: "Stale Recorder Title",
+            cleanedLiveNotes: "Original live notes",
+            cleanedPostMeetingNotes: "",
+            cleanedSpeakerAliases: ["them": "Speaker B"],
+            cleanedEndedAt: endDate,
+            synthesisActionItems: [
+                MeetingActionItem(id: aliceID, text: "Send proposal", owner: "Alice", isCompleted: false),
+                MeetingActionItem(id: bobID, text: "Send proposal", owner: "Bob", isCompleted: true),
+            ],
+            synthesisEnhancedNotes: "## Actions\n- [ ] Send proposal *(Alice)*\n- [x] Send proposal *(Bob)*",
+            existingCustomTitle: "Renamed During Processing",
+            existingUserNotes: "  Edited personal note\nwith indent",
+            existingPostMeetingNotes: "Post-meeting follow up",
+            existingSpeakerAliases: ["them": "Alice Manager"],
+            existingActionItems: [
+                MeetingActionItem(id: aliceID, text: "Send proposal", owner: "Alice", isCompleted: true),
+                MeetingActionItem(id: bobID, text: "Send proposal", owner: "Bob", isCompleted: false),
+            ],
+            existingSyncUpdatedAt: afterEnd
+        )
+
+        XCTAssertEqual(merged.customTitle, "Renamed During Processing")
+        XCTAssertEqual(merged.userNotes, "  Edited personal note\nwith indent")
+        XCTAssertEqual(merged.postMeetingNotes, "Post-meeting follow up")
+        XCTAssertEqual(merged.speakerAliases["them"], "Alice Manager")
+        XCTAssertTrue(merged.actionItems[0].isCompleted)
+        XCTAssertFalse(merged.actionItems[1].isCompleted)
+        XCTAssertTrue(merged.enhancedNotes.contains("- [x] Send proposal *(Alice)*"))
+        XCTAssertTrue(merged.enhancedNotes.contains("- [ ] Send proposal *(Bob)*"))
+
+        let cleared = AppState.mergeFinalizationUserEdits(
+            cleanedSuggestedTitle: "Recorder Title",
+            cleanedLiveNotes: "Old live notes",
+            cleanedPostMeetingNotes: "Old post notes",
+            cleanedSpeakerAliases: [:],
+            cleanedEndedAt: endDate,
+            synthesisActionItems: [],
+            synthesisEnhancedNotes: "",
+            existingCustomTitle: "Stale Autosaved Title",
+            existingUserNotes: "Stale autosaved note",
+            existingPostMeetingNotes: "Stale autosaved post note",
+            existingSpeakerAliases: [:],
+            existingActionItems: [],
+            existingSyncUpdatedAt: afterEnd,
+            clearedFields: AppState.FinalizationClearedFields(
+                customTitleCleared: true,
+                userNotesCleared: true,
+                postMeetingNotesCleared: true
+            )
+        )
+        XCTAssertNil(cleared.customTitle)
+        XCTAssertNil(cleared.userNotes)
+        XCTAssertNil(cleared.postMeetingNotes)
+
+        let session = CompletedMeetingSession(
+            id: UUID(),
+            startedAt: endDate.addingTimeInterval(-300),
+            endedAt: endDate,
+            detectedApp: nil,
+            suggestedTitle: "Recorder Title",
+            captureContext: nil,
+            speakerAliases: merged.speakerAliases,
+            utterances: [],
+            liveNotes: "Old live notes",
+            postMeetingNotes: "Old post notes",
+            recordingURL: nil,
+            shouldDeleteRecordingAfterSave: false
+        )
+        let overriddenMD = MeetingMarkdownExporter.markdown(
+            for: session,
+            title: merged.customTitle,
+            speakerAliases: merged.speakerAliases,
+            userNotes: merged.userNotes ?? "",
+            postMeetingNotes: merged.postMeetingNotes ?? ""
+        )
+        XCTAssertTrue(overriddenMD.contains("Renamed During Processing"))
+        XCTAssertTrue(overriddenMD.contains("Edited personal note"))
+        XCTAssertFalse(overriddenMD.contains("Old live notes"))
+        XCTAssertFalse(overriddenMD.contains("Old post notes"))
+
+        let clearedAlias = AppState.mergeFinalizationUserEdits(
+            cleanedSuggestedTitle: "Recorder Title",
+            cleanedLiveNotes: "",
+            cleanedPostMeetingNotes: "",
+            cleanedSpeakerAliases: ["them": "Alice", "you": "Moderator"],
+            cleanedEndedAt: endDate,
+            synthesisActionItems: [],
+            synthesisEnhancedNotes: "",
+            existingCustomTitle: nil,
+            existingUserNotes: nil,
+            existingPostMeetingNotes: nil,
+            existingSpeakerAliases: ["guest": "Dan", "readded": "Eve"],
+            existingActionItems: [],
+            existingSyncUpdatedAt: afterEnd,
+            clearedFields: AppState.FinalizationClearedFields(
+                clearedSpeakerAliasKeys: ["them", "readded"]
+            )
+        )
+        XCTAssertNil(clearedAlias.speakerAliases["them"])
+        XCTAssertEqual(clearedAlias.speakerAliases["you"], "Moderator")
+        XCTAssertEqual(clearedAlias.speakerAliases["guest"], "Dan")
+        XCTAssertEqual(clearedAlias.speakerAliases["readded"], "Eve")
+    }
+
+    @MainActor
+    func testMeetingNoteAutosaverOnNotesChangedFiresSynchronouslyWithFieldFlags() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            do {
+                try FileManager.default.removeItem(at: root)
+            } catch {}
+        }
+
+        let store = DataStore(storeURLOverride: root.appendingPathComponent("AutosaverCallback.store"))
+        await store.setup()
+        let notepad = MeetingNotepad()
+        let autosaver = MeetingNoteAutosaver(dataStore: store, debounceDuration: .seconds(60))
+        var events: [(liveNotes: String, postNotes: String, liveChanged: Bool, postChanged: Bool)] = []
+
+        autosaver.configure(
+            sessionID: UUID(),
+            notepad: notepad,
+            onNotesChanged: { snapshot, liveChanged, postChanged in
+                events.append((snapshot.liveNotes, snapshot.postMeetingNotes, liveChanged, postChanged))
+            }
+        )
+
+        notepad.liveNotes = "Live line 1"
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual(events[0].liveNotes, "Live line 1")
+        XCTAssertTrue(events[0].liveChanged)
+        XCTAssertFalse(events[0].postChanged)
+
+        notepad.postMeetingNotes = "Follow-up"
+        XCTAssertEqual(events.count, 2)
+        XCTAssertEqual(events[1].postNotes, "Follow-up")
+        XCTAssertFalse(events[1].liveChanged)
+        XCTAssertTrue(events[1].postChanged)
+
+        notepad.bookmarks.append(MeetingBookmark(timestampSeconds: 12, label: "Key point"))
+        XCTAssertEqual(events.count, 3)
+        XCTAssertFalse(events[2].liveChanged)
+        XCTAssertFalse(events[2].postChanged)
+
+        autosaver.stop(for: notepad)
+    }
+
+    @MainActor
+    func testClearedAllSpeakerAliasesAuthoritativelyStayEmptyInMarkdownAndArchive() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            do {
+                try FileManager.default.removeItem(at: root)
+            } catch {}
+        }
+
+        let start = Date(timeIntervalSince1970: 1_764_100_000)
+        let session = CompletedMeetingSession(
+            id: UUID(),
+            startedAt: start,
+            endedAt: start.addingTimeInterval(120),
+            detectedApp: nil,
+            suggestedTitle: "Cleared Alias Archive",
+            captureContext: nil,
+            speakerAliases: ["them": "Alice Stale"],
+            utterances: [
+                MeetingUtterance(
+                    text: "Checking exported speaker label",
+                    speaker: .them,
+                    timestamp: start.addingTimeInterval(10),
+                    mediaOffsetSeconds: 10
+                )
+            ],
+            liveNotes: "",
+            postMeetingNotes: "",
+            recordingURL: nil,
+            shouldDeleteRecordingAfterSave: false
+        )
+
+        let md = MeetingMarkdownExporter.markdown(for: session, speakerAliases: [:])
+        XCTAssertFalse(md.contains("Alice Stale"))
+        XCTAssertFalse(md.contains("speaker_aliases:"))
+
+        let writer = ArchiveWriter(appSupportRoot: root)
+        let entry = MeetingEntry(id: session.id, startedAt: start, endedAt: session.endedAt, wordCount: 4)
+        entry.speakerAliases = [:]
+        _ = await writer.writeMeeting(
+            session: session,
+            entry: entry,
+            speakerAliasesOverride: [:]
+        )
+        let mdPath = try XCTUnwrap(entry.markdownPath)
+        let archivedMD = try String(contentsOf: root.appendingPathComponent(mdPath), encoding: .utf8)
+        XCTAssertFalse(archivedMD.contains("Alice Stale"))
+        XCTAssertFalse(archivedMD.contains("speaker_aliases:"))
+    }
+
+    @MainActor
+    func testDirectActiveSessionTitleAndLiveNotesBlockedAfterPeerDeleteRecreate() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("direct-live-writes-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            do {
+                try FileManager.default.removeItem(at: root)
+            } catch {}
+        }
+
+        let dataStore = DataStore(storeURLOverride: root.appendingPathComponent("Resonant.store"))
+        await dataStore.setup()
+        let appState = AppState(
+            audioInputDeviceManager: AudioInputDeviceManager(
+                deviceProvider: { [] }, lidStateProvider: { false }, observeHardware: false
+            ),
+            dataStore: dataStore,
+            activityStreamWriter: ActivityStreamWriter(fileManager: .default, supportRoot: root),
+            archiveWriter: ArchiveWriter(appSupportRoot: root),
+            recoveryStore: RecoveryStore(rootURL: root)
+        )
+        appState.authManager.onActiveSessionChanged = nil
+        appState.wireMeetingRecorderForTesting()
+        let manager = try XCTUnwrap(appState.meetingRecorderManager)
+        let bridge = WebUIBridge(appState: appState, surface: .main)
+        defer { bridge.tearDown() }
+
+        let meetingID = UUID()
+        let t0 = Date(timeIntervalSince1970: 1_766_500_000)
+        let staleJSONLRel = "meetings-active/\(meetingID.uuidString).jsonl"
+        _ = await dataStore.performBackgroundWrite { context in
+            let row = MeetingEntry(
+                id: meetingID,
+                startedAt: t0,
+                endedAt: t0.addingTimeInterval(60),
+                customTitle: "Before Peer Delete",
+                durationSeconds: 60,
+                wordCount: 5,
+                activeJSONLPath: nil,
+                userNotes: "Initial user note"
+            )
+            row.syncUpdatedAt = t0
+            row.sourceDeviceID = "mac-local"
+            context.insert(row)
+        }
+
+        let loadedSeed = await appState.loadContinuationSeed(for: meetingID)
+        let seed = try XCTUnwrap(loadedSeed)
+        let epoch1 = try XCTUnwrap(seed.priorDeletionEpoch)
+        let session = MeetingSessionInfo(
+            id: meetingID,
+            startedAt: t0,
+            detectedApp: nil,
+            suggestedTitle: "Before Peer Delete",
+            captureContext: seed.priorCaptureContext,
+            captureMode: .onlineCall,
+            transcriptionBackendAtStart: "parakeet",
+            jsonlRelativePath: staleJSONLRel,
+            jsonlURL: root.appendingPathComponent(staleJSONLRel),
+            selectedTemplateID: nil,
+            isContinuation: true,
+            priorDeletionEpoch: epoch1,
+            priorSyncUpdatedAt: t0,
+            priorSourceDeviceID: "mac-local"
+        )
+        _ = await dataStore.performBackgroundWrite { context in
+            var descriptor = FetchDescriptor<MeetingEntry>(
+                predicate: #Predicate { $0.id == meetingID }
+            )
+            descriptor.fetchLimit = 1
+            if let row = try context.fetch(descriptor).first {
+                row.activeJSONLPath = staleJSONLRel
+            }
+        }
+        manager.debugInstallActiveSession(session)
+
+        let liveOutcomeBefore = await appState.persistActiveSessionLiveNotes("Updated while owned", for: session)
+        XCTAssertEqual(liveOutcomeBefore, .persisted)
+        _ = try await bridge.handleMeetingDetailExtended(
+            method: "meetings.update",
+            params: ["id": meetingID.uuidString, "customTitle": "Title while owned"]
+        )
+
+        var syncDescriptor = FetchDescriptor<MeetingEntry>(
+            predicate: #Predicate { $0.id == meetingID }
+        )
+        syncDescriptor.fetchLimit = 1
+        let ownedSyncDates = await dataStore.fetchMappedInBackground(syncDescriptor) { entry in
+            entry.syncUpdatedAt ?? entry.endedAt ?? entry.startedAt
+        }
+        let latestOwnedSyncAt = try XCTUnwrap(ownedSyncDates.first)
+
+        let adapter = appState.localMeetingSyncManager.makeStorageAdapter(
+            onRemoteAudioNeedingTranscription: { _ in }
+        )
+        let t1 = latestOwnedSyncAt.addingTimeInterval(60)
+        try await adapter.upsertSyncRecords([
+            SyncMeetingRecord(
+                id: meetingID,
+                title: nil,
+                startedAt: t0,
+                syncUpdatedAt: t1,
+                syncDeletedAt: t1,
+                sourceDeviceID: "iphone-peer"
+            )
+        ])
+
+        let t2 = t1.addingTimeInterval(60)
+        try await adapter.upsertSyncRecords([
+            SyncMeetingRecord(
+                id: meetingID,
+                title: "Peer Recreated Meeting",
+                startedAt: t0,
+                endedAt: t2,
+                durationSeconds: 300,
+                wordCount: 12,
+                userNotes: "Peer recreated live notes",
+                postMeetingNotes: "Peer recreated post notes",
+                transcriptMarkdown: "Peer recreated transcript",
+                syncUpdatedAt: t2,
+                syncDeletedAt: nil,
+                sourceDeviceID: "iphone-peer"
+            )
+        ])
+
+        do {
+            _ = try await bridge.handleMeetingDetailExtended(
+                method: "meetings.update",
+                params: ["id": meetingID.uuidString, "customTitle": "STALE BRIDGE TITLE"]
+            )
+            XCTFail("Stale continuation meetings.update must fail after peer delete/recreate")
+        } catch {}
+
+        let liveOutcomeAfter = await appState.persistActiveSessionLiveNotes("STALE DIRECT LIVE NOTE", for: session)
+        let titleOutcomeAfter = await appState.persistActiveSessionTitle("STALE DIRECT TITLE", for: session)
+        XCTAssertEqual(liveOutcomeAfter, .blocked)
+        XCTAssertEqual(titleOutcomeAfter, .blocked)
+
+        let survivingSnapshots = await dataStore.fetchMappedInBackground(syncDescriptor) { entry in
+            (entry.customTitle, entry.userNotes, entry.syncUpdatedAt)
+        }
+        let surviving = try XCTUnwrap(survivingSnapshots.first)
+        XCTAssertEqual(surviving.0, "Peer Recreated Meeting")
+        XCTAssertEqual(surviving.1, "Peer recreated live notes")
+        XCTAssertEqual(surviving.2, t2)
+    }
+
+    func testDiarizerFenceOverlapsASRAndEnforcesAttributionOrdering() async throws {
+        final class OverlapDiarizer: MeetingSpeakerAttributing, @unchecked Sendable {
+            private let gate = DispatchSemaphore(value: 0)
+            private let feedCount = OSAllocatedUnfairLock(initialState: 0)
+            private let attributedReady = OSAllocatedUnfairLock(initialState: false)
+            private let firstFeedSignaled = OSAllocatedUnfairLock(initialState: false)
+            var feedStartedHandler: (@Sendable () -> Void)?
+
+            func feedAudio(_ samples: [Float]) {
+                let count = feedCount.withLock { v -> Int in v += 1; return v }
+                if count == 1 {
+                    if !firstFeedSignaled.withLock({ let was = $0; $0 = true; return was }) {
+                        feedStartedHandler?()
+                    }
+                    _ = gate.wait(timeout: .now() + 5)
+                }
+                if count >= 4 {
+                    attributedReady.withLock { $0 = true }
+                }
+            }
+
+            func releaseGate() {
+                gate.signal()
+            }
+
+            func dominantMeetingSpeaker(from startTime: Float, to endTime: Float, fallback: MeetingSpeaker) -> MeetingSpeaker {
+                attributedReady.withLock { $0 } ? .participant(id: "SPEAKER_1") : fallback
+            }
+
+            func speakerProbabilities(from startTime: Float, to endTime: Float) -> [MeetingSpeaker: Float] {
+                attributedReady.withLock { $0 } ? [.participant(id: "SPEAKER_1"): 1.0] : [fallback: 1.0]
+            }
+            private let fallback = MeetingSpeaker.them
+            func cleanup() {}
+        }
+
+        final class SignaledBackend: MeetingTranscriptionBackend, @unchecked Sendable {
+            let displayName = "SignaledBackend"
+            private let asrStarted: @Sendable () -> Void
+            init(asrStarted: @escaping @Sendable () -> Void) { self.asrStarted = asrStarted }
+            func prepare(onStatus: @Sendable (String) -> Void) async throws {}
+            func transcribe(_ samples: [Float], locale: Locale) async throws -> String {
+                asrStarted()
+                return "Diarized turn"
+            }
+            func tearDown() async {}
+        }
+
+        let diarizer = OverlapDiarizer()
+        let diarizerEntered = expectation(description: "diarizerQueue started blocked feed")
+        diarizer.feedStartedHandler = { diarizerEntered.fulfill() }
+
+        let asrStarted = expectation(description: "ASR started while diarizer blocked")
+        let backend = SignaledBackend { asrStarted.fulfill() }
+        let vad = Self.makeScriptedVAD([0: .speechStart, 3: .speechEnd])
+        let (stream, continuation) = AsyncStream<MeetingAudioStreamEvent>.makeStream(bufferingPolicy: .bufferingNewest(16))
+
+        let emittedSpeakers = OSAllocatedUnfairLock(initialState: [MeetingSpeaker]())
+        let emittedExpectation = expectation(description: "Emitted diarized segment")
+        let transcriber = MeetingStreamingTranscriber(
+            backend: backend,
+            locale: Locale(identifier: "en_US"),
+            vadAdapter: vad,
+            speaker: .them,
+            channelLabel: "fence-overlap",
+            diarizer: diarizer,
+            onFinal: { seg in
+                emittedSpeakers.withLock { $0.append(seg.speaker) }
+                emittedExpectation.fulfill()
+            }
+        )
+
+        let runner = Task {
+            await transcriber.run(eventStream: stream)
+        }
+        for _ in 0..<4 {
+            continuation.yield(.buffer(Self.makePCMBuffer(amplitude: 0.25, count: 4096), generation: 0, captureUptime: 0))
+        }
+        continuation.finish()
+
+        // Both diarizerQueue AND ASR must enter BEFORE diarizer's semaphore releases -> true overlap.
+        await fulfillment(of: [diarizerEntered, asrStarted], timeout: 2.0)
+        // Diarizer gate is still blocked; onFinal must NOT emit until gate opens and all feeds finish.
+        XCTAssertTrue(emittedSpeakers.withLock { $0.isEmpty })
+
+        diarizer.releaseGate()
+        await fulfillment(of: [emittedExpectation], timeout: 2.0)
+        await runner.value
+        XCTAssertEqual(emittedSpeakers.withLock { $0 }, [.participant(id: "SPEAKER_1")])
+
+        // Cancellation safety:
+        // 1) Attribution wait cancels immediately so late onFinal never fires,
+        // 2) Final diarizer queue drain stays non-cancellable so run(...) does not report exited
+        //    (and engine teardown defers cleanup/reuse) until queued feedAudio finishes.
+        let cancelDiarizer = OverlapDiarizer()
+        let cancelEntered = expectation(description: "cancel diarizer blocked")
+        cancelDiarizer.feedStartedHandler = { cancelEntered.fulfill() }
+        let cancelAsr = expectation(description: "cancel ASR started")
+        let cancelBackend = SignaledBackend { cancelAsr.fulfill() }
+        let cancelVad = Self.makeScriptedVAD([0: .speechStart, 3: .speechEnd])
+        let (cStream, cCont) = AsyncStream<MeetingAudioStreamEvent>.makeStream(bufferingPolicy: .bufferingNewest(16))
+        let cancelledEmissions = OSAllocatedUnfairLock(initialState: 0)
+        let cancelTranscriber = MeetingStreamingTranscriber(
+            backend: cancelBackend,
+            locale: Locale(identifier: "en_US"),
+            vadAdapter: cancelVad,
+            speaker: .them,
+            channelLabel: "fence-cancel",
+            diarizer: cancelDiarizer,
+            onFinal: { _ in
+                cancelledEmissions.withLock { $0 += 1 }
+            }
+        )
+        let cancelRunner = Task {
+            await cancelTranscriber.run(eventStream: cStream)
+        }
+        for _ in 0..<4 {
+            cCont.yield(.buffer(Self.makePCMBuffer(amplitude: 0.25, count: 4096), generation: 0, captureUptime: 0))
+        }
+        await fulfillment(of: [cancelEntered, cancelAsr], timeout: 2.0)
+        cancelRunner.cancel()
+        cCont.finish()
+
+        let blockedDrain = await MeetingTranscriptionEngine.drainTranscriberTasks(
+            [cancelRunner],
+            flushTimeout: .zero,
+            cancelGrace: .milliseconds(80)
+        )
+        XCTAssertFalse(blockedDrain.allTasksExited, "Transcriber must stay alive until blocked diarizerQueue finishes")
+        XCTAssertEqual(cancelledEmissions.withLock { $0 }, 0)
+
+        cancelDiarizer.releaseGate()
+        let unblockedDrain = await MeetingTranscriptionEngine.drainTranscriberTasks(
+            [cancelRunner],
+            flushTimeout: .zero,
+            cancelGrace: .seconds(2)
+        )
+        XCTAssertTrue(unblockedDrain.allTasksExited)
+        XCTAssertEqual(cancelledEmissions.withLock { $0 }, 0)
+    }
+
+    func testIncrementalAcousticValleyScannerMatchesBatchSplitIndexAcrossGrowingChunks() {
+        var samples = (0..<112_000).map { i in Float(0.08 * sin(Double(i) * 0.05)) }
+        // Place a clear valley after softFlushSamples (at ~76_000) that triggers early split.
+        for i in 76_000..<78_400 {
+            samples[i] = Float(0.002 * sin(Double(i) * 0.05))
+        }
+        var scanner = MeetingStreamingTranscriber.IncrementalAcousticValleyScanner()
+        for endIdx in stride(from: 4_096, through: samples.count, by: 4_096) {
+            let prefix = Array(samples[..<endIdx])
+            XCTAssertEqual(
+                scanner.nextSplitIndex(in: prefix),
+                MeetingStreamingTranscriber.findAcousticSplitIndex(in: prefix),
+                "Mismatch at prefix length \(endIdx)"
+            )
+        }
+
+        // Continuous high energy with no valley must also match hard-limit fallback identically.
+        let loud = (0..<112_000).map { i in Float(0.09 * sin(Double(i) * 0.05)) }
+        var loudScanner = MeetingStreamingTranscriber.IncrementalAcousticValleyScanner()
+        for endIdx in stride(from: 4_096, through: loud.count, by: 4_096) {
+            let prefix = Array(loud[..<endIdx])
+            XCTAssertEqual(
+                loudScanner.nextSplitIndex(in: prefix),
+                MeetingStreamingTranscriber.findAcousticSplitIndex(in: prefix),
+                "Hard-limit mismatch at prefix length \(endIdx)"
+            )
+        }
+    }
+
+    func testPrepEntryRollbackSnapshotRestoresAllStartupMutations() {
+        let originalStart = Date(timeIntervalSince1970: 1_760_000_000)
+        let originalEnd = originalStart.addingTimeInterval(1_800)
+        let entry = MeetingEntry(
+            id: UUID(),
+            startedAt: originalStart,
+            endedAt: originalEnd,
+            detectedApp: nil,
+            customTitle: "Prep Agenda",
+            durationSeconds: 0,
+            wordCount: 0,
+            markdownPath: nil,
+            audioPath: nil,
+            activeJSONLPath: nil,
+            userNotes: "Initial prep notes",
+            postMeetingNotes: nil,
+            calendarEventID: "cal-prep-1",
+            scheduledStartAt: originalStart,
+            scheduledEndAt: originalEnd,
+            organizerName: "Alex",
+            attendeeNamesJSON: encodeJSONStringArray(["Alex", "Sam"]),
+            attendeeEmailsJSON: encodeJSONStringArray(["alex@example.com"]),
+            speakerAliasesJSON: nil,
+            conferencingURL: "https://meet.google.com/abc-defg-hij",
+            calendarName: "Work",
+            recordingOriginRaw: MeetingRecordingOrigin.manualNotes.rawValue,
+            templateID: nil,
+            folderID: nil,
+            isPinned: nil
+        )
+        XCTAssertTrue(entry.isPrepEligible)
+        let before = MeetingPrepEntrySnapshot(entry: entry)
+
+        entry.startedAt = originalStart.addingTimeInterval(60)
+        entry.endedAt = nil
+        entry.detectedApp = "Google Meet"
+        entry.customTitle = "Overwritten Title"
+        entry.activeJSONLPath = "meetings/aborted.jsonl"
+        entry.applyCaptureContext(MeetingCaptureContext(
+            calendarEventID: "cal-other",
+            scheduledStartAt: originalStart.addingTimeInterval(3_600),
+            scheduledEndAt: originalEnd.addingTimeInterval(3_600),
+            organizerName: "Other",
+            attendeeNames: ["Other"],
+            attendeeEmails: ["other@example.com"],
+            conferencingURL: "https://zoom.us/j/123",
+            calendarName: "Other",
+            title: "Overwritten Title",
+            recordingOrigin: .automatic
+        ))
+        entry.userNotes = "Mutated live notes"
+        entry.postMeetingNotes = "Mutated post notes"
+        entry.templateID = "tmpl-1"
+        entry.folderID = "folder-1"
+        entry.isPinned = true
+        entry.speakerAliases = ["speaker_0": "Alex"]
+        XCTAssertFalse(entry.isPrepEligible)
+
+        before.restore(to: entry)
+
+        XCTAssertNil(entry.activeJSONLPath)
+        XCTAssertTrue(entry.isPrepEligible)
+        XCTAssertEqual(MeetingPrepEntrySnapshot(entry: entry), before)
+    }
+
+    @MainActor
+    func testFallbackDetectedMeetingRequiresAttributableIdentity() {
+        XCTAssertNil(AppState.fallbackDetectedMeeting(
+            app: nil,
+            captureContext: .adHoc(title: "Room Conversation", recordingOrigin: .manual)
+        ))
+        XCTAssertNil(AppState.fallbackDetectedMeeting(app: nil, captureContext: nil))
+
+        let calendarContext = MeetingCaptureContext(
+            calendarEventID: "cal-ev-1",
+            scheduledStartAt: Date(timeIntervalSince1970: 1_760_000_000),
+            scheduledEndAt: Date(timeIntervalSince1970: 1_760_001_800),
+            organizerName: "Alex",
+            attendeeNames: ["Alex"],
+            attendeeEmails: ["alex@example.com"],
+            conferencingURL: "https://meet.google.com/abc-defg-hij",
+            calendarName: "Work",
+            title: "Design Review",
+            recordingOrigin: .manual
+        )
+        let calendarMeeting = AppState.fallbackDetectedMeeting(app: nil, captureContext: calendarContext)
+        XCTAssertEqual(calendarMeeting?.calendarHint?.id, "cal-ev-1")
+        XCTAssertEqual(calendarMeeting?.browserURL, "https://meet.google.com/abc-defg-hij")
+
+        let zoomApp = MeetingApp(bundleID: "us.zoom.xos", name: "Zoom")
+        let zoomMeeting = AppState.fallbackDetectedMeeting(
+            app: zoomApp,
+            captureContext: .adHoc(title: "Zoom", recordingOrigin: .manual)
+        )
+        XCTAssertEqual(zoomMeeting?.app.bundleID, "us.zoom.xos")
+        XCTAssertEqual(zoomMeeting?.app.name, "Zoom")
+        XCTAssertNil(zoomMeeting?.calendarHint)
+    }
+
+    @MainActor
+    func testResolveLifecycleMeetingRejectsUnrelatedDetectedCall() {
+        let start = Date(timeIntervalSince1970: 1_760_000_000)
+        let end = start.addingTimeInterval(1_800)
+        let eventAContext = MeetingCaptureContext(
+            calendarEventID: "ev-a",
+            scheduledStartAt: start,
+            scheduledEndAt: end,
+            organizerName: "Alex",
+            attendeeNames: [],
+            attendeeEmails: [],
+            conferencingURL: "https://meet.google.com/aaa-bbbb-ccc",
+            calendarName: "Work",
+            title: "Event A",
+            recordingOrigin: .manual
+        )
+        let zoomB = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "us.zoom.xos", name: "Zoom"),
+            windowTitle: "Zoom Meeting",
+            browserURL: nil,
+            calendarHint: nil,
+            autoStartEligible: true
+        )
+        let meetB = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "com.google.Chrome", name: "Google Meet"),
+            windowTitle: "Meet - xyz-uvwx-rst",
+            browserURL: "https://meet.google.com/xyz-uvwx-rst",
+            calendarHint: nil,
+            autoStartEligible: true
+        )
+        let meetA = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "com.google.Chrome", name: "Google Meet"),
+            windowTitle: "Meet - aaa-bbbb-ccc",
+            browserURL: "https://meet.google.com/aaa-bbbb-ccc?authuser=1",
+            calendarHint: nil,
+            autoStartEligible: true
+        )
+        let hintA = MeetingCalendarHint(
+            id: "ev-a",
+            title: "Event A",
+            startDate: start,
+            endDate: end,
+            organizerName: nil,
+            attendeeNames: [],
+            attendeeEmails: [],
+            conferencingURL: nil,
+            calendarName: nil,
+            searchableText: ""
+        )
+        let matchingCalCall = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "us.zoom.xos", name: "Zoom"),
+            windowTitle: "Event A",
+            browserURL: nil,
+            calendarHint: hintA,
+            autoStartEligible: true
+        )
+
+        let hintBSharedURL = MeetingCalendarHint(
+            id: "ev-b",
+            title: "Event B",
+            startDate: start,
+            endDate: end,
+            organizerName: nil,
+            attendeeNames: [],
+            attendeeEmails: [],
+            conferencingURL: "https://meet.google.com/aaa-bbbb-ccc",
+            calendarName: nil,
+            searchableText: ""
+        )
+        let eventBSharedURLCall = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "com.google.Chrome", name: "Google Meet"),
+            windowTitle: "Event B",
+            browserURL: "https://meet.google.com/aaa-bbbb-ccc",
+            calendarHint: hintBSharedURL,
+            autoStartEligible: true
+        )
+
+        XCTAssertNil(AppState.resolveLifecycleMeeting(
+            explicit: nil,
+            currentDetected: eventBSharedURLCall,
+            captureContext: eventAContext,
+            detectedApp: nil
+        ))
+        XCTAssertNil(AppState.resolveLifecycleMeeting(
+            explicit: nil,
+            currentDetected: zoomB,
+            captureContext: eventAContext,
+            detectedApp: nil
+        ))
+        let stopFallback = AppState.resolveLifecycleMeeting(
+            explicit: nil,
+            currentDetected: zoomB,
+            captureContext: eventAContext,
+            detectedApp: nil
+        ) ?? AppState.fallbackDetectedMeeting(app: nil, captureContext: eventAContext)
+        XCTAssertEqual(stopFallback?.calendarHint?.id, "ev-a")
+        XCTAssertNil(AppState.resolveLifecycleMeeting(
+            explicit: nil,
+            currentDetected: meetB,
+            captureContext: eventAContext,
+            detectedApp: nil
+        ))
+        let resolvedMeetA = AppState.resolveLifecycleMeeting(
+            explicit: nil,
+            currentDetected: meetA,
+            captureContext: eventAContext,
+            detectedApp: nil
+        )
+        XCTAssertEqual(resolvedMeetA?.app, meetA.app)
+        XCTAssertEqual(resolvedMeetA?.windowTitle, meetA.windowTitle)
+        XCTAssertEqual(resolvedMeetA?.browserURL, meetA.browserURL)
+        XCTAssertEqual(resolvedMeetA?.calendarHint?.id, "ev-a")
+        XCTAssertEqual(resolvedMeetA?.calendarIdentityKey, "calendar|ev-a#\(Int64(start.timeIntervalSince1970))")
+        XCTAssertEqual(resolvedMeetA?.urlIdentityKey, "url|https://meet.google.com/aaa-bbbb-ccc")
+
+        let resolvedExplicitMeetA = AppState.resolveLifecycleMeeting(
+            explicit: meetA,
+            currentDetected: nil,
+            captureContext: eventAContext,
+            detectedApp: nil
+        )
+        XCTAssertEqual(resolvedExplicitMeetA?.calendarHint?.id, "ev-a")
+        XCTAssertEqual(resolvedExplicitMeetA?.urlIdentityKey, "url|https://meet.google.com/aaa-bbbb-ccc")
+        XCTAssertEqual(
+            AppState.resolveLifecycleMeeting(
+                explicit: nil,
+                currentDetected: matchingCalCall,
+                captureContext: eventAContext,
+                detectedApp: nil
+            ),
+            matchingCalCall
+        )
+        XCTAssertEqual(
+            AppState.resolveLifecycleMeeting(
+                explicit: nil,
+                currentDetected: zoomB,
+                captureContext: nil,
+                detectedApp: nil
+            ),
+            zoomB
+        )
+    }
+
+    func testParseFallbackCalendarOccurrenceRejectsMalformedTimestamps() {
+        let invalid = [
+            "",
+            "   ",
+            "event#nan",
+            "event#inf",
+            "event#1e100",
+            "event#-1",
+            "event#99999999999999999999",
+            "#1760000000",
+            "ev#",
+            "ev#1#2"
+        ]
+        for raw in invalid {
+            XCTAssertNil(WebUIBridge.parseFallbackCalendarOccurrence(raw), "Expected nil for \(raw)")
+        }
+
+        let dated = WebUIBridge.parseFallbackCalendarOccurrence("cal-1#1760000000")
+        XCTAssertEqual(dated?.baseID, "cal-1")
+        XCTAssertEqual(dated.map { Int($0.startDate.timeIntervalSince1970) }, 1_760_000_000)
+
+        let plain = WebUIBridge.parseFallbackCalendarOccurrence("cal-1")
+        XCTAssertEqual(plain?.baseID, "cal-1")
+        XCTAssertTrue(plain?.startDate.timeIntervalSince1970.isFinite == true)
+    }
+
+    @MainActor
+    func testResolveContinuationDetectedAppRejectsUnrelatedCallForCalendarOnlySeed() {
+        let start = Date(timeIntervalSince1970: 1_760_000_000)
+        let end = start.addingTimeInterval(1_800)
+        let eventAContext = MeetingCaptureContext(
+            calendarEventID: "ev-a",
+            scheduledStartAt: start,
+            scheduledEndAt: end,
+            organizerName: "Alex",
+            attendeeNames: [],
+            attendeeEmails: [],
+            conferencingURL: "https://meet.google.com/aaa-bbbb-ccc",
+            calendarName: "Work",
+            title: "Event A",
+            recordingOrigin: .manual
+        )
+        let zoomB = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "us.zoom.xos", name: "Zoom"),
+            windowTitle: "Zoom Meeting",
+            browserURL: nil,
+            calendarHint: nil,
+            autoStartEligible: true
+        )
+        let meetB = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "com.google.Chrome", name: "Google Meet"),
+            windowTitle: "Meet - xyz-uvwx-rst",
+            browserURL: "https://meet.google.com/xyz-uvwx-rst",
+            calendarHint: nil,
+            autoStartEligible: true
+        )
+        let meetA = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "com.google.Chrome", name: "Google Meet"),
+            windowTitle: "Meet - aaa-bbbb-ccc",
+            browserURL: "https://meet.google.com/aaa-bbbb-ccc?authuser=1",
+            calendarHint: nil,
+            autoStartEligible: true
+        )
+
+        let zoomResolved = AppState.resolveContinuationDetectedApp(
+            explicitDetectedApp: nil,
+            explicitLifecycleMeeting: nil,
+            currentDetected: zoomB,
+            priorDetectedApp: nil,
+            priorCaptureContext: eventAContext
+        )
+        XCTAssertNil(zoomResolved)
+        let fallback = AppState.fallbackDetectedMeeting(app: zoomResolved, captureContext: eventAContext)
+        XCTAssertEqual(fallback?.app.bundleID, MeetingContextDetector.calendarOnlyBundleID)
+        XCTAssertEqual(fallback?.calendarHint?.id, "ev-a")
+
+        XCTAssertNil(AppState.resolveContinuationDetectedApp(
+            explicitDetectedApp: nil,
+            explicitLifecycleMeeting: nil,
+            currentDetected: meetB,
+            priorDetectedApp: nil,
+            priorCaptureContext: eventAContext
+        ))
+
+        XCTAssertEqual(
+            AppState.resolveContinuationDetectedApp(
+                explicitDetectedApp: nil,
+                explicitLifecycleMeeting: nil,
+                currentDetected: meetA,
+                priorDetectedApp: nil,
+                priorCaptureContext: eventAContext
+            ),
+            meetA.app
+        )
+
+        XCTAssertEqual(
+            AppState.resolveContinuationDetectedApp(
+                explicitDetectedApp: nil,
+                explicitLifecycleMeeting: nil,
+                currentDetected: zoomB,
+                priorDetectedApp: "Zoom",
+                priorCaptureContext: .adHoc(title: "Zoom", recordingOrigin: .manual)
+            ),
+            zoomB.app
+        )
+
+        XCTAssertEqual(
+            AppState.resolveContinuationDetectedApp(
+                explicitDetectedApp: nil,
+                explicitLifecycleMeeting: nil,
+                currentDetected: meetB,
+                priorDetectedApp: "Zoom",
+                priorCaptureContext: .adHoc(title: "Zoom", recordingOrigin: .manual)
+            ),
+            MeetingApp(bundleID: "", name: "Zoom")
+        )
+    }
+
+    @MainActor
+    func testQuickStartCancellationPreservesDetectedCalendarBackedZoomIdentity() {
+        let start = Date(timeIntervalSince1970: 1_760_000_000)
+        let end = start.addingTimeInterval(1_800)
+        let zoomApp = MeetingApp(bundleID: "us.zoom.xos", name: "Zoom")
+        let hintZ = MeetingCalendarHint(
+            id: "ev-z",
+            title: "Weekly Zoom",
+            startDate: start,
+            endDate: end,
+            organizerName: "Alex",
+            attendeeNames: [],
+            attendeeEmails: [],
+            conferencingURL: nil,
+            calendarName: "Work",
+            searchableText: "weekly zoom"
+        )
+        let detectedZoom = MeetingContextDetector.DetectedMeeting(
+            app: zoomApp,
+            windowTitle: "Zoom Meeting",
+            browserURL: nil,
+            calendarHint: hintZ,
+            autoStartEligible: true
+        )
+        let quickStartContext = MeetingCaptureContext.adHoc(
+            title: "Meeting · Quick Start",
+            recordingOrigin: .manual
+        )
+        let inFlightLifecycle = AppState.resolveLifecycleMeeting(
+            explicit: nil,
+            currentDetected: detectedZoom,
+            captureContext: quickStartContext,
+            detectedApp: nil
+        )
+        let inFlightApp = inFlightLifecycle?.app
+        XCTAssertEqual(inFlightApp, zoomApp)
+        XCTAssertEqual(inFlightLifecycle?.calendarHint?.id, "ev-z")
+
+        // Cancelling before session installation retains both Zoom and ev-z.
+        let beforeInstall = AppState.resolveStoppedMeetingContext(
+            activeLifecycleMeeting: nil,
+            inFlightLifecycleMeeting: inFlightLifecycle,
+            stoppingDetectedApp: nil,
+            inFlightDetectedApp: inFlightApp,
+            stoppingCaptureContext: nil,
+            inFlightCaptureContext: quickStartContext
+        )
+        XCTAssertEqual(beforeInstall?.app.bundleID, "us.zoom.xos")
+        XCTAssertEqual(beforeInstall?.calendarHint?.id, "ev-z")
+        XCTAssertEqual(beforeInstall?.calendarIdentityKey, "calendar|ev-z#\(Int64(start.timeIntervalSince1970))")
+
+        // Cancelling after session installation with ad-hoc quick-start context still retains Zoom and ev-z.
+        let afterInstall = AppState.resolveStoppedMeetingContext(
+            activeLifecycleMeeting: nil,
+            inFlightLifecycleMeeting: inFlightLifecycle,
+            stoppingDetectedApp: zoomApp,
+            inFlightDetectedApp: inFlightApp,
+            stoppingCaptureContext: quickStartContext,
+            inFlightCaptureContext: quickStartContext
+        )
+        XCTAssertEqual(afterInstall?.app.bundleID, "us.zoom.xos")
+        XCTAssertEqual(afterInstall?.calendarHint?.id, "ev-z")
+        XCTAssertEqual(afterInstall?.calendarIdentityKey, "calendar|ev-z#\(Int64(start.timeIntervalSince1970))")
+
+        // Startup failure dismissal uses the same retained lifecycle identity.
+        let failureDismiss = AppState.resolveStoppedMeetingContext(
+            activeLifecycleMeeting: nil,
+            inFlightLifecycleMeeting: inFlightLifecycle,
+            stoppingDetectedApp: nil,
+            inFlightDetectedApp: inFlightApp,
+            stoppingCaptureContext: nil,
+            inFlightCaptureContext: quickStartContext
+        )
+        XCTAssertEqual(failureDismiss?.app.bundleID, "us.zoom.xos")
+        XCTAssertEqual(failureDismiss?.calendarHint?.id, "ev-z")
+    }
+
+    @MainActor
+    func testAutomaticStartAbortsWhenDismissedDuringPreparationPreservingManualStart() {
+        XCTAssertTrue(AppState.shouldAbortAutomaticStartDueToDismissal(
+            startOrigin: .automatic,
+            recordingOriginOverride: nil,
+            isDismissed: true
+        ))
+        XCTAssertTrue(AppState.shouldAbortAutomaticStartDueToDismissal(
+            startOrigin: nil,
+            recordingOriginOverride: .automatic,
+            isDismissed: true
+        ))
+        XCTAssertFalse(AppState.shouldAbortAutomaticStartDueToDismissal(
+            startOrigin: .automatic,
+            recordingOriginOverride: .automatic,
+            isDismissed: false
+        ))
+
+        let manualOrigins: [MeetingStartOrigin?] = [.quickStart, .calendar, .menuBar, .prompt, nil]
+        let manualOverrides: [MeetingRecordingOrigin?] = [.manual, .promptAccepted, nil]
+        for origin in manualOrigins {
+            for override in manualOverrides {
+                XCTAssertFalse(
+                    AppState.shouldAbortAutomaticStartDueToDismissal(
+                        startOrigin: origin,
+                        recordingOriginOverride: override,
+                        isDismissed: true
+                    ),
+                    "Expected manual start (\(String(describing: origin)), \(String(describing: override))) not to abort"
+                )
+            }
+        }
+    }
+
+    @MainActor
+    func testAutomaticStartCancellationHonorsStartingSessionAfterLifecycleActivation() {
+        // After markRecordingStarted sets isRecording=true while engine startup is still running,
+        // dismissing an automatic start must still cancel it.
+        XCTAssertTrue(AppState.shouldCancelInFlightAutomaticStart(
+            isRecording: true,
+            isStartingSession: true,
+            startOrigin: .automatic,
+            recordingOriginOverride: nil,
+            isDismissed: true
+        ))
+        XCTAssertTrue(AppState.shouldCancelInFlightAutomaticStart(
+            isRecording: false,
+            isStartingSession: false,
+            startOrigin: nil,
+            recordingOriginOverride: .automatic,
+            isDismissed: true
+        ))
+        // Once startup completes (isStartingSession=false, isRecording=true), do not cancel via dismissal.
+        XCTAssertFalse(AppState.shouldCancelInFlightAutomaticStart(
+            isRecording: true,
+            isStartingSession: false,
+            startOrigin: .automatic,
+            recordingOriginOverride: .automatic,
+            isDismissed: true
+        ))
+        XCTAssertFalse(AppState.shouldCancelInFlightAutomaticStart(
+            isRecording: true,
+            isStartingSession: true,
+            startOrigin: .automatic,
+            recordingOriginOverride: .automatic,
+            isDismissed: false
+        ))
+        let manualOrigins: [MeetingStartOrigin?] = [.quickStart, .calendar, .menuBar, .prompt, nil]
+        for origin in manualOrigins {
+            XCTAssertFalse(AppState.shouldCancelInFlightAutomaticStart(
+                isRecording: true,
+                isStartingSession: true,
+                startOrigin: origin,
+                recordingOriginOverride: .manual,
+                isDismissed: true
+            ))
+        }
+    }
+
+    @MainActor
+    func testDetectedPromptDeliveryAbortsWhenDismissedOrClearedDuringAsyncLookup() {
+        XCTAssertTrue(AppState.shouldDeliverDetectedMeetingPrompt(
+            isRecording: false,
+            isStartingSession: false,
+            isFinalizing: false,
+            isLocalCaptureSuppressing: false,
+            meetingRecordingEnabled: true,
+            isUserPresencePaused: false,
+            isTaskCancelled: false,
+            joinPromptEnabled: true,
+            isDismissed: false
+        ))
+        XCTAssertFalse(AppState.shouldDeliverDetectedMeetingPrompt(
+            isRecording: false,
+            isStartingSession: false,
+            isFinalizing: false,
+            isLocalCaptureSuppressing: false,
+            meetingRecordingEnabled: true,
+            isUserPresencePaused: false,
+            isTaskCancelled: false,
+            joinPromptEnabled: true,
+            isDismissed: true
+        ))
+        XCTAssertFalse(AppState.shouldDeliverDetectedMeetingPrompt(
+            isRecording: false,
+            isStartingSession: false,
+            isFinalizing: false,
+            isLocalCaptureSuppressing: false,
+            meetingRecordingEnabled: true,
+            isUserPresencePaused: false,
+            isTaskCancelled: false,
+            joinPromptEnabled: false,
+            isDismissed: false
+        ))
+        XCTAssertFalse(AppState.shouldDeliverDetectedMeetingPrompt(
+            isRecording: true,
+            isStartingSession: false,
+            isFinalizing: false,
+            isLocalCaptureSuppressing: false,
+            meetingRecordingEnabled: true,
+            isUserPresencePaused: false,
+            isTaskCancelled: false,
+            joinPromptEnabled: true,
+            isDismissed: false
+        ))
+        XCTAssertFalse(AppState.shouldDeliverDetectedMeetingPrompt(
+            isRecording: false,
+            isStartingSession: true,
+            isFinalizing: false,
+            isLocalCaptureSuppressing: false,
+            meetingRecordingEnabled: true,
+            isUserPresencePaused: false,
+            isTaskCancelled: false,
+            joinPromptEnabled: true,
+            isDismissed: false
+        ))
+        XCTAssertFalse(AppState.shouldDeliverDetectedMeetingPrompt(
+            isRecording: false,
+            isStartingSession: false,
+            isFinalizing: true,
+            isLocalCaptureSuppressing: false,
+            meetingRecordingEnabled: true,
+            isUserPresencePaused: false,
+            isTaskCancelled: false,
+            joinPromptEnabled: true,
+            isDismissed: false
+        ))
+        XCTAssertFalse(AppState.shouldDeliverDetectedMeetingPrompt(
+            isRecording: false,
+            isStartingSession: false,
+            isFinalizing: false,
+            isLocalCaptureSuppressing: true,
+            meetingRecordingEnabled: true,
+            isUserPresencePaused: false,
+            isTaskCancelled: false,
+            joinPromptEnabled: true,
+            isDismissed: false
+        ))
+        XCTAssertFalse(AppState.shouldDeliverDetectedMeetingPrompt(
+            isRecording: false,
+            isStartingSession: false,
+            isFinalizing: false,
+            isLocalCaptureSuppressing: false,
+            meetingRecordingEnabled: false,
+            isUserPresencePaused: false,
+            isTaskCancelled: false,
+            joinPromptEnabled: true,
+            isDismissed: false
+        ))
+        XCTAssertFalse(AppState.shouldDeliverDetectedMeetingPrompt(
+            isRecording: false,
+            isStartingSession: false,
+            isFinalizing: false,
+            isLocalCaptureSuppressing: false,
+            meetingRecordingEnabled: true,
+            isUserPresencePaused: true,
+            isTaskCancelled: false,
+            joinPromptEnabled: true,
+            isDismissed: false
+        ))
+        XCTAssertFalse(AppState.shouldDeliverDetectedMeetingPrompt(
+            isRecording: false,
+            isStartingSession: false,
+            isFinalizing: false,
+            isLocalCaptureSuppressing: false,
+            meetingRecordingEnabled: true,
+            isUserPresencePaused: false,
+            isTaskCancelled: true,
+            joinPromptEnabled: true,
+            isDismissed: false
+        ))
+
+        var presence = MeetingPromptNotifier.PromptPresence()
+        let clearCountBeforeAuthorization = presence.clearCount
+        _ = presence.clear()
+        XCTAssertNotEqual(presence.clearCount, clearCountBeforeAuthorization)
+    }
+
+    @MainActor
+    func testDetectedPromptGateSuppressesClearedOrSupersededSuspendedLookup() async {
+        // 1. Clearing detection while continuation lookup is suspended prevents companion & notification.
+        let gate = AppState.DetectedMeetingPromptGate()
+        var presented: [String] = []
+        var delivered: [String?] = []
+        var resumeCleared: CheckedContinuation<String?, Never>?
+        var lookupStarted: CheckedContinuation<Void, Never>?
+
+        let clearedTask = Task { @MainActor in
+            await gate.deliverIfCurrent(
+                canDeliver: { true },
+                lookupContinuation: { () async -> String? in
+                    await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
+                        resumeCleared = cont
+                        lookupStarted?.resume()
+                    }
+                },
+                presentCompanion: { presented.append($0) },
+                deliverNotification: { match, shouldContinue in
+                    if shouldContinue() {
+                        delivered.append(match)
+                    }
+                }
+            )
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            if resumeCleared != nil {
+                cont.resume()
+            } else {
+                lookupStarted = cont
+            }
+        }
+        gate.invalidate()
+        resumeCleared?.resume(returning: "match-a")
+        await clearedTask.value
+        XCTAssertTrue(presented.isEmpty)
+        XCTAssertTrue(delivered.isEmpty)
+
+        // 2. Replacement detection B supersedes suspended detection A.
+        var resumeA: CheckedContinuation<String?, Never>?
+        var startedA: CheckedContinuation<Void, Never>?
+        let taskA = Task { @MainActor in
+            await gate.deliverIfCurrent(
+                canDeliver: { true },
+                lookupContinuation: { () async -> String? in
+                    await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
+                        resumeA = cont
+                        startedA?.resume()
+                    }
+                },
+                presentCompanion: { presented.append($0) },
+                deliverNotification: { match, shouldContinue in
+                    if shouldContinue() {
+                        delivered.append(match)
+                    }
+                }
+            )
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            if resumeA != nil {
+                cont.resume()
+            } else {
+                startedA = cont
+            }
+        }
+        await gate.deliverIfCurrent(
+            canDeliver: { true },
+            lookupContinuation: { () async -> String? in "match-b" },
+            presentCompanion: { presented.append($0) },
+            deliverNotification: { match, shouldContinue in
+                if shouldContinue() {
+                    delivered.append(match)
+                }
+            }
+        )
+        resumeA?.resume(returning: "match-a")
+        await taskA.value
+        XCTAssertEqual(presented, ["match-b"])
+        XCTAssertEqual(delivered, ["match-b"])
+
+        // 3. Clearing during notification authorization flips shouldContinue() to false.
+        var shouldContinueAfterClear: Bool?
+        await gate.deliverIfCurrent(
+            canDeliver: { true },
+            lookupContinuation: { () async -> String? in "match-c" },
+            presentCompanion: { _ in },
+            deliverNotification: { _, shouldContinue in
+                gate.invalidate()
+                shouldContinueAfterClear = shouldContinue()
+            }
+        )
+        XCTAssertEqual(shouldContinueAfterClear, false)
+    }
+
+    @MainActor
+    func testCalendarDismissalRecordsSuppressionSynchronouslyBeforeSuspendedCalendarLookup() async {
+        let startDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let endDate = startDate.addingTimeInterval(1_800)
+        let occurrenceKey = "ev-sync#1700000000"
+        let fullEvent = MeetingCalendarEvent(
+            id: "ev-sync",
+            title: "Architecture Sync",
+            startDate: startDate,
+            endDate: endDate,
+            organizerName: "Alex",
+            attendeeNames: ["Alex"],
+            attendeeEmails: ["alex@example.com"],
+            conferencingURL: "https://meet.google.com/abc-defg-hij",
+            calendarName: "Work",
+            calendarColor: nil,
+            isRecurring: true
+        )
+
+        var recorded: [(meeting: MeetingContextDetector.DetectedMeeting, key: String, recordAnalytics: Bool)] = []
+        var resumeEvents: CheckedContinuation<[MeetingCalendarEvent], Never>?
+        var lookupStarted: CheckedContinuation<Void, Never>?
+
+        let dismissTask = Task { @MainActor in
+            await WebUIBridge.dismissCalendarOccurrence(
+                occurrenceKey,
+                loadEvents: { () async -> [MeetingCalendarEvent] in
+                    await withCheckedContinuation { (cont: CheckedContinuation<[MeetingCalendarEvent], Never>) in
+                        resumeEvents = cont
+                        lookupStarted?.resume()
+                    }
+                },
+                applyDismissal: { meeting, key, recordAnalytics in
+                    recorded.append((meeting: meeting, key: key, recordAnalytics: recordAnalytics))
+                }
+            )
+        }
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            if resumeEvents != nil {
+                cont.resume()
+            } else {
+                lookupStarted = cont
+            }
+        }
+
+        // Before EventKit lookup resumes, occurrence dismissal has already run synchronously
+        // so an in-flight automatic start can be cancelled immediately.
+        XCTAssertEqual(recorded.count, 1)
+        XCTAssertEqual(recorded[0].key, occurrenceKey)
+        XCTAssertEqual(recorded[0].meeting.calendarHint?.id, "ev-sync")
+        XCTAssertTrue(recorded[0].recordAnalytics)
+        XCTAssertTrue(AppState.shouldCancelInFlightAutomaticStart(
+            isRecording: false,
+            isStartingSession: true,
+            startOrigin: .automatic,
+            recordingOriginOverride: nil,
+            isDismissed: true
+        ))
+
+        resumeEvents?.resume(returning: [fullEvent])
+        await dismissTask.value
+
+        XCTAssertEqual(recorded.count, 2)
+        XCTAssertEqual(recorded[1].key, occurrenceKey)
+        XCTAssertEqual(recorded[1].meeting.browserURL, "https://meet.google.com/abc-defg-hij")
+        XCTAssertEqual(recorded[1].meeting.calendarHint?.endDate, endDate)
+        XCTAssertFalse(recorded[1].recordAnalytics)
+    }
+
+    @MainActor
+    func testCancelledOnSessionStartedSkipsRecordingPublishAndPostStartDiscardCleansUpUI() async {
+        let sessionID = UUID()
+        var resumeStarted: CheckedContinuation<Void, Never>?
+        var enteredCallback: CheckedContinuation<Void, Never>?
+        var didPublishRecording = false
+        var didResumeMedia = false
+
+        let startTask = Task { @MainActor in
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                resumeStarted = cont
+                enteredCallback?.resume()
+            }
+            if AppState.shouldPublishStartedMeetingSession(
+                isCancellingMeetingStart: false,
+                activeSessionID: sessionID,
+                sessionID: sessionID,
+                isTaskCancelled: Task.isCancelled
+            ) {
+                didPublishRecording = true
+            } else {
+                didResumeMedia = true
+            }
+        }
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            if resumeStarted != nil {
+                cont.resume()
+            } else {
+                enteredCallback = cont
+            }
+        }
+
+        startTask.cancel()
+        resumeStarted?.resume()
+        await startTask.value
+
+        XCTAssertFalse(didPublishRecording)
+        XCTAssertTrue(didResumeMedia)
+        XCTAssertFalse(AppState.shouldPublishStartedMeetingSession(
+            isCancellingMeetingStart: false,
+            activeSessionID: UUID(),
+            sessionID: sessionID,
+            isTaskCancelled: false
+        ))
+        XCTAssertTrue(AppState.shouldPublishStartedMeetingSession(
+            isCancellingMeetingStart: false,
+            activeSessionID: sessionID,
+            sessionID: sessionID,
+            isTaskCancelled: false
+        ))
+
+        // Discarding an active post-start session must clean up UI even if phase already moved to .recording.
+        XCTAssertTrue(AppState.shouldHideMeetingStartUIOnAbort(
+            companionPhase: .recording,
+            isCancellingMeetingStart: false,
+            didDiscardActiveSession: true
+        ))
+        XCTAssertTrue(AppState.shouldHideMeetingStartUIOnAbort(
+            companionPhase: .starting,
+            isCancellingMeetingStart: false,
+            didDiscardActiveSession: false
+        ))
+        XCTAssertTrue(AppState.shouldHideMeetingStartUIOnAbort(
+            companionPhase: .hidden,
+            isCancellingMeetingStart: true,
+            didDiscardActiveSession: false
+        ))
+        XCTAssertFalse(AppState.shouldHideMeetingStartUIOnAbort(
+            companionPhase: .error,
+            isCancellingMeetingStart: false,
+            didDiscardActiveSession: false
+        ))
+        XCTAssertFalse(AppState.shouldHideMeetingStartUIOnAbort(
+            companionPhase: .hidden,
+            isCancellingMeetingStart: false,
+            didDiscardActiveSession: false
+        ))
+    }
+
+    @MainActor
+    func testDetectionTeardownClosesOnlyDetectingCompanionPreservingRecordingAndError() {
+        XCTAssertTrue(AppState.shouldCloseCompanionOnDetectionTeardown(phase: .detecting))
+        for phase: MeetingCompanionState.Phase in [.hidden, .starting, .recording, .processing, .saved, .error] {
+            XCTAssertFalse(
+                AppState.shouldCloseCompanionOnDetectionTeardown(phase: phase),
+                "Expected teardown not to close companion in phase \(phase)"
+            )
+        }
+    }
+
+    @MainActor
+    func testDisablingRecordingOrAutoStartAbortsAutomaticStartPreservingManualAndPerEventAuthorization() {
+        // Disabling recording aborts automatic starts even with per-event authorization.
+        XCTAssertTrue(AppState.shouldAbortAutomaticStartDueToSettings(
+            startOrigin: .automatic,
+            recordingOriginOverride: nil,
+            meetingRecordingEnabled: false,
+            meetingAutoStartEnabled: true,
+            hasPerEventAutoRecordAuthorization: true
+        ))
+        XCTAssertTrue(AppState.shouldAbortAutomaticStartDueToSettings(
+            startOrigin: nil,
+            recordingOriginOverride: .automatic,
+            meetingRecordingEnabled: false,
+            meetingAutoStartEnabled: false,
+            hasPerEventAutoRecordAuthorization: true
+        ))
+
+        // Disabling recording preserves explicit manual starts.
+        XCTAssertFalse(AppState.shouldAbortAutomaticStartDueToSettings(
+            startOrigin: .app,
+            recordingOriginOverride: .manual,
+            meetingRecordingEnabled: false,
+            meetingAutoStartEnabled: false,
+            hasPerEventAutoRecordAuthorization: false
+        ))
+
+        // Disabling auto-start aborts general automatic starts, but preserves
+        // per-event auto-record authorization and explicit manual starts.
+        XCTAssertTrue(AppState.shouldAbortAutomaticStartDueToSettings(
+            startOrigin: .automatic,
+            recordingOriginOverride: .automatic,
+            meetingRecordingEnabled: true,
+            meetingAutoStartEnabled: false,
+            hasPerEventAutoRecordAuthorization: false
+        ))
+        XCTAssertFalse(AppState.shouldAbortAutomaticStartDueToSettings(
+            startOrigin: .automatic,
+            recordingOriginOverride: .automatic,
+            meetingRecordingEnabled: true,
+            meetingAutoStartEnabled: false,
+            hasPerEventAutoRecordAuthorization: true
+        ))
+        XCTAssertFalse(AppState.shouldAbortAutomaticStartDueToSettings(
+            startOrigin: .quickStart,
+            recordingOriginOverride: .manual,
+            meetingRecordingEnabled: true,
+            meetingAutoStartEnabled: false,
+            hasPerEventAutoRecordAuthorization: false
+        ))
+        XCTAssertFalse(AppState.shouldAbortAutomaticStartDueToSettings(
+            startOrigin: .automatic,
+            recordingOriginOverride: .automatic,
+            meetingRecordingEnabled: true,
+            meetingAutoStartEnabled: true,
+            hasPerEventAutoRecordAuthorization: false
+        ))
+    }
+
+    @MainActor
+    func testResolveLifecycleMeetingRejectsDistinctRecurringOccurrenceSharingURLAndEventID() {
+        let tA = Date(timeIntervalSince1970: 1_760_000_000)
+        let tB = tA.addingTimeInterval(3_600)
+        let sharedURL = "https://meet.google.com/rec-sync-abc"
+        let hintA = MeetingCalendarHint(
+            id: "ev-recurring",
+            title: "Daily Standup",
+            startDate: tA,
+            endDate: tA.addingTimeInterval(1_800),
+            conferencingURL: sharedURL,
+            searchableText: "daily standup"
+        )
+        let hintB = MeetingCalendarHint(
+            id: "ev-recurring",
+            title: "Daily Standup",
+            startDate: tB,
+            endDate: tB.addingTimeInterval(1_800),
+            conferencingURL: sharedURL,
+            searchableText: "daily standup"
+        )
+        let ctxA = MeetingCaptureContext(
+            calendarEventID: "ev-recurring",
+            scheduledStartAt: tA,
+            scheduledEndAt: tA.addingTimeInterval(1_800),
+            organizerName: "Alex",
+            attendeeNames: [],
+            attendeeEmails: [],
+            conferencingURL: sharedURL,
+            calendarName: "Work",
+            title: "Daily Standup",
+            recordingOrigin: .manual
+        )
+        let ctxANoStart = MeetingCaptureContext(
+            calendarEventID: "ev-recurring",
+            scheduledStartAt: nil,
+            scheduledEndAt: nil,
+            organizerName: "Alex",
+            attendeeNames: [],
+            attendeeEmails: [],
+            conferencingURL: sharedURL,
+            calendarName: "Work",
+            title: "Daily Standup",
+            recordingOrigin: .manual
+        )
+        let chromeApp = MeetingApp(bundleID: "com.google.Chrome", name: "Google Meet")
+        let detectedB = MeetingContextDetector.DetectedMeeting(
+            app: chromeApp,
+            windowTitle: "Meet - rec-sync-abc",
+            browserURL: sharedURL,
+            calendarHint: hintB,
+            autoStartEligible: true
+        )
+        let detectedA = MeetingContextDetector.DetectedMeeting(
+            app: chromeApp,
+            windowTitle: "Meet - rec-sync-abc",
+            browserURL: sharedURL,
+            calendarHint: hintA,
+            autoStartEligible: true
+        )
+        let detectedURLOnly = MeetingContextDetector.DetectedMeeting(
+            app: chromeApp,
+            windowTitle: "Meet - rec-sync-abc",
+            browserURL: sharedURL,
+            calendarHint: nil,
+            autoStartEligible: true
+        )
+
+        // Distinct recurring occurrence sharing both event ID and URL must not attach.
+        XCTAssertNil(AppState.resolveLifecycleMeeting(
+            explicit: nil,
+            currentDetected: detectedB,
+            captureContext: ctxA,
+            detectedApp: chromeApp
+        ))
+        // Also rejected when URL is absent on both sides.
+        let ctxANoURL = MeetingCaptureContext(
+            calendarEventID: "ev-recurring",
+            scheduledStartAt: tA,
+            scheduledEndAt: tA.addingTimeInterval(1_800),
+            organizerName: "Alex",
+            attendeeNames: [],
+            attendeeEmails: [],
+            conferencingURL: nil,
+            calendarName: "Work",
+            title: "Daily Standup",
+            recordingOrigin: .manual
+        )
+        let hintBNoURL = MeetingCalendarHint(
+            id: "ev-recurring",
+            title: "Daily Standup",
+            startDate: tB,
+            endDate: tB.addingTimeInterval(1_800),
+            conferencingURL: nil,
+            searchableText: "daily standup"
+        )
+        let detectedBNoURL = MeetingContextDetector.DetectedMeeting(
+            app: chromeApp,
+            windowTitle: "Meet - Daily Standup",
+            browserURL: nil,
+            calendarHint: hintBNoURL,
+            autoStartEligible: true
+        )
+        XCTAssertNil(AppState.resolveLifecycleMeeting(
+            explicit: nil,
+            currentDetected: detectedBNoURL,
+            captureContext: ctxANoURL,
+            detectedApp: chromeApp
+        ))
+        // Matching occurrence attaches.
+        XCTAssertEqual(
+            AppState.resolveLifecycleMeeting(
+                explicit: nil,
+                currentDetected: detectedA,
+                captureContext: ctxA,
+                detectedApp: chromeApp
+            )?.calendarIdentityKey,
+            detectedA.calendarIdentityKey
+        )
+        // Missing scheduled start preserves fallback match on event ID / URL.
+        XCTAssertNotNil(AppState.resolveLifecycleMeeting(
+            explicit: nil,
+            currentDetected: detectedA,
+            captureContext: ctxANoStart,
+            detectedApp: chromeApp
+        ))
+        // URL-only detected browser call is enriched with Occurrence A's calendar hint.
+        let enriched = AppState.resolveLifecycleMeeting(
+            explicit: nil,
+            currentDetected: detectedURLOnly,
+            captureContext: ctxA,
+            detectedApp: chromeApp
+        )
+        XCTAssertEqual(enriched?.calendarIdentityKey, detectedA.calendarIdentityKey)
+    }
+
+    @MainActor
+    func testExplicitRetryTreatsAutomaticOriginAsUserInitiatedForAdmission() {
+        let converted = AppState.retryAdmissionOrigins(
+            recordingOriginOverride: .automatic,
+            startOrigin: .automatic
+        )
+        XCTAssertEqual(converted.recordingOriginOverride, .manual)
+        XCTAssertEqual(converted.startOrigin, .app)
+        XCTAssertFalse(AppState.shouldAbortAutomaticStartDueToSettings(
+            startOrigin: converted.startOrigin,
+            recordingOriginOverride: converted.recordingOriginOverride,
+            meetingRecordingEnabled: true,
+            meetingAutoStartEnabled: false,
+            hasPerEventAutoRecordAuthorization: false
+        ))
+        XCTAssertFalse(AppState.shouldAbortAutomaticStartDueToDismissal(
+            startOrigin: converted.startOrigin,
+            recordingOriginOverride: converted.recordingOriginOverride,
+            isDismissed: true
+        ))
+
+        let preserved = AppState.retryAdmissionOrigins(
+            recordingOriginOverride: .promptAccepted,
+            startOrigin: .quickStart
+        )
+        XCTAssertEqual(preserved.recordingOriginOverride, .promptAccepted)
+        XCTAssertEqual(preserved.startOrigin, .quickStart)
     }
 }
 

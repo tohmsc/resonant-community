@@ -126,7 +126,7 @@
 .mu-facts dt { font: 500 10.5px/1.2 var(--mono); letter-spacing: .05em; text-transform: uppercase; color: var(--ink-3); }
 .mu-facts dd { margin: 0; font-size: 12.5px; line-height: 1.45; color: var(--ink); text-wrap: pretty; }
 
-.mu-controls { padding-top: var(--s-4); box-shadow: 0 -1px 0 var(--line); }
+.mu-controls { scroll-margin-top: var(--s-6); padding-top: var(--s-4); box-shadow: 0 -1px 0 var(--line); }
 .mu-controls .di-opts { margin: 0; padding: 0; background: none; box-shadow: none; }
 .mu-note { margin: 0; font-size: 11.5px; line-height: 1.45; color: var(--ink-3); }
 
@@ -176,10 +176,84 @@
   font-size: 12.5px; line-height: 1.5; color: var(--ink-2); text-wrap: balance;
 }
 
+/* ── the Glass Circle, drawn at 3x from the app's own numbers ──────────── */
+.gc {
+  --gc-fill: rgb(24 22 20 / .7); --gc-ink: #fff; --gc-tick: rgb(255 255 255 / .94);
+  --gc-well: rgb(0 0 0 / .34); --gc-lip: rgb(0 0 0 / .5); --gc-well-rim: rgb(255 255 255 / .2);
+  --gc-edge: transparent; --gc-sheen: .12;
+  --gc-rim-a: .8; --gc-rim-b: .14; --gc-rim-c: .03; --gc-rim-d: .36;
+  display: block; width: 108px; height: 108px; overflow: visible; /* 36 units: the 34 pt circle plus 1 of air */
+  filter: drop-shadow(0 6px 12px rgb(0 0 0 / .2));
+}
+.gc[data-glass="clear-light"] {
+  --gc-fill: rgb(255 255 255 / .38); --gc-ink: #141312; --gc-tick: rgb(20 19 18 / .84);
+  --gc-well: rgb(0 0 0 / .055); --gc-lip: rgb(0 0 0 / .16); --gc-well-rim: rgb(255 255 255 / .85);
+  --gc-edge: rgb(0 0 0 / .1); --gc-sheen: .5;
+  --gc-rim-a: .88; --gc-rim-b: .18; --gc-rim-c: .04; --gc-rim-d: .52;
+  filter: drop-shadow(0 6px 12px rgb(0 0 0 / .1));
+}
+.gc[data-glass="clear-dark"] {
+  --gc-fill: rgb(24 22 20 / .4); --gc-well: rgb(0 0 0 / .24); --gc-lip: rgb(0 0 0 / .45); --gc-well-rim: rgb(255 255 255 / .28);
+  --gc-rim-a: .46; --gc-rim-b: .1; --gc-rim-c: .02; --gc-rim-d: .26;
+}
+.mu-scale { position: absolute; right: var(--s-3); bottom: var(--s-2); font: 400 11px/16px var(--sans); color: var(--ink-3); }
+.gc-glass { fill: var(--gc-fill); }
+.gc-edge { fill: none; stroke: var(--gc-edge); stroke-width: .4; }
+.gc-well { fill: var(--gc-well); }
+.gc-rim-a, .gc-rim-b, .gc-rim-c, .gc-rim-d, .gc-sheen { stop-color: #fff; }
+.gc-rim-a { stop-opacity: var(--gc-rim-a); }
+.gc-rim-b { stop-opacity: var(--gc-rim-b); }
+.gc-rim-c { stop-opacity: var(--gc-rim-c); }
+.gc-rim-d { stop-opacity: var(--gc-rim-d); }
+.gc-sheen { stop-opacity: var(--gc-sheen); }
+.gc-lip-top { stop-color: var(--gc-lip); }
+.gc-well-rim { stop-color: var(--gc-well-rim); }
+
+/* transitions, not keyframes: states can be clicked through faster than they settle */
+.gc-ring { --gc-tip: rgb(238 106 58); transition: opacity .2s ease-out, scale .22s cubic-bezier(.2, 0, 0, 1); }
+.gc-tick { fill: var(--gc-tick); }
+.gc-tip { opacity: 0; transition: opacity .2s ease-out; }
+.gc-tip-stop { stop-color: var(--gc-tip); }
+.gc-latch {
+  fill: none; stroke: var(--gc-ink); stroke-opacity: .22; opacity: 0; stroke-width: 1; stroke-dasharray: 1 1; stroke-dashoffset: 1;
+  transition: stroke-dashoffset .32s cubic-bezier(.2, 0, 0, 1), opacity .12s ease-out;
+}
+.gc-mark { fill: var(--gc-ink); transition: opacity .18s ease-out, scale .22s cubic-bezier(.2, 0, 0, 1); }
+.gc-dot { opacity: .85; }
+.gc-dot:nth-child(1) { --k: 0; }
+.gc-dot:nth-child(2) { --k: 1; }
+.gc-dot:nth-child(3) { --k: 2; }
+.gc-dot:nth-child(4) { --k: 3; }
+.gc-dot:nth-child(5) { --k: 4; }
+.gc-dot:nth-child(6) { --k: 5; }
+.gc-core { fill: var(--gc-ink); scale: .565; transition: scale .22s cubic-bezier(.2, 0, 0, 1), fill .18s ease-out; }
+.gc[data-state="hands-free"] .gc-latch { stroke-dashoffset: 0; opacity: 1; }
+.gc[data-state="working"] .gc-ring { opacity: 0; scale: .5; }
+.gc[data-state="working"] .gc-dot { animation: gc-chase 1.2s linear infinite; animation-delay: calc((var(--k) - 6) * .2s); }
+.gc[data-state="meeting"] .gc-mark { opacity: 0; scale: .6; }
+.gc[data-state="meeting"] .gc-core { scale: 1; fill: rgb(255 69 58); }
+.gc[data-state="meeting"] .gc-tip { opacity: 1; }
+@keyframes gc-chase { 0% { opacity: 1; } 55%, 92% { opacity: .24; } 100% { opacity: 1; } }
+
+/* ── the shape choice, and the circle's own settings ───────────────────── */
+.mu-shape .set-seg-btn { display: inline-flex; align-items: center; gap: var(--s-2); padding: 0 10px; }
+.mu-shape-ico { flex: none; }
+.mu-shape .set-seg-btn:not([aria-pressed="true"]) .mu-shape-ico { opacity: .7; }
+.mu-circle-rows {
+  display: grid; grid-template-rows: 1fr;
+  transition: grid-template-rows .24s cubic-bezier(.2, 0, 0, 1), opacity .2s ease-out;
+  @starting-style { grid-template-rows: 0fr; opacity: 0; }
+}
+/* the clip that lets it open keeps 4px at the sides for focus rings */
+.mu-circle-rows > div { min-height: 0; overflow: hidden; margin: 0 -4px; padding: 0 4px; }
+.mu-circle-rows .set:first-child { box-shadow: inset 0 1px 0 var(--line); }
+
 /* ── motion off ────────────────────────────────────────────────────────── */
 @media (prefers-reduced-motion: reduce) {
   .mu-desk { animation-name: mu-fade; }
   .mu-placard { animation-name: mu-fade; }
+  .gc-ring, .gc-mark, .gc-core, .gc-latch, .mu-circle-rows { transition-property: opacity, fill; }
+  .gc[data-state="working"] .gc-dot { animation: none; opacity: calc(1 - var(--k) * .13); }
 }
 @keyframes mu-fade { from { opacity: 0; } to { opacity: 1; } }
 

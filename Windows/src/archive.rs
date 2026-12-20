@@ -76,7 +76,13 @@ impl ArchiveWriter {
         let orig_path = self.paths.meeting_original_archive_file(&meeting.id)?;
 
         let original_md = render_meeting_markdown(meeting, None, None);
-        ensure_immutable_original(&orig_path, &original_md)?;
+        let has_transcript = meeting
+            .transcript_md
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+        if meeting.active_jsonl_path.is_none() && has_transcript {
+            ensure_immutable_original(&orig_path, &original_md)?;
+        }
 
         let active_md = if let Some(ref refined) = meeting.refined_transcript_md {
             if !refined.trim().is_empty() {
@@ -357,10 +363,11 @@ pub fn render_meeting_markdown(
     };
     out.push_str(&format!("# {heading}\n\n"));
 
-    if let Some(ref summary) = m.summary {
-        if !summary.trim().is_empty() {
+    if let Some(summary) = crate::meetings::summary_gist::cleaned_non_empty(m.summary.as_deref()) {
+        let normalized = normalized_summary_markdown(&summary);
+        if !normalized.is_empty() {
             out.push_str("## Summary\n\n");
-            out.push_str(summary.trim());
+            out.push_str(&normalized);
             out.push_str("\n\n");
         }
     }
@@ -513,6 +520,21 @@ fn normalize_transcript_body(body: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+fn normalized_summary_markdown(summary: &str) -> String {
+    summary
+        .trim()
+        .lines()
+        .map(|line| {
+            if let Some(rest) = line.strip_prefix("## ") {
+                format!("### {rest}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn yaml_escape(s: &str) -> String {
@@ -746,5 +768,29 @@ mod tests {
         let md_without = fs::read_to_string(path_without).unwrap();
         assert!(md_without.contains("## Action Items"));
         assert!(md_without.contains("- [ ] Send summary — Alice"));
+    }
+
+    #[test]
+    fn active_provisional_write_defers_immutable_original_until_finalized() {
+        let tmp = TempDir::new().unwrap();
+        let writer = ArchiveWriter::new(AppPaths::from_root(tmp.path()));
+
+        let mut active = make_meeting("meet-live", "");
+        active.active_jsonl_path = Some("live".to_string());
+        active.transcript_md = None;
+        let provisional_paths = writer.write_meeting(&active).unwrap();
+        assert!(!provisional_paths.original_path.exists());
+
+        let mut errored_empty = make_meeting("meet-live", "");
+        errored_empty.active_jsonl_path = None;
+        errored_empty.transcript_md = Some("   ".to_string());
+        let empty_final_paths = writer.write_meeting(&errored_empty).unwrap();
+        assert!(!empty_final_paths.original_path.exists());
+
+        let finalized = make_meeting("meet-live", "**Alice** (0:05)\nFinal transcript words.");
+        let final_paths = writer.write_meeting(&finalized).unwrap();
+        assert!(final_paths.original_path.exists());
+        let orig = fs::read_to_string(&final_paths.original_path).unwrap();
+        assert!(orig.contains("Final transcript words."));
     }
 }

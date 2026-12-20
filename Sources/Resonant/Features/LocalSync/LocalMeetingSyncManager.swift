@@ -1883,10 +1883,30 @@ final class LocalMeetingSyncManager {
     func syncEnabledState() {
         guard !isStoppedForClear else { return }
         if settingsManager.localPhoneSyncEnabled {
-            start()
+            startIfPairedOrPending()
         } else {
             stop()
         }
+    }
+
+    /// Launch / background sync startup: starts the AWDL/Bonjour listener when
+    /// paired devices exist or a pairing session is active; otherwise still runs
+    /// stranded tombstone cleanup and offline remote transcription scans without
+    /// advertising Bonjour over the network.
+    func startIfPairedOrPending() {
+        guard settingsManager.localPhoneSyncEnabled, !isStoppedForClear else { return }
+        pairedPeers = identityStore.pairedPeers()
+        guard !pairedPeers.isEmpty || activePairing != nil else {
+            let adapter = makeStorageAdapter { [weak self] meetingID in
+                self?.enqueueRemoteTranscription(meetingID: meetingID)
+            }
+            Task { @MainActor [weak self] in
+                _ = try? await adapter.reconcileStrandedTombstonedMeetings()
+                self?.scanPendingMobileTranscriptions()
+            }
+            return
+        }
+        start()
     }
 
     func finishWorkspaceClear() {
@@ -2115,7 +2135,11 @@ final class LocalMeetingSyncManager {
             if self.activePairing?.expiresAt == payload.expiresAt {
                 self.activePairing = nil
                 self.server?.cancelPairingSession()
-                self.notifyStateChanged()
+                if self.pairedPeers.isEmpty {
+                    self.stop()
+                } else {
+                    self.notifyStateChanged()
+                }
             }
         }
 
@@ -2128,7 +2152,11 @@ final class LocalMeetingSyncManager {
         pairingExpiryTask = nil
         server?.cancelPairingSession()
         activePairing = nil
-        notifyStateChanged()
+        if pairedPeers.isEmpty {
+            stop()
+        } else {
+            notifyStateChanged()
+        }
     }
 
     func unpairDevice(deviceID: String) {
@@ -2138,7 +2166,11 @@ final class LocalMeetingSyncManager {
             server?.disconnectPeer(deviceID: deviceID)
             pairedPeers = identityStore.pairedPeers()
             lastError = nil
-            notifyStateChanged()
+            if pairedPeers.isEmpty && activePairing == nil {
+                stop()
+            } else {
+                notifyStateChanged()
+            }
         } catch {
             lastError = error.localizedDescription
             notifyStateChanged()
@@ -2170,7 +2202,11 @@ final class LocalMeetingSyncManager {
                 }
             }
             lastError = nil
-            notifyStateChanged()
+            if pairedPeers.isEmpty && activePairing == nil {
+                stop()
+            } else {
+                notifyStateChanged()
+            }
         } catch {
             lastError = error.localizedDescription
             notifyStateChanged()
@@ -2218,10 +2254,13 @@ final class LocalMeetingSyncManager {
     }
 
     private func scanPendingMobileTranscriptions() {
-        let meetings = dataStore.fetch(FetchDescriptor<MeetingEntry>())
-        for meeting in meetings where meeting.needsRemoteTranscription == true
-            && meeting.syncDeletedAt == nil
-            && !tombstoneStore.hasWinningMeetingTombstone(
+        let descriptor = FetchDescriptor<MeetingEntry>(
+            predicate: #Predicate<MeetingEntry> {
+                $0.needsRemoteTranscription == true && $0.syncDeletedAt == nil
+            }
+        )
+        let meetings = dataStore.fetch(descriptor)
+        for meeting in meetings where !tombstoneStore.hasWinningMeetingTombstone(
                 for: meeting.id,
                 overRowUpdatedAt: meeting.syncUpdatedAt ?? meeting.endedAt ?? meeting.startedAt,
                 rowDeletedAt: meeting.syncDeletedAt,

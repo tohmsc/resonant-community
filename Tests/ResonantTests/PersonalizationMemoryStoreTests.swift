@@ -1,3 +1,6 @@
+import Foundation
+import os
+import SwiftData
 import XCTest
 @testable import Resonant
 
@@ -965,5 +968,388 @@ final class PersonalizationMemoryStoreTests: XCTestCase {
         XCTAssertEqual(snapshot.entities.count, 81)
         XCTAssertTrue(snapshot.entities.contains { $0.id == targetID && $0.isSuppressed })
         XCTAssertEqual(snapshot.entityConsumers.suppressed, 1)
+    }
+
+    func testResetPersonalizationWaitsForReplacedInFlightDebouncedSaveAndDoesNotResurrectRecords() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Resonant-PersonalizationReset-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer {
+            do {
+                try FileManager.default.removeItem(at: tempDir)
+            } catch {}
+        }
+
+        let storeURL = tempDir.appendingPathComponent("Resonant.store")
+        let dataStore = DataStore(storeURLOverride: storeURL)
+        await dataStore.setup()
+        XCTAssertTrue(dataStore.isReady)
+
+        let memoryStore = PersonalizationMemoryStore()
+        await memoryStore.setupAsync(store: dataStore)
+
+        let context = CorrectionObservationContext(
+            appName: "Slack",
+            bundleId: "com.tinyspeck.slackmacgap",
+            windowTitle: "Alex - Slack",
+            browserURL: nil,
+            contextPacket: nil
+        )
+
+        let firstSaveGate = PersonalizationSaveHookGate()
+        dataStore.preSaveHookForTesting = { operation in
+            if operation == "background_write_save" {
+                try firstSaveGate.enterAndWait()
+            }
+        }
+        defer {
+            firstSaveGate.resume(error: nil)
+            dataStore.preSaveHookForTesting = nil
+        }
+
+        await memoryStore.recordCorrection(
+            spoken: "first term",
+            written: "FirstTerm",
+            spokenIsRealWord: false,
+            context: context,
+            capabilities: .correctionDerivedMutations
+        )
+        await firstSaveGate.waitUntilEntered()
+        dataStore.preSaveHookForTesting = nil
+
+        // Replace the debounced save task while the first detached SwiftData write is blocked.
+        await memoryStore.recordCorrection(
+            spoken: "second term",
+            written: "SecondTerm",
+            spokenIsRealWord: false,
+            context: context,
+            capabilities: .correctionDerivedMutations
+        )
+
+        let resetCompleted = OSAllocatedUnfairLock(initialState: false)
+        let resetTask = Task { @MainActor in
+            let ok = await memoryStore.clearPersonalizationMemoryConfirmingPersistence()
+            resetCompleted.withLock { $0 = true }
+            return ok
+        }
+
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertFalse(resetCompleted.withLock { $0 })
+
+        firstSaveGate.resume(error: nil)
+        let resetOK = await resetTask.value
+        XCTAssertTrue(resetOK)
+        let afterReset = await memoryStore.controlsSnapshot()
+        XCTAssertTrue(afterReset.entities.isEmpty)
+
+        let reloaded = PersonalizationMemoryStore()
+        await reloaded.setupAsync(store: dataStore)
+        let reloadedSnapshot = await reloaded.controlsSnapshot()
+        XCTAssertTrue(reloadedSnapshot.entities.isEmpty)
+        let persistedEntityIDs = await dataStore.fetchMappedInBackground(
+            FetchDescriptor<LearnedContextEntity>()
+        ) { $0.id }
+        XCTAssertEqual(persistedEntityIDs.count, 0)
+    }
+
+    func testImmediateSaveAndSuppressionSerializeWithoutDuplicatingOrReversingSuppression() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Resonant-PersonalizationSuppressRace-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer {
+            do {
+                try FileManager.default.removeItem(at: tempDir)
+            } catch {}
+        }
+
+        let storeURL = tempDir.appendingPathComponent("Resonant.store")
+        let dataStore = DataStore(storeURLOverride: storeURL)
+        await dataStore.setup()
+        XCTAssertTrue(dataStore.isReady)
+
+        let memoryStore = PersonalizationMemoryStore()
+        await memoryStore.setupAsync(store: dataStore)
+
+        let context = CorrectionObservationContext(
+            appName: "Slack",
+            bundleId: "com.tinyspeck.slackmacgap",
+            windowTitle: "Alex - Slack",
+            browserURL: nil,
+            contextPacket: nil
+        )
+
+        await memoryStore.recordCorrection(
+            spoken: "acme corp",
+            written: "AcmeCorp",
+            spokenIsRealWord: false,
+            context: context,
+            capabilities: .correctionDerivedMutations
+        )
+        let initialSnapshot = await memoryStore.controlsSnapshot()
+        let entityID = try XCTUnwrap(
+            initialSnapshot.entities.first { $0.value == "AcmeCorp" }?.id
+        )
+
+        let firstSaveGate = PersonalizationSaveHookGate()
+        dataStore.preSaveHookForTesting = { operation in
+            if operation == "background_write_save" {
+                try firstSaveGate.enterAndWait()
+            }
+        }
+        defer {
+            firstSaveGate.resume(error: nil)
+            dataStore.preSaveHookForTesting = nil
+        }
+
+        let firstSaveTask = Task { @MainActor in
+            await memoryStore.saveChanges()
+        }
+        await firstSaveGate.waitUntilEntered()
+        dataStore.preSaveHookForTesting = nil
+
+        let suppressCompleted = OSAllocatedUnfairLock(initialState: false)
+        let suppressTask = Task { @MainActor in
+            await memoryStore.setEntitySuppressed(id: entityID, isSuppressed: true)
+            suppressCompleted.withLock { $0 = true }
+        }
+
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertFalse(suppressCompleted.withLock { $0 })
+
+        firstSaveGate.resume(error: nil)
+        await firstSaveTask.value
+        await suppressTask.value
+
+        let rows = await dataStore.fetchMappedInBackground(
+            FetchDescriptor<LearnedContextEntity>()
+        ) { ($0.id, $0.isSuppressed) }
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows.first?.0, entityID)
+        XCTAssertEqual(rows.first?.1, true)
+
+        let reloaded = PersonalizationMemoryStore()
+        await reloaded.setupAsync(store: dataStore)
+        let reloadedSnapshot = await reloaded.controlsSnapshot()
+        XCTAssertEqual(reloadedSnapshot.entities.count, 1)
+        XCTAssertEqual(reloadedSnapshot.entities.first?.id, entityID)
+        XCTAssertEqual(reloadedSnapshot.entities.first?.isSuppressed, true)
+    }
+
+    func testFormatPreferenceUndoPreservesConcurrentReinforcementAcrossSucceedingAndFailingWrites() async throws {
+        struct InjectedPersonalizationSaveError: Error {}
+
+        func makeSeededFormatStore(name: String) async throws -> (URL, Resonant.DataStore, PersonalizationMemoryStore, CorrectionObservationContext, UUID) {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("Resonant-\(name)-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            let storeURL = tempDir.appendingPathComponent("Resonant.store")
+            let dataStore = DataStore(storeURLOverride: storeURL)
+            await dataStore.setup()
+            XCTAssertTrue(dataStore.isReady)
+
+            let memoryStore = PersonalizationMemoryStore()
+            await memoryStore.setupAsync(store: dataStore)
+            let surface = SurfaceClassifier.classify(
+                appName: "Chrome",
+                bundleId: "com.google.chrome",
+                windowTitle: "Notes",
+                browserURL: "https://example.com/page"
+            )
+            let context = CorrectionObservationContext(
+                appName: surface.appName,
+                bundleId: surface.bundleId,
+                windowTitle: surface.windowTitle,
+                browserURL: surface.browserURL,
+                contextPacket: nil
+            )
+            memoryStore.recordFormatCorrections(
+                pasted: "the resonant team met",
+                edited: "the Resonant team met",
+                context: context,
+                capabilities: .correctionDerivedMutations
+            )
+            memoryStore.recordFormatCorrections(
+                pasted: "our resonant work shipped",
+                edited: "our Resonant work shipped",
+                context: context,
+                capabilities: .correctionDerivedMutations
+            )
+            await memoryStore.saveChanges()
+            let pref = try XCTUnwrap(
+                memoryStore.formatPreferencesByKey.values.first { $0.preferredValue == "Resonant" }
+            )
+            XCTAssertEqual(pref.positiveCount, 2)
+            XCTAssertFalse(pref.isSuppressed)
+            return (tempDir, dataStore, memoryStore, context, pref.id)
+        }
+
+        // Case 1: Blocked Undo write succeeds while concurrent reinforcement mutates positiveCount.
+        let (dir1, store1, mem1, ctx1, id1) = try await makeSeededFormatStore(name: "FormatUndoRace-Success")
+        defer {
+            do {
+                try FileManager.default.removeItem(at: dir1)
+            } catch {}
+        }
+        let gate1 = PersonalizationSaveHookGate()
+        store1.preSaveHookForTesting = { operation in
+            if operation == "background_write_save" {
+                try gate1.enterAndWait()
+            }
+        }
+        defer {
+            gate1.resume(error: nil)
+            store1.preSaveHookForTesting = nil
+        }
+
+        let undoTask1 = Task { @MainActor in
+            await mem1.suppressFormatPreferenceConfirmingPersistence(id: id1)
+        }
+        await gate1.waitUntilEntered()
+        store1.preSaveHookForTesting = nil
+
+        mem1.recordFormatCorrections(
+            pasted: "another resonant release landed",
+            edited: "another Resonant release landed",
+            context: ctx1,
+            capabilities: .correctionDerivedMutations
+        )
+        gate1.resume(error: nil)
+
+        let undoOK1 = await undoTask1.value
+        XCTAssertTrue(undoOK1)
+        let mid1 = try XCTUnwrap(mem1.formatPreferencesByKey.values.first { $0.id == id1 })
+        XCTAssertEqual(mid1.positiveCount, 3)
+        XCTAssertTrue(mid1.isSuppressed)
+        XCTAssertTrue(mem1.dirtyFormatPreferenceIDs.contains(id1))
+
+        await mem1.saveChanges()
+        let reloaded1 = PersonalizationMemoryStore()
+        await reloaded1.setupAsync(store: store1)
+        let persisted1 = try XCTUnwrap(
+            reloaded1.formatPreferencesByKey.values.first { $0.id == id1 }
+        )
+        XCTAssertEqual(persisted1.positiveCount, 3)
+        XCTAssertTrue(persisted1.isSuppressed)
+
+        // Case 2: Blocked Undo write fails while concurrent reinforcement mutates positiveCount.
+        let (dir2, store2, mem2, ctx2, id2) = try await makeSeededFormatStore(name: "FormatUndoRace-Fail")
+        defer {
+            do {
+                try FileManager.default.removeItem(at: dir2)
+            } catch {}
+        }
+        let gate2 = PersonalizationSaveHookGate()
+        store2.preSaveHookForTesting = { operation in
+            if operation == "background_write_save" {
+                try gate2.enterAndWait()
+            }
+        }
+        defer {
+            gate2.resume(error: nil)
+            store2.preSaveHookForTesting = nil
+        }
+
+        let undoTask2 = Task { @MainActor in
+            await mem2.suppressFormatPreferenceConfirmingPersistence(id: id2)
+        }
+        await gate2.waitUntilEntered()
+        store2.preSaveHookForTesting = nil
+
+        mem2.recordFormatCorrections(
+            pasted: "another resonant release landed",
+            edited: "another Resonant release landed",
+            context: ctx2,
+            capabilities: .correctionDerivedMutations
+        )
+        gate2.resume(error: InjectedPersonalizationSaveError())
+
+        let undoOK2 = await undoTask2.value
+        XCTAssertFalse(undoOK2)
+        let afterFailConcurrent = try XCTUnwrap(
+            mem2.formatPreferencesByKey.values.first { $0.id == id2 }
+        )
+        XCTAssertEqual(afterFailConcurrent.positiveCount, 3)
+        XCTAssertTrue(mem2.dirtyFormatPreferenceIDs.contains(id2))
+
+        // Case 3: Blocked Undo write fails with no concurrent mutation -> rolls back cleanly.
+        let (dir3, store3, mem3, _, id3) = try await makeSeededFormatStore(name: "FormatUndoRollback-Fail")
+        defer {
+            do {
+                try FileManager.default.removeItem(at: dir3)
+            } catch {}
+        }
+        let gate3 = PersonalizationSaveHookGate()
+        store3.preSaveHookForTesting = { operation in
+            if operation == "background_write_save" {
+                try gate3.enterAndWait()
+            }
+        }
+        defer {
+            gate3.resume(error: nil)
+            store3.preSaveHookForTesting = nil
+        }
+
+        let undoTask3 = Task { @MainActor in
+            await mem3.suppressFormatPreferenceConfirmingPersistence(id: id3)
+        }
+        await gate3.waitUntilEntered()
+        gate3.resume(error: InjectedPersonalizationSaveError())
+
+        let undoOK3 = await undoTask3.value
+        XCTAssertFalse(undoOK3)
+        let rolledBack = try XCTUnwrap(mem3.formatPreferencesByKey.values.first { $0.id == id3 })
+        XCTAssertEqual(rolledBack.positiveCount, 2)
+        XCTAssertFalse(rolledBack.isSuppressed)
+        XCTAssertFalse(mem3.dirtyFormatPreferenceIDs.contains(id3))
+    }
+}
+
+private final class PersonalizationSaveHookGate: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var entered = false
+    private var released = false
+    private var injectedError: Error?
+    private var enterWaiter: CheckedContinuation<Void, Never>?
+
+    func enterAndWait() throws {
+        let waiter: CheckedContinuation<Void, Never>?
+        condition.lock()
+        entered = true
+        waiter = enterWaiter
+        enterWaiter = nil
+        condition.unlock()
+
+        waiter?.resume()
+
+        condition.lock()
+        while !released {
+            condition.wait()
+        }
+        let error = injectedError
+        condition.unlock()
+        if let error {
+            throw error
+        }
+    }
+
+    func waitUntilEntered() async {
+        await withCheckedContinuation { continuation in
+            condition.lock()
+            if entered {
+                condition.unlock()
+                continuation.resume()
+            } else {
+                enterWaiter = continuation
+                condition.unlock()
+            }
+        }
+    }
+
+    func resume(error: Error? = nil) {
+        condition.lock()
+        injectedError = error
+        released = true
+        condition.broadcast()
+        condition.unlock()
     }
 }

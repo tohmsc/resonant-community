@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { call, onPush, type FullSettings } from "./bridge";
+import { onPush, type FullSettings } from "./bridge";
 import { keyName, keySpec } from "./components/Keys";
 import { isWindowsPlatform } from "./platform";
 
@@ -83,32 +83,51 @@ export function hotkeyInfo(s: Pick<FullSettings, "hotkeyTrigger" | "hotkeyTrigge
   };
 }
 
+import { fetchFullSettings, invalidateFullSettingsCache, settingsCacheAgeMs } from "./settingsCache";
+
 let cached: HotkeyInfo | null = null;
+let cachedTransport: unknown = undefined;
+
+function currentHotkeyTransport(): unknown {
+  return typeof window !== "undefined" ? window.webkit?.messageHandlers?.resonant ?? null : null;
+}
 
 /** Live hotkey info; refreshes when Settings changes. */
 export function useHotkeyInfo(): HotkeyInfo {
-  const [info, setInfo] = useState<HotkeyInfo>(() => cached ?? hotkeyInfo(null));
+  const [info, setInfo] = useState<HotkeyInfo>(() =>
+    currentHotkeyTransport() === cachedTransport && cached ? cached : hotkeyInfo(null),
+  );
   useEffect(() => {
     let live = true;
-    const load = () =>
-      call("settings.full")
+    const t = currentHotkeyTransport();
+    if (t !== cachedTransport) {
+      cachedTransport = t;
+      cached = null;
+    }
+    const load = (force = false) =>
+      fetchFullSettings({ force })
         .then((s) => {
+          cachedTransport = currentHotkeyTransport();
           cached = hotkeyInfo(s);
           if (live) setInfo(cached);
         })
         .catch(() => undefined);
-    void load();
+    void load(false);
     const off = onPush((e) => {
-      if (e.name === "nav.open" || e.name === "onboarding.changed") void load();
+      if (e.name === "nav.open" || e.name === "onboarding.changed") void load(true);
     });
-    const onFocus = () => void load();
+    const onSettingsChanged = () => void load(true);
+    const onFocus = () => {
+      if (settingsCacheAgeMs() < 30_000) return;
+      void load(true);
+    };
     addEventListener("focus", onFocus);
-    addEventListener("resonant:settings-changed", onFocus);
+    addEventListener("resonant:settings-changed", onSettingsChanged);
     return () => {
       live = false;
       off();
       removeEventListener("focus", onFocus);
-      removeEventListener("resonant:settings-changed", onFocus);
+      removeEventListener("resonant:settings-changed", onSettingsChanged);
     };
   }, []);
   return info;
@@ -116,5 +135,6 @@ export function useHotkeyInfo(): HotkeyInfo {
 
 /** Tell live readers (status tooltip, Commands copy) that settings changed. */
 export function announceSettingsChanged() {
+  invalidateFullSettingsCache();
   dispatchEvent(new Event("resonant:settings-changed"));
 }

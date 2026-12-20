@@ -83,20 +83,39 @@ private final class SortformerDiarizerBackend: MeetingSpeakerDiarizerBackend, @u
         var overlaps: [Int: Float] = [:]
 
         for (speakerIndex, speaker) in timeline.speakers {
-            var overlap: Float = 0
-            for seg in speaker.finalizedSegments + speaker.tentativeSegments {
-                let overlapStart = max(seg.startTime, startTime)
-                let overlapEnd = min(seg.endTime, endTime)
-                if overlapEnd > overlapStart {
-                    overlap += overlapEnd - overlapStart
-                }
-            }
+            let finalizedOverlap = Self.overlapDuration(
+                segments: speaker.finalizedSegments,
+                from: startTime,
+                to: endTime
+            )
+            let tentativeOverlap = Self.overlapDuration(
+                segments: speaker.tentativeSegments,
+                from: startTime,
+                to: endTime
+            )
+            let overlap = finalizedOverlap + tentativeOverlap
             if overlap > 0 {
                 overlaps[speakerIndex] = overlap
             }
         }
 
         return overlaps
+    }
+
+    private static func overlapDuration(
+        segments: [DiarizerSegment],
+        from startTime: Float,
+        to endTime: Float
+    ) -> Float {
+        var total: Float = 0
+        for seg in segments {
+            let overlapStart = max(seg.startTime, startTime)
+            let overlapEnd = min(seg.endTime, endTime)
+            if overlapEnd > overlapStart {
+                total += overlapEnd - overlapStart
+            }
+        }
+        return total
     }
 
     func timelineCounts() -> (speakers: Int, finalizedSegments: Int, tentativeSegments: Int) {

@@ -27,6 +27,10 @@ import { reorderIds } from "../sidebarOrder";
 import { MenuSpecButton, type MenuEntry, type MenuSpec } from "./ContextMenu";
 import { COMMANDS_HIDDEN } from "../screens/Settings";
 import { Icons } from "./Icons";
+import { COMPANY_MIME, FOLDER_MIME, ITEM_MIME } from "./dragMime";
+import { clearMeetingEditDraft } from "../meetingEditDrafts";
+import { SidebarSection } from "./SidebarSection";
+import { FolderEmojiButton, FolderGlyph, normalizeFolderEmoji, supportsProjectEmoji } from "./FolderEmoji";
 import { byPlatform, fileManagerName, isWindowsPlatform, modShortcut } from "../platform";
 import {
   canonicalCompanyId,
@@ -52,9 +56,8 @@ import {
 // memos and dictations. Swift owns the data (OrganizationStore + MeetingFolderStore);
 // these helpers issue org.* RPC calls.
 
-export const ITEM_MIME = "application/x-resonant-item";
-export const FOLDER_MIME = "application/x-resonant-folder";
-export const COMPANY_MIME = "application/x-resonant-company";
+export { COMPANY_MIME, FOLDER_MIME, ITEM_MIME };
+export { computeScrollFadeFlags, SidebarSection } from "./SidebarSection";
 
 export async function acceptSuggestion(item: FeedItem, s: Suggestion) {
   if (s.kind === "folder" && s.folderID) await call("org.addToFolder", { itemId: item.id, folderId: s.folderID });
@@ -152,6 +155,7 @@ export function buildItemMenuSpec(item: FeedItem, folders: FolderSummary[], acti
   const isMemo = item.kind === "memo";
   const isDictation = item.kind === "dictation";
   const suggestion = isMeeting && !current ? item.suggestions?.[0] : undefined;
+  const suggestedEmoji = suggestion?.folderID ? folders.find((f) => f.id === suggestion.folderID)?.emoji : null;
   const entries: MenuEntry[] = [];
 
   if (isMeeting) {
@@ -159,7 +163,7 @@ export function buildItemMenuSpec(item: FeedItem, folders: FolderSummary[], acti
       entries.push({
         type: "item",
         label: suggestion.kind === "newFolder" ? `New project “${suggestion.name}”` : `Add to ${suggestion.name}`,
-        icon: <Icons.folder />,
+        icon: <FolderGlyph emoji={suggestedEmoji} />,
         hint: "Suggested",
         onSelect: () => { void acceptSuggestion(item, suggestion); },
       });
@@ -202,14 +206,14 @@ export function buildItemMenuSpec(item: FeedItem, folders: FolderSummary[], acti
       entries.push({ type: "separator" });
     }
 
-    const projectOptions = folders.map((f) => ({ value: f.id, label: f.name }));
+    const projectOptions = folders.map((f) => ({ value: f.id, label: f.name, icon: <FolderGlyph emoji={f.emoji} /> }));
     const moveEntries: MenuEntry[] = [
       ...(suggestion
         ? [
             {
               type: "item" as const,
               label: suggestion.kind === "newFolder" ? `New project “${suggestion.name}”` : suggestion.name,
-              icon: <Icons.folder />,
+              icon: <FolderGlyph emoji={suggestedEmoji} />,
               hint: "Suggested",
               onSelect: () => { void acceptSuggestion(item, suggestion); },
             },
@@ -506,6 +510,7 @@ export function FolderNameDialog({
   onOpenChange,
   title,
   initial = "",
+  initialEmoji = null,
   submitLabel,
   onSubmit,
 }: {
@@ -513,20 +518,24 @@ export function FolderNameDialog({
   onOpenChange: (o: boolean) => void;
   title: string;
   initial?: string;
+  initialEmoji?: string | null;
   submitLabel: string;
-  onSubmit: (name: string) => Promise<unknown>;
+  onSubmit: (name: string, emoji: string | null) => Promise<unknown>;
 }) {
   const [name, setName] = useState(initial);
+  const [emoji, setEmoji] = useState<string | null>(initialEmoji);
+  const nameRef = useRef<HTMLInputElement>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     if (open) {
       setName(initial);
+      setEmoji(normalizeFolderEmoji(initialEmoji));
       setError(null);
     }
-  }, [open, initial]);
+  }, [open, initial, initialEmoji]);
   const submit = async () => {
     try {
-      await onSubmit(name);
+      await onSubmit(name, emoji);
       onOpenChange(false);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -539,17 +548,30 @@ export function FolderNameDialog({
         <Dialog.Popup className="mini-dialog">
           <Dialog.Title className="h2 sm">{title}</Dialog.Title>
           <form onSubmit={(e) => { e.preventDefault(); void submit(); }}>
-            <label className="field">
-              <span className="field-l">Name</span>
-              <input
-                autoFocus
-                value={name}
-                onChange={(e) => { setName(e.target.value); setError(null); }}
-                placeholder="Sales Calls, Hiring, 1:1s…"
-                aria-invalid={!!error}
-                aria-describedby={error ? "folder-err" : undefined}
-              />
-            </label>
+            <div className="field">
+              <label className="field-l" htmlFor="folder-name">Name</label>
+              <div className="fe-name-row">
+                {supportsProjectEmoji() && (
+                  <FolderEmojiButton
+                    value={emoji}
+                    onChange={setEmoji}
+                    label="Choose project emoji"
+                    tip="Choose emoji"
+                    finalFocus={nameRef}
+                  />
+                )}
+                <input
+                  ref={nameRef}
+                  id="folder-name"
+                  autoFocus
+                  value={name}
+                  onChange={(e) => { setName(e.target.value); setError(null); }}
+                  placeholder="Sales Calls, Hiring, 1:1s…"
+                  aria-invalid={!!error}
+                  aria-describedby={error ? "folder-err" : undefined}
+                />
+              </div>
+            </div>
             {error && <p className="field-err" id="folder-err">{error}</p>}
             <div className="dlg-a">
               <Dialog.Close className="btn g">Cancel</Dialog.Close>
@@ -1340,7 +1362,7 @@ export function MeetingOrganizePopover({ item, folders, companies, allTags, note
                     <button key={f.id} type="button" className={"org-pill" + (on ? " on" : "") + (sugg ? " sugg" : "")} aria-pressed={on}
                       title={sugg ? dest.suggestion!.reason : on ? `Remove from ${f.name}` : undefined}
                       onClick={() => void pickFolder(f)}>
-                      {on ? <Icons.check /> : <Icons.folder />}
+                      {on ? <Icons.check /> : <FolderGlyph emoji={f.emoji} />}
                       <span className="org-pill-n">{f.name}</span>
                       {sugg && <small className="org-pill-tag">Suggested</small>}
                     </button>
@@ -1453,134 +1475,6 @@ export function CompanyMark({
   );
 }
 
-/** Computes overflow edge flags for a scrollable sidebar section body. */
-export function computeScrollFadeFlags(el: Pick<HTMLElement, "scrollTop" | "scrollHeight" | "clientHeight">) {
-  return {
-    moreAbove: el.scrollTop > 2,
-    moreBelow: el.scrollTop + el.clientHeight < el.scrollHeight - 2,
-  };
-}
-
-/** Collapsible Finder-style sidebar section capped at 8 rows with inner scroll & fade masks. */
-export function SidebarSection({
-  id,
-  title,
-  collapsed,
-  onToggleCollapse,
-  totalCount,
-  plusAction,
-  ariaLabel,
-  activeKey,
-  itemCount,
-  className,
-  sectionDragProps,
-  children,
-}: {
-  id: string;
-  title: string;
-  collapsed: boolean;
-  onToggleCollapse: () => void;
-  totalCount?: number;
-  plusAction?: ReactNode;
-  ariaLabel: string;
-  activeKey?: string;
-  itemCount: number;
-  className?: string;
-  sectionDragProps?: React.HTMLAttributes<HTMLElement>;
-  children: ReactNode;
-}) {
-  const bodyId = `nav-sec-${id}`;
-  const bodyRef = useRef<HTMLElement>(null);
-  const [fade, setFade] = useState({ moreAbove: false, moreBelow: false });
-
-  const syncFade = () => {
-    const el = bodyRef.current;
-    if (!el) return;
-    const next = computeScrollFadeFlags(el);
-    setFade((prev) =>
-      prev.moreAbove === next.moreAbove && prev.moreBelow === next.moreBelow ? prev : next
-    );
-  };
-
-  useEffect(() => {
-    syncFade();
-    const el = bodyRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => syncFade());
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [collapsed, itemCount]);
-
-  useEffect(() => {
-    if (collapsed || !activeKey || !bodyRef.current) return;
-    const active = bodyRef.current.querySelector<HTMLElement>("[aria-current='page']");
-    if (active && typeof active.scrollIntoView === "function") {
-      active.scrollIntoView({ block: "nearest", behavior: "smooth" });
-    }
-  }, [collapsed, activeKey]);
-
-  return (
-    <section
-      className={"nav-sec" + (className ? ` ${className}` : "")}
-      data-ctx="sidebar-section"
-      data-ctx-id={id}
-      data-collapsed={collapsed ? "" : undefined}
-      {...sectionDragProps}
-    >
-      <div className="nav-sec-h">
-        <button
-          type="button"
-          className="nav-sec-toggle"
-          aria-expanded={!collapsed}
-          aria-controls={bodyId}
-          onClick={onToggleCollapse}
-        >
-          <span className="eyebrow">{title}</span>
-        </button>
-        {totalCount != null && <span className="nav-sec-c">{totalCount}</span>}
-        <span className="nav-sec-tools">
-          {plusAction}
-          <button
-            type="button"
-            className="nav-sec-chev"
-            tabIndex={-1}
-            aria-label={collapsed ? `Expand ${title}` : `Collapse ${title}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleCollapse();
-            }}
-          >
-            <Icons.chevDown />
-          </button>
-        </span>
-      </div>
-      <div className="nav-sec-wrap" data-collapsed={collapsed ? "" : undefined}>
-        <div className="nav-sec-inner" inert={collapsed ? true : undefined}>
-          <nav
-            className="nav nav-sec-body"
-            id={bodyId}
-            ref={bodyRef}
-            aria-label={ariaLabel}
-            data-more-above={fade.moreAbove ? "" : undefined}
-            data-more-below={fade.moreBelow ? "" : undefined}
-            onScroll={syncFade}
-            onDragOver={(e) => {
-              const el = bodyRef.current;
-              const types = Array.from(e.dataTransfer?.types ?? []);
-              if (!el || (!types.includes(ITEM_MIME) && !types.includes(COMPANY_MIME))) return;
-              const rect = el.getBoundingClientRect();
-              if (e.clientY - rect.top < 24) el.scrollTop -= 12;
-              else if (rect.bottom - e.clientY < 24) el.scrollTop += 12;
-            }}
-          >
-            {children}
-          </nav>
-        </div>
-      </div>
-    </section>
-  );
-}
-
 /** Shared Project row menu spec (right-click and sidebar `⋯`). */
 export function buildProjectMenuSpec(
   folder: FolderSummary,
@@ -1594,7 +1488,7 @@ export function buildProjectMenuSpec(
   return {
     entries: [
       { type: "item", label: "Open", onSelect: () => opts.onOpen(folder) },
-      { type: "item", label: "Rename…", onSelect: () => opts.onRename(folder) },
+      { type: "item", label: "Edit Project…", onSelect: () => opts.onRename(folder) },
       ...(opts.onRules ? [{ type: "item" as const, label: "Filing Rules…", onSelect: () => opts.onRules!(folder) }] : []),
       { type: "separator" },
       { type: "item", label: "Delete Project…", danger: true, onSelect: () => opts.onDelete(folder) },
@@ -1714,6 +1608,39 @@ export function sidebarHiddenMenuEntries(
 }
 
 /** Sidebar library sections: Projects, Companies, People, Tags (drag-to-reorder & right-click via AppContextMenuHost). */
+function CompanyNavButton({ company: c, current, onOpen }: { company: CompanySummary; current: boolean; onOpen: () => void }) {
+  const domains = (c.domains?.length ? c.domains : [c.domain]).filter(Boolean).join(", ");
+  return (
+    <button title={`${domains || c.name} · ${c.people === 1 ? "1 person" : `${c.people} people`}`} aria-current={current ? "page" : undefined} onClick={onOpen}>
+      {c.domain ? <CompanyMark domain={c.domain} name={c.name} /> : <span className="nav-co letter" aria-hidden="true">{c.name.slice(0, 1).toUpperCase()}</span>}
+      <span className="nav-l">{c.name}</span>
+      <span className="c">{c.count}</span>
+    </button>
+  );
+}
+
+function matchesCompanyScope(company: CompanySummary, domain: string): boolean {
+  const target = domain.toLowerCase();
+  const cid = (company.id || company.domain).toLowerCase();
+  return (
+    target === cid ||
+    target === canonicalCompanyId(company).toLowerCase() ||
+    target === company.domain.toLowerCase() ||
+    Boolean(company.domains?.some((d) => d.toLowerCase() === target))
+  );
+}
+
+function activeCompanyFolder(
+  byFolderId: ReadonlyMap<string, CompanySummary[]>,
+  scope: Scope,
+): string | null {
+  if (scope.type !== "company") return null;
+  for (const [folderId, list] of byFolderId) {
+    if (list.some((c) => matchesCompanyScope(c, scope.domain))) return folderId;
+  }
+  return null;
+}
+
 export function SidebarLibrary({
   folders,
   projectMeetingCount,
@@ -1795,18 +1722,8 @@ export function SidebarLibrary({
   const toggleSection = onToggleSection ?? (() => undefined);
   const [internalCollapsedFolders, setInternalCollapsedFolders] = useState<Set<string>>(() => new Set());
   const effectiveCollapsedFolders = collapsedFolders ?? internalCollapsedFolders;
-  const toggleFolderExpand = (folderId: string) => {
-    if (onToggleFolderExpand) {
-      onToggleFolderExpand(folderId);
-    } else {
-      setInternalCollapsedFolders((prev) => {
-        const next = new Set(prev);
-        if (next.has(folderId)) next.delete(folderId);
-        else next.add(folderId);
-        return next;
-      });
-    }
-  };
+  const toggleFolderExpand = onToggleFolderExpand ?? ((id: string) =>
+    setInternalCollapsedFolders((prev) => new Set(prev.has(id) ? [...prev].filter((x) => x !== id) : [...prev, id])));
 
   const liveFolderIds = useMemo(() => new Set(folders.map((f) => f.id)), [folders]);
   const groupedCompanies = useMemo(
@@ -1814,6 +1731,10 @@ export function SidebarLibrary({
     [companies, rules, folders],
   );
   const ungroupedCompanies = groupedCompanies.ungrouped;
+  const activeCompanyFolderId = useMemo(
+    () => activeCompanyFolder(groupedCompanies.byFolderId, scope),
+    [groupedCompanies.byFolderId, scope],
+  );
   const foldersDraggable = folders.length > 1 && !pendingSortSections?.has("folders");
   const companiesCanReorder = ungroupedCompanies.length > 1 && !pendingSortSections?.has("companies");
   const companiesDraggable =
@@ -1880,18 +1801,7 @@ export function SidebarLibrary({
     return (isDragging ? " dragging" : "") + (isTarget ? ` drop-${reorderTarget.position}` : "");
   };
 
-  const activeScopeKey =
-    scope.type === "folder"
-      ? `folder:${scope.id}`
-      : scope.type === "unfiled"
-        ? "unfiled"
-        : scope.type === "company"
-          ? `company:${scope.domain}`
-          : scope.type === "person"
-            ? `person:${scope.key}`
-            : scope.type === "tag"
-              ? `tag:${scope.name}`
-              : undefined;
+  const activeScopeKey = JSON.stringify(scope);
 
   const projectPlusMenu = (
     <Menu.Root open={plusMenuOpen} onOpenChange={setPlusMenuOpen}>
@@ -1996,7 +1906,7 @@ export function SidebarLibrary({
         onToggleCollapse={() => toggleSection("projects")}
         totalCount={folders.length > 0 ? resolvedProjectMeetingCount : undefined}
         plusAction={projectPlusMenu}
-        activeKey={active && (scope.type === "folder" || scope.type === "unfiled") ? activeScopeKey : undefined}
+        activeKey={active && (scope.type === "folder" || scope.type === "unfiled" || Boolean(activeCompanyFolderId)) ? activeScopeKey : undefined}
         itemCount={folders.length + (unfiledCount > 0 ? 1 : 0)}
       >
         {folders.length === 0 && (
@@ -2043,6 +1953,7 @@ export function SidebarLibrary({
                 className={
                   "nav-folder" +
                   (nested.length > 0 ? " has-companies" : "") +
+                  (normalizeFolderEmoji(f.emoji) ? " has-emoji" : "") +
                   (nested.length > 0 && !isExpanded ? " companies-collapsed" : "") +
                   (dropTarget === f.id ? " drop" : "") +
                   reorderClass("folders", f.id)
@@ -2156,11 +2067,17 @@ export function SidebarLibrary({
                 }}
               >
                 <button
-                  aria-current={active && scope.type === "folder" && scope.id === f.id ? "page" : undefined}
+                  aria-current={
+                    active && scope.type === "folder" && scope.id === f.id
+                      ? "page"
+                      : active && !isExpanded && activeCompanyFolderId === f.id
+                        ? "true"
+                        : undefined
+                  }
                   onClick={() => setScope({ type: "folder", id: f.id })}
                 >
                   <span className="nav-folder-glyph" aria-hidden="true">
-                    <Icons.folder />
+                    <FolderGlyph emoji={f.emoji} />
                   </span>
                   <span className="nav-l" title={f.name}>{f.name}</span>
                   <span className="c">{f.count}</span>
@@ -2192,10 +2109,7 @@ export function SidebarLibrary({
                 <ul className="nav-sublist" data-folder-companies={f.id}>
                   {nested.map((c) => {
                     const cid = c.id || c.domain;
-                    const canonicalCid = canonicalCompanyId(c);
-                    const current =
-                      scope.type === "company" &&
-                      (scope.domain === cid || scope.domain === canonicalCid || scope.domain === c.domain || Boolean(c.domains?.includes(scope.domain)));
+                    const current = scope.type === "company" && matchesCompanyScope(c, scope.domain);
                     const canDragNested = !pendingSortSections?.has("companies");
                     return (
                       <li key={cid}>
@@ -2223,19 +2137,7 @@ export function SidebarLibrary({
                           }}
                           onDragEnd={clearDrag}
                         >
-                          <button
-                            title={`${(c.domains?.length ? c.domains : [c.domain]).filter(Boolean).join(", ") || c.name} · ${c.people === 1 ? "1 person" : `${c.people} people`}`}
-                            aria-current={active && current ? "page" : undefined}
-                            onClick={() => setScope({ type: "company", domain: cid })}
-                          >
-                            {c.domain ? (
-                              <CompanyMark domain={c.domain} name={c.name} />
-                            ) : (
-                              <span className="nav-co letter" aria-hidden="true">{c.name.slice(0, 1).toUpperCase()}</span>
-                            )}
-                            <span className="nav-l">{c.name}</span>
-                            <span className="c">{c.count}</span>
-                          </button>
+                          <CompanyNavButton company={c} current={active && current} onOpen={() => setScope({ type: "company", domain: cid })} />
                         </div>
                       </li>
                     );
@@ -2264,6 +2166,8 @@ export function SidebarLibrary({
         <SidebarSection
           id="companies"
           title="Companies"
+          variant="row"
+          icon={<Icons.company />}
           ariaLabel="Companies"
           collapsed={collapsed.has("companies")}
           onToggleCollapse={() => toggleSection("companies")}
@@ -2283,7 +2187,7 @@ export function SidebarLibrary({
               </button>
             ) : undefined
           }
-          activeKey={active && scope.type === "company" ? activeScopeKey : undefined}
+          activeKey={active && scope.type === "company" && !activeCompanyFolderId ? activeScopeKey : undefined}
           itemCount={ungroupedCompanies.length}
           className={unassignDropActive ? "drop-unassign" : undefined}
           sectionDragProps={{
@@ -2324,9 +2228,7 @@ export function SidebarLibrary({
           )}
           {ungroupedCompanies.map((c) => {
             const cid = c.id || c.domain;
-            const current =
-              scope.type === "company" &&
-              (scope.domain === cid || scope.domain === c.domain || Boolean(c.domains?.includes(scope.domain)));
+            const current = scope.type === "company" && matchesCompanyScope(c, scope.domain);
             return (
               <div
                 key={cid}
@@ -2399,19 +2301,7 @@ export function SidebarLibrary({
                   if (next) onSidebarOrderChange?.({ section: "companies", sort: "custom", order: next });
                 }}
               >
-                <button
-                  title={`${(c.domains?.length ? c.domains : [c.domain]).filter(Boolean).join(", ") || c.name} · ${c.people === 1 ? "1 person" : `${c.people} people`}`}
-                  aria-current={active && current ? "page" : undefined}
-                  onClick={() => setScope({ type: "company", domain: cid })}
-                >
-                  {c.domain ? (
-                    <CompanyMark domain={c.domain} name={c.name} />
-                  ) : (
-                    <span className="nav-co letter" aria-hidden="true">{c.name.slice(0, 1).toUpperCase()}</span>
-                  )}
-                  <span className="nav-l">{c.name}</span>
-                  <span className="c">{c.count}</span>
-                </button>
+                <CompanyNavButton company={c} current={active && current} onOpen={() => setScope({ type: "company", domain: cid })} />
               </div>
             );
           })}
@@ -2422,6 +2312,8 @@ export function SidebarLibrary({
         <SidebarSection
           id="people"
           title="People"
+          variant="row"
+          icon={<Icons.account />}
           ariaLabel="People"
           collapsed={collapsed.has("people")}
           onToggleCollapse={() => toggleSection("people")}
@@ -2464,6 +2356,8 @@ export function SidebarLibrary({
         <SidebarSection
           id="tags"
           title="Tags"
+          variant="row"
+          icon={<Icons.tag />}
           ariaLabel="Tags"
           collapsed={collapsed.has("tags")}
           onToggleCollapse={() => toggleSection("tags")}
@@ -2594,6 +2488,7 @@ export function DeleteItemDialog({
                     setError(`Can’t delete this ${noun} while it is recording or finishing. Try again when it’s saved.`);
                     return;
                   }
+                  clearMeetingEditDraft(item.id);
                   onDeleted?.();
                   onOpenChange(false);
                 } catch (e) {

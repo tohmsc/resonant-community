@@ -22,27 +22,31 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{
-    DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass, ABE_BOTTOM,
-    ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA,
+    DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SHQueryUserNotificationState,
+    SetWindowSubclass, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX,
+    ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnableMenuItem, EnumChildWindows, GetClassNameW, GetClientRect, GetCursorPos,
     GetForegroundWindow, GetSystemMenu, GetWindowLongPtrW, GetWindowRect, IsIconic,
     IsWindowVisible, IsZoomed, MessageBoxW, PostMessageW, SetForegroundWindow,
     SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
-    GWL_EXSTYLE, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTMAXBUTTON, HTRIGHT,
-    HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, HWND_TOPMOST, MB_ICONERROR, MB_OK, MF_BYCOMMAND,
-    MF_ENABLED, MF_GRAYED, NCCALCSIZE_PARAMS, PW_RENDERFULLCONTENT, SC_CLOSE, SC_KEYMENU,
-    SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
-    SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ENDSESSION, WM_LBUTTONUP, WM_NCCALCSIZE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
-    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_WTSSESSION_CHANGE,
+    EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, HWND_TOPMOST,
+    MB_ICONERROR, MB_OK, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, NCCALCSIZE_PARAMS,
+    PW_RENDERFULLCONTENT, SC_CLOSE, SC_KEYMENU, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE,
+    SC_SIZE, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ENDSESSION, WM_LBUTTONUP,
+    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE,
+    WM_NCMOUSEMOVE, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_SETTINGCHANGE, WM_SYSCOMMAND,
+    WM_WTSSESSION_CHANGE,
     WS_CAPTION, WS_EX_LAYERED,
     WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
@@ -69,6 +73,10 @@ pub struct MonitorWorkArea {
     pub monitor_y_phys: i32,
     pub monitor_w_phys: i32,
     pub monitor_h_phys: i32,
+    pub work_x_phys: i32,
+    pub work_y_phys: i32,
+    pub work_w_phys: i32,
+    pub work_h_phys: i32,
     pub work_x: f64,
     pub work_y: f64,
     pub work_w: f64,
@@ -77,6 +85,20 @@ pub struct MonitorWorkArea {
     pub full_y: f64,
     pub full_w: f64,
     pub full_h: f64,
+    pub scale: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonitorDragBounds {
+    pub display_id: i64,
+    pub full_x: i32,
+    pub full_y: i32,
+    pub full_w: i32,
+    pub full_h: i32,
+    pub work_x: i32,
+    pub work_y: i32,
+    pub work_w: i32,
+    pub work_h: i32,
     pub scale: f64,
 }
 
@@ -340,7 +362,7 @@ pub fn set_window_click_through(hwnd_raw: isize, click_through: bool) -> bool {
     true
 }
 
-/// Ensures an overlay window stays topmost without stealing keyboard focus.
+/// Ensures an overlay window stays topmost without stealing keyboard focus, moving, or resizing.
 pub fn set_topmost_noactivate(hwnd_raw: isize) {
     if hwnd_raw == 0 {
         return;
@@ -354,8 +376,164 @@ pub fn set_topmost_noactivate(hwnd_raw: isize) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         );
+    }
+}
+
+/// Returns the current Win32 foreground `HWND` as `isize` (`0` if none).
+pub fn current_foreground_hwnd() -> isize {
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
+/// Returns true while Windows reports an exclusive Direct3D full-screen game/application
+/// (`QUNS_RUNNING_D3D_FULL_SCREEN`), so overlays do not fight full-screen exclusive swaps.
+pub fn is_exclusive_fullscreen_game_active() -> bool {
+    unsafe { SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN) }
+}
+
+/// Pure policy deciding whether an always-on-top overlay should re-assert `HWND_TOPMOST`
+/// on a foreground window transition without polling or fighting exclusive fullscreen games.
+pub fn should_reassert_overlay_topmost(
+    overlay_hwnd: isize,
+    overlay_visible: bool,
+    foreground_hwnd: isize,
+    last_reasserted_fg: Option<isize>,
+    own_overlay_hwnds: &[isize],
+    exclusive_fullscreen: bool,
+) -> bool {
+    overlay_hwnd != 0
+        && overlay_visible
+        && foreground_hwnd != 0
+        && !exclusive_fullscreen
+        && last_reasserted_fg != Some(foreground_hwnd)
+        && !own_overlay_hwnds.contains(&foreground_hwnd)
+}
+
+/// Tracks foreground-triggered topmost reassertion while deferring fullscreen recovery so an app
+/// that enters and exits exclusive fullscreen with the same HWND still reasserts once afterward.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TopmostReassertTracker {
+    last_reasserted_fg: Option<isize>,
+    deferred_fullscreen_fg: Option<isize>,
+}
+
+impl TopmostReassertTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.last_reasserted_fg = None;
+        self.deferred_fullscreen_fg = None;
+    }
+
+    pub fn needs_immediate_check(&self, fg_hwnd: isize) -> bool {
+        fg_hwnd != 0
+            && self.last_reasserted_fg != Some(fg_hwnd)
+            && self.deferred_fullscreen_fg != Some(fg_hwnd)
+    }
+
+    pub fn evaluate(
+        &mut self,
+        fg_hwnd: isize,
+        any_overlay_visible: bool,
+        own_overlay_hwnds: &[isize],
+        exclusive_fullscreen: bool,
+    ) -> bool {
+        if fg_hwnd == 0 || !any_overlay_visible || own_overlay_hwnds.contains(&fg_hwnd) {
+            return false;
+        }
+        if exclusive_fullscreen {
+            self.deferred_fullscreen_fg = Some(fg_hwnd);
+            return false;
+        }
+        let should_reassert = self.deferred_fullscreen_fg == Some(fg_hwnd)
+            || self.last_reasserted_fg != Some(fg_hwnd);
+        self.deferred_fullscreen_fg = None;
+        if should_reassert {
+            self.last_reasserted_fg = Some(fg_hwnd);
+        }
+        should_reassert
+    }
+}
+
+static FOREGROUND_WINEVENT_CB: OnceLock<Mutex<Option<Arc<dyn Fn(isize) + Send + Sync>>>> =
+    OnceLock::new();
+
+unsafe extern "system" fn foreground_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _thread_id: u32,
+    _time_ms: u32,
+) {
+    if event != EVENT_SYSTEM_FOREGROUND || id_object != 0 {
+        return;
+    }
+    let hwnd_raw = hwnd.0 as isize;
+    if hwnd_raw == 0 {
+        return;
+    }
+    let cb = FOREGROUND_WINEVENT_CB
+        .get()
+        .and_then(|cell| cell.try_lock().ok())
+        .and_then(|guard| guard.as_ref().map(Arc::clone));
+    if let Some(cb) = cb {
+        cb(hwnd_raw);
+    }
+}
+
+/// RAII guard for an out-of-context `EVENT_SYSTEM_FOREGROUND` WinEvent hook.
+pub struct ForegroundWinEventGuard {
+    hook: HWINEVENTHOOK,
+}
+
+impl ForegroundWinEventGuard {
+    /// Installs `EVENT_SYSTEM_FOREGROUND` on the current GUI thread's message loop.
+    pub fn install<F>(on_foreground: F) -> Option<Self>
+    where
+        F: Fn(isize) + Send + Sync + 'static,
+    {
+        let cell = FOREGROUND_WINEVENT_CB.get_or_init(|| Mutex::new(None));
+        if let Ok(mut g) = cell.lock() {
+            *g = Some(Arc::new(on_foreground));
+        }
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(foreground_win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if hook.is_invalid() {
+            if let Ok(mut g) = cell.lock() {
+                *g = None;
+            }
+            return None;
+        }
+        Some(Self { hook })
+    }
+}
+
+impl Drop for ForegroundWinEventGuard {
+    fn drop(&mut self) {
+        if !self.hook.is_invalid() {
+            unsafe {
+                let _ = UnhookWinEvent(self.hook);
+            }
+        }
+        if let Some(cell) = FOREGROUND_WINEVENT_CB.get() {
+            if let Ok(mut g) = cell.lock() {
+                *g = None;
+            }
+        }
     }
 }
 
@@ -415,6 +593,10 @@ fn monitor_work_area_from_hmonitor(hmon: HMONITOR) -> Option<MonitorWorkArea> {
         monitor_y_phys: mr.top,
         monitor_w_phys: (mr.right - mr.left).max(1),
         monitor_h_phys: (mr.bottom - mr.top).max(1),
+        work_x_phys: wr.left,
+        work_y_phys: wr.top,
+        work_w_phys: (wr.right - wr.left).max(1),
+        work_h_phys: (wr.bottom - wr.top).max(1),
         work_x: wr.left as f64 / scale,
         work_y: wr.top as f64 / scale,
         work_w: (wr.right - wr.left).max(1) as f64 / scale,
@@ -425,6 +607,28 @@ fn monitor_work_area_from_hmonitor(hmon: HMONITOR) -> Option<MonitorWorkArea> {
         full_h: (mr.bottom - mr.top).max(1) as f64 / scale,
         scale,
     })
+}
+
+/// Returns the active HMONITOR from the foreground window (excluding `ignore_hwnd`),
+/// falling back to cursor monitor, then primary display.
+fn active_hmonitor(ignore_hwnd: isize) -> HMONITOR {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() && (fg.0 as isize) != ignore_hwnd && IsWindowVisible(fg).as_bool() {
+            let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+            if !hmon.0.is_null() {
+                return hmon;
+            }
+        }
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            if !hmon.0.is_null() {
+                return hmon;
+            }
+        }
+        MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+    }
 }
 
 /// Returns the monitor work area (`rcWork`, respecting taskbar position/auto-hide and DPI) for `hwnd`.
@@ -440,24 +644,7 @@ pub fn monitor_work_area_for_hwnd(hwnd_raw: isize) -> Option<MonitorWorkArea> {
 /// Resolves the active user monitor work area from the foreground window (skipping `ignore_hwnd`),
 /// falling back to cursor monitor, then primary display.
 pub fn monitor_work_area_for_active_context(ignore_hwnd: isize) -> Option<MonitorWorkArea> {
-    unsafe {
-        let fg = GetForegroundWindow();
-        if !fg.0.is_null() && (fg.0 as isize) != ignore_hwnd && IsWindowVisible(fg).as_bool() {
-            let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
-            if let Some(area) = monitor_work_area_from_hmonitor(hmon) {
-                return Some(area);
-            }
-        }
-        let mut pt = POINT::default();
-        if GetCursorPos(&mut pt).is_ok() {
-            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            if let Some(area) = monitor_work_area_from_hmonitor(hmon) {
-                return Some(area);
-            }
-        }
-        let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        monitor_work_area_from_hmonitor(primary)
-    }
+    monitor_work_area_from_hmonitor(active_hmonitor(ignore_hwnd))
 }
 
 const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
@@ -601,6 +788,198 @@ pub fn monitor_work_area_for_display_or_active_context(
         }
     }
     monitor_work_area_for_active_context(ignore_hwnd).map(|area| (area, false))
+}
+
+pub fn cursor_position_phys() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt) }
+        .ok()
+        .map(|_| (pt.x, pt.y))
+}
+
+pub fn active_display_id(ignore_hwnd: isize) -> Option<i64> {
+    let target = active_hmonitor(ignore_hwnd);
+    if target.0.is_null() {
+        return None;
+    }
+    enumerate_monitors_raw()
+        .into_iter()
+        .find(|(hmon, _, _, _)| hmon.0 == target.0)
+        .map(|(_, id, _, _)| id)
+}
+
+pub fn display_id_for_hwnd(hwnd_raw: isize) -> Option<i64> {
+    if hwnd_raw == 0 {
+        return None;
+    }
+    let hmon = unsafe { MonitorFromWindow(HWND(hwnd_raw as *mut c_void), MONITOR_DEFAULTTONEAREST) };
+    if hmon.0.is_null() {
+        return None;
+    }
+    enumerate_monitors_raw()
+        .into_iter()
+        .find(|(m, _, _, _)| m.0 == hmon.0)
+        .map(|(_, id, _, _)| id)
+}
+
+pub fn enumerate_monitor_drag_bounds() -> Vec<MonitorDragBounds> {
+    enumerate_monitors_raw()
+        .into_iter()
+        .filter_map(|(hmon, display_id, _, _)| {
+            let wa = monitor_work_area_from_hmonitor(hmon)?;
+            Some(MonitorDragBounds {
+                display_id,
+                full_x: wa.monitor_x_phys,
+                full_y: wa.monitor_y_phys,
+                full_w: wa.monitor_w_phys,
+                full_h: wa.monitor_h_phys,
+                work_x: wa.work_x_phys,
+                work_y: wa.work_y_phys,
+                work_w: wa.work_w_phys,
+                work_h: wa.work_h_phys,
+                scale: wa.scale,
+            })
+        })
+        .collect()
+}
+
+/// Clamps physical window `(origin_x, origin_y)` of `(width, height)` to `screen`'s work area
+/// inset by `edge_inset_phys`, leaving edges bordering another monitor in `all_screens`
+/// within the dragged indicator's span unclamped so drags glide across monitors.
+pub fn clamped_drag_origin_phys(
+    origin_x: i32,
+    origin_y: i32,
+    width: i32,
+    height: i32,
+    edge_inset_phys: i32,
+    screen: &MonitorDragBounds,
+    all_screens: &[MonitorDragBounds],
+) -> (i32, i32) {
+    let half_w = width / 2;
+    let half_h = height / 2;
+    let min_x = (screen.work_x + edge_inset_phys).min(screen.work_x + screen.work_w / 2 - half_w);
+    let max_x = (screen.work_x + screen.work_w - edge_inset_phys - width)
+        .max(screen.work_x + screen.work_w / 2 - half_w);
+    let min_y = (screen.work_y + edge_inset_phys).min(screen.work_y + screen.work_h / 2 - half_h);
+    let max_y = (screen.work_y + screen.work_h - edge_inset_phys - height)
+        .max(screen.work_y + screen.work_h / 2 - half_h);
+
+    let desired_right = origin_x + width;
+    let desired_bottom = origin_y + height;
+    let screen_right = screen.full_x + screen.full_w;
+    let screen_bottom = screen.full_y + screen.full_h;
+    const SEAM_TOLERANCE: i32 = 2;
+
+    let others = all_screens.iter().filter(|other| {
+        other.display_id != screen.display_id
+            || (other.full_x, other.full_y, other.full_w, other.full_h)
+                != (screen.full_x, screen.full_y, screen.full_w, screen.full_h)
+    });
+
+    let mut has_left = false;
+    let mut has_right = false;
+    let mut has_top = false;
+    let mut has_bottom = false;
+
+    for other in others {
+        let other_right = other.full_x + other.full_w;
+        let other_bottom = other.full_y + other.full_h;
+        let overlap_y_min = other.full_y.max(screen.full_y);
+        let overlap_y_max = other_bottom.min(screen_bottom);
+        let vertical_seam_hit = overlap_y_max > overlap_y_min
+            && desired_bottom > overlap_y_min
+            && origin_y < overlap_y_max;
+
+        if vertical_seam_hit && (other_right - screen.full_x).abs() <= SEAM_TOLERANCE {
+            has_left = true;
+        }
+        if vertical_seam_hit && (other.full_x - screen_right).abs() <= SEAM_TOLERANCE {
+            has_right = true;
+        }
+
+        let overlap_x_min = other.full_x.max(screen.full_x);
+        let overlap_x_max = other_right.min(screen_right);
+        let horizontal_seam_hit = overlap_x_max > overlap_x_min
+            && desired_right > overlap_x_min
+            && origin_x < overlap_x_max;
+
+        if horizontal_seam_hit && (other_bottom - screen.full_y).abs() <= SEAM_TOLERANCE {
+            has_top = true;
+        }
+        if horizontal_seam_hit && (other.full_y - screen_bottom).abs() <= SEAM_TOLERANCE {
+            has_bottom = true;
+        }
+    }
+
+    let mut x = origin_x;
+    if !has_left {
+        x = x.max(min_x);
+    }
+    if !has_right {
+        x = x.min(max_x);
+    }
+    let mut y = origin_y;
+    if !has_top {
+        y = y.max(min_y);
+    }
+    if !has_bottom {
+        y = y.min(max_y);
+    }
+    (x, y)
+}
+
+/// Resolves which monitor receives a dropped indicator rectangle using center-point containment,
+/// falling back to largest overlap and then nearest center.
+pub fn resolve_drop_monitor_phys(
+    origin_x: i32,
+    origin_y: i32,
+    width: i32,
+    height: i32,
+    screens: &[MonitorDragBounds],
+) -> Option<&MonitorDragBounds> {
+    let cx = origin_x + width / 2;
+    let cy = origin_y + height / 2;
+    if let Some(hit) = screens.iter().find(|s| {
+        cx >= s.full_x && cx < s.full_x + s.full_w && cy >= s.full_y && cy < s.full_y + s.full_h
+    }) {
+        return Some(hit);
+    }
+    let right = origin_x + width;
+    let bottom = origin_y + height;
+    let best_overlap = screens
+        .iter()
+        .map(|s| {
+            let ox = (right.min(s.full_x + s.full_w) - origin_x.max(s.full_x)).max(0) as i64;
+            let oy = (bottom.min(s.full_y + s.full_h) - origin_y.max(s.full_y)).max(0) as i64;
+            (ox * oy, s)
+        })
+        .filter(|(area, _)| *area > 0)
+        .max_by_key(|(area, _)| *area)
+        .map(|(_, s)| s);
+    if best_overlap.is_some() {
+        return best_overlap;
+    }
+    screens.iter().min_by_key(|s| {
+        let sx = (s.full_x + s.full_w / 2) as i64 - cx as i64;
+        let sy = (s.full_y + s.full_h / 2) as i64 - cy as i64;
+        sx * sx + sy * sy
+    })
+}
+
+/// Mirrors Mac's cross-screen re-pinning rule: if pinned to a connected display and dropped on a
+/// different display, returns `Some(dropped_display_id)`. Leaves "Follow active screen" (`None`)
+/// or unavailable pins untouched.
+pub fn repin_decision_on_drag_drop(
+    current_pinned: Option<i64>,
+    dropped_display_id: i64,
+    connected_display_ids: &[i64],
+) -> Option<i64> {
+    let pinned = current_pinned?;
+    if pinned != dropped_display_id && connected_display_ids.contains(&pinned) {
+        Some(dropped_display_id)
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1615,5 +1994,97 @@ mod tests {
         );
         assert_eq!(format_windows_os_version(0, Some("24H2"), Some(1), None), "Windows");
         assert!(!windows_os_version_string().is_empty());
+    }
+
+    #[test]
+    fn cross_screen_drag_glides_across_seams_and_clamps_outer_edges() {
+        let left = MonitorDragBounds {
+            display_id: 1,
+            full_x: 0,
+            full_y: 0,
+            full_w: 1920,
+            full_h: 1080,
+            work_x: 0,
+            work_y: 0,
+            work_w: 1920,
+            work_h: 1032,
+            scale: 1.0,
+        };
+        let right = MonitorDragBounds {
+            display_id: 2,
+            full_x: 1920,
+            full_y: 200,
+            full_w: 1920,
+            full_h: 880,
+            work_x: 1920,
+            work_y: 200,
+            work_w: 1920,
+            work_h: 832,
+            scale: 1.0,
+        };
+        let screens = [left, right];
+
+        // At y = 400 (within overlapping seam 200..1080), right edge of left monitor is unclamped.
+        let across = clamped_drag_origin_phys(1880, 400, 200, 60, 12, &left, &screens);
+        assert_eq!(across, (1880, 400));
+
+        // At y = 50 (above right monitor's top at y=200), right edge DOES clamp against left's bezel.
+        let staggered = clamped_drag_origin_phys(1880, 50, 200, 60, 12, &left, &screens);
+        assert_eq!(staggered, (1708, 50));
+
+        // Outer left edge clamps cleanly.
+        let outer_left = clamped_drag_origin_phys(-50, 400, 200, 60, 12, &left, &screens);
+        assert_eq!(outer_left, (12, 400));
+
+        // Drop resolution picks right monitor when center crosses 1920.
+        assert_eq!(
+            resolve_drop_monitor_phys(1860, 400, 200, 60, &screens).map(|s| s.display_id),
+            Some(2)
+        );
+        // Re-pin occurs only when already pinned to a connected display and dropped elsewhere.
+        assert_eq!(repin_decision_on_drag_drop(Some(1), 2, &[1, 2]), Some(2));
+        assert_eq!(repin_decision_on_drag_drop(None, 2, &[1, 2]), None);
+        assert_eq!(repin_decision_on_drag_drop(Some(99), 2, &[1, 2]), None);
+        assert_eq!(repin_decision_on_drag_drop(Some(2), 2, &[1, 2]), None);
+    }
+
+    #[test]
+    fn topmost_reassertion_policy_handles_foreground_changes_and_fullscreen_games() {
+        let ind = 101;
+        let comp = 102;
+        let overlays = [ind, comp];
+        // Normal foreground app switch triggers once for visible overlays.
+        assert!(should_reassert_overlay_topmost(ind, true, 500, None, &overlays, false));
+        // Repeated tick/event for the same foreground hwnd does not reassert in a loop.
+        assert!(!should_reassert_overlay_topmost(ind, true, 500, Some(500), &overlays, false));
+        // Hidden overlay is skipped.
+        assert!(!should_reassert_overlay_topmost(ind, false, 600, Some(500), &overlays, false));
+        // Foreground belonging to one of our own overlays is skipped.
+        assert!(!should_reassert_overlay_topmost(ind, true, comp, None, &overlays, false));
+        // Exclusive fullscreen Direct3D game is never fought in a loop.
+        assert!(!should_reassert_overlay_topmost(ind, true, 700, None, &overlays, true));
+        // Switching away from exclusive fullscreen resumes reassertion cleanly.
+        assert!(should_reassert_overlay_topmost(comp, true, 800, Some(700), &overlays, false));
+
+        // Full normal -> exclusive -> normal cycle on the SAME HWND (700):
+        // 1. Initial normal reasserts once, then settles.
+        let mut tracker = TopmostReassertTracker::new();
+        assert!(tracker.needs_immediate_check(700));
+        assert!(tracker.evaluate(700, true, &overlays, false));
+        assert!(!tracker.needs_immediate_check(700));
+        assert!(!tracker.evaluate(700, true, &overlays, false));
+        // 2. Same HWND enters exclusive fullscreen -> defers without reasserting.
+        assert!(!tracker.evaluate(700, true, &overlays, true));
+        assert!(!tracker.needs_immediate_check(700));
+        assert!(!tracker.evaluate(700, true, &overlays, true));
+        // 3. Exiting fullscreen on the exact same HWND (700) reasserts once, then settles.
+        assert!(tracker.evaluate(700, true, &overlays, false));
+        assert!(!tracker.evaluate(700, true, &overlays, false));
+        // Own overlay HWNDs never trigger reassertion.
+        assert!(!tracker.evaluate(ind, true, &overlays, false));
+        // Switching to a brand-new foreground HWND flags immediate check and reasserts once.
+        assert!(tracker.needs_immediate_check(800));
+        assert!(tracker.evaluate(800, true, &overlays, false));
+        assert!(!tracker.needs_immediate_check(800));
     }
 }

@@ -391,9 +391,11 @@ final class BrowserURLChangeObserver {
 
         // Reading the focused window is a synchronous AX round trip into the
         // browser, and on the main thread a busy browser stalled the app
-        // (APPLE-IOS-BM). The read now runs off main, and a burst of events
-        // collapses into at most one follow-up read.
-        if entry.focusedWindowRefresh.request() {
+        // (APPLE-IOS-BM). Only re-bind the focused window title observer on
+        // window focus transitions, not on every UI element or title event.
+        if notification == kAXFocusedWindowChangedNotification
+            || notification == kAXMainWindowChangedNotification,
+           entry.focusedWindowRefresh.request() {
             startFocusedWindowRefresh(for: entry)
         }
 

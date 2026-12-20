@@ -198,7 +198,7 @@ final class ParakeetUnifiedAdapter: StreamingDictationTranscriber, VocabularyBoo
 }
 
 private actor ParakeetUnifiedEngine {
-    private var manager: StreamingUnifiedAsrManager
+    private var manager: StreamingUnifiedAsrManager?
     private let modelDirectory: URL
     private var configuredBoostFingerprint: [String]?
     private var owner: UUID?
@@ -218,11 +218,31 @@ private actor ParakeetUnifiedEngine {
         let id = UUID()
         owner = id
         do {
-            if let boostAssets {
-                try await manager.reset()
-                if configuredBoostFingerprint != boostAssets.fingerprint {
+            let needsCleanReload = manager == nil || (boostAssets == nil && configuredBoostFingerprint != nil)
+            let activeManager: StreamingUnifiedAsrManager
+            if needsCleanReload {
+                // Free the previous manager before loading the replacement so two
+                // 0.6B CoreML weight sets are never resident simultaneously (~1.3 GB).
+                if let previousManager = manager {
+                    manager = nil
+                    configuredBoostFingerprint = nil
+                    await previousManager.cleanup()
+                }
+                let cleanManager = StreamingUnifiedAsrManager(
+                    config: ParakeetUnifiedAdapter.streamingConfig,
+                    encoderPrecision: .int8
+                )
+                do {
+                    try await cleanManager.loadModels(from: modelDirectory)
+                } catch {
+                    await cleanManager.cleanup()
+                    throw error
+                }
+                manager = cleanManager
+                activeManager = cleanManager
+                if let boostAssets {
                     do {
-                        try await manager.configureVocabularyBoosting(
+                        try await activeManager.configureVocabularyBoosting(
                             vocabulary: boostAssets.vocabulary,
                             ctcModels: boostAssets.ctcModels
                         )
@@ -231,22 +251,28 @@ private actor ParakeetUnifiedEngine {
                         // Fail-open: never block dictation when CTC boosting setup fails.
                     }
                 }
-            } else if configuredBoostFingerprint != nil {
-                // StreamingUnifiedAsrManager has no clearVocabularyBoosting(); reload clean
-                // from local cache so toggling vocabulary boost off takes effect immediately.
-                let cleanManager = StreamingUnifiedAsrManager(
-                    config: ParakeetUnifiedAdapter.streamingConfig,
-                    encoderPrecision: .int8
-                )
-                try await cleanManager.loadModels(from: modelDirectory)
-                await manager.cleanup()
-                manager = cleanManager
-                configuredBoostFingerprint = nil
+            } else if let boostAssets, let existingManager = manager {
+                try await existingManager.reset()
+                if configuredBoostFingerprint != boostAssets.fingerprint {
+                    do {
+                        try await existingManager.configureVocabularyBoosting(
+                            vocabulary: boostAssets.vocabulary,
+                            ctcModels: boostAssets.ctcModels
+                        )
+                        configuredBoostFingerprint = boostAssets.fingerprint
+                    } catch {
+                        // Fail-open: never block dictation when CTC boosting setup fails.
+                    }
+                }
+                activeManager = existingManager
+            } else if let existingManager = manager {
+                try await existingManager.reset()
+                activeManager = existingManager
             } else {
-                try await manager.reset()
+                throw TranscriberError.notLoaded
             }
             return ParakeetUnifiedDecoder(
-                manager: manager,
+                manager: activeManager,
                 engine: self,
                 id: id,
                 boostEngine: boostEngine,
@@ -288,18 +314,13 @@ private actor ParakeetUnifiedDecoder: DictationStreamingDecoder {
         self.boostAssets = boostAssets
     }
 
-    func append(_ samples: [Float]) async throws -> String {
+    private var reusablePCMBuffer: AVAudioPCMBuffer?
+
+    private func enqueueSamples(_ samples: [Float]) async throws {
         guard !finished else { throw CancellationError() }
         try Task.checkCancellation()
-        guard !samples.isEmpty else { return await manager.getPartialTranscript() }
-        guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
-              let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
-              let channel = pcm.floatChannelData?[0]
-        else {
-            throw TranscriberError.transcriptionFailed("Cannot prepare audio")
-        }
-        pcm.frameLength = AVAudioFrameCount(samples.count)
-        samples.withUnsafeBufferPointer { channel.update(from: $0.baseAddress!, count: samples.count) }
+        guard !samples.isEmpty else { return }
+        let pcm = try TranscriberAudioSupport.copyIntoReusableMonoPCMBuffer(samples, cache: &reusablePCMBuffer)
         try await manager.appendAudio(pcm)
         try await manager.processBufferedAudio()
         drainTimings(await manager.consumeTokenTimings())
@@ -307,7 +328,18 @@ private actor ParakeetUnifiedDecoder: DictationStreamingDecoder {
             accumulatedReplacements.append(contentsOf: await manager.consumeVocabularyReplacements())
         }
         sampleCount += samples.count
+    }
+
+    func append(_ samples: [Float]) async throws -> String {
+        guard !finished else { throw CancellationError() }
+        try Task.checkCancellation()
+        try await enqueueSamples(samples)
         return await manager.getPartialTranscript()
+    }
+
+    func finish(remainingSamples: [Float]) async throws -> DetailedTranscription {
+        try await enqueueSamples(remainingSamples)
+        return try await finish()
     }
 
     func finish() async throws -> DetailedTranscription {

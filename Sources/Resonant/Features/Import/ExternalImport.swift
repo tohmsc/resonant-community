@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import Foundation
+import os
 import SQLite3
 import SwiftData
 
@@ -368,6 +369,10 @@ private extension String {
 final class ExternalImporter {
     private unowned let appState: AppState
     private(set) var running: ExternalImportSource?
+    private var isRunningBackgroundGranolaSync = false
+    var readGranolaKeyResult: () -> KeychainHelper.ReadResult = {
+        KeychainHelper.readResult(key: ExternalImporter.granolaKeychainKey)
+    }
 
     init(appState: AppState) { self.appState = appState }
 
@@ -472,6 +477,10 @@ final class ExternalImporter {
             // Granola accepted the key, so keep it for background sync.
             if stillSameWorkspace() {
                 KeychainHelper.save(key: Self.granolaKeychainKey, value: key)
+                UserDefaults.standard.set(true, forKey: Self.granolaConfiguredDefaultsKey)
+                if !isRunningBackgroundGranolaSync {
+                    appState.restartGranolaSync(initialDelay: Self.granolaSyncInterval)
+                }
                 Self.fileImportedMeetingsRecordingRetry(
                     app: "Granola", ids: importedBatch.insertedIDs,
                     dataStore: appState.dataStore, folders: appState.meetingFolderStore
@@ -687,30 +696,79 @@ final class ExternalImporter {
 
     /// Keychain account holding the Granola key from your last successful import.
     static let granolaKeychainKey = "granolaAPIKey"
+    static let granolaConfiguredDefaultsKey = "granolaSyncConfigured.v1"
     static let granolaSyncInterval: Duration = .seconds(3 * 60 * 60)
+    private static let log = Logger.resonant("ExternalImport")
+
+    @discardableResult
+    static func clearGranolaCredential() -> Bool {
+        let deleted = KeychainHelper.delete(key: granolaKeychainKey)
+        UserDefaults.standard.set(false, forKey: granolaConfiguredDefaultsKey)
+        if !deleted {
+            log.warning("Failed to remove Granola Keychain entry while clearing credentials; disabling sync flag")
+        }
+        return deleted
+    }
 
     /// Once you've imported from Granola, checks it again shortly after launch
     /// and every few hours. Only notes not already in Resonant are downloaded,
     /// and they're filed into the Granola folder like a manual import.
-    func startGranolaSync(initialDelay: Duration = .seconds(30)) -> Task<Void, Never> {
+    func startGranolaSync(
+        initialDelay: Duration = .seconds(30),
+        interval: Duration = ExternalImporter.granolaSyncInterval
+    ) -> Task<Void, Never> {
         Task { @MainActor [weak self] in
-            try? await Task.sleep(for: initialDelay)
+            if UserDefaults.standard.object(forKey: Self.granolaConfiguredDefaultsKey) as? Bool == false {
+                return
+            }
+            do {
+                try await Task.sleep(for: initialDelay)
+            } catch {
+                return
+            }
             while !Task.isCancelled {
-                await self?.syncGranolaOnce()
-                try? await Task.sleep(for: Self.granolaSyncInterval)
+                guard let self else { return }
+                if UserDefaults.standard.object(forKey: Self.granolaConfiguredDefaultsKey) as? Bool == false {
+                    return
+                }
+                switch self.readGranolaKeyResult() {
+                case .found(let key) where !key.isEmpty:
+                    UserDefaults.standard.set(true, forKey: Self.granolaConfiguredDefaultsKey)
+                    await self.syncGranolaOnce(prefetchedKey: key)
+                case .found, .notFound:
+                    UserDefaults.standard.set(false, forKey: Self.granolaConfiguredDefaultsKey)
+                    return
+                case .error:
+                    // Transient Keychain read failure (e.g. locked): preserve config and retry.
+                    break
+                }
+                do {
+                    try await Task.sleep(for: interval)
+                } catch {
+                    return
+                }
             }
         }
     }
 
     /// One background Granola pass. A rejected key is forgotten, so sync stops
     /// until you import again with a working key.
-    func syncGranolaOnce() async {
-        guard running == nil,
-              let key = KeychainHelper.read(key: Self.granolaKeychainKey), !key.isEmpty else { return }
+    func syncGranolaOnce(prefetchedKey: String? = nil) async {
+        guard running == nil else { return }
+        let key: String
+        if let prefetchedKey {
+            key = prefetchedKey
+        } else {
+            guard case .found(let storedKey) = readGranolaKeyResult() else { return }
+            key = storedKey
+        }
+        guard !key.isEmpty else { return }
+        isRunningBackgroundGranolaSync = true
+        defer { isRunningBackgroundGranolaSync = false }
         do {
             _ = try await run(.granola, apiKey: key)
         } catch ExternalImportError.rejectedKey {
-            KeychainHelper.delete(key: Self.granolaKeychainKey)
+            Self.clearGranolaCredential()
         } catch {
             // Offline or Granola is down; the next pass tries again.
         }

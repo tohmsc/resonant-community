@@ -184,7 +184,7 @@ final class WorkspaceSyncEngine {
     }
 
     private enum Constants {
-        static let pollInterval: Duration = .seconds(5)
+        static let pollInterval: Duration = .seconds(30)
         static let dictationExternalPrefix = "workspace-dictation:"
         static let memoExternalPrefix = "workspace-memo:"
         static let workspaceAudioDirectories = [
@@ -256,6 +256,7 @@ final class WorkspaceSyncEngine {
     private let feedManager: FeedManager
     private let journalManager: JournalManager
     private let archiveWriter: ArchiveWriter
+    var onSyncedModelReceived: (@MainActor (String) -> Void)?
 
     private var startupTask: TrackedTask?
     private var syncTask: Task<Void, Never>?
@@ -301,7 +302,7 @@ final class WorkspaceSyncEngine {
         self.archiveWriter = archiveWriter
     }
 
-    func start() async {
+    func start(forceInitialSync: Bool = true) async {
         guard !isWorkspaceClearPrepared else { return }
         if let startupTask {
             await startupTask.task.value
@@ -311,8 +312,8 @@ final class WorkspaceSyncEngine {
 
         let startupID = UUID()
         let task = Task { [weak self] in
-            await self?.syncIfNeeded(force: true)
-            await self?.exportIfNeeded(force: true)
+            await self?.syncIfNeeded(force: forceInitialSync)
+            await self?.exportIfNeeded(force: forceInitialSync)
         }
         startupTask = TrackedTask(id: startupID, task: task)
         await task.value
@@ -506,7 +507,8 @@ final class WorkspaceSyncEngine {
         if plan.needsWorkspaceImport {
             for dir in directories {
                 let fileURL = dir.appendingPathComponent("settings.json")
-                if let json = Self.loadRawWorkspaceJSONOffMain(at: fileURL) {
+                if let data = try? Data(contentsOf: fileURL),
+                   let json = Self.decodeWorkspaceJSONOffMain(from: data) {
                     snapshot = parseWorkspaceSnapshot(json)
                     break
                 }
@@ -684,7 +686,8 @@ final class WorkspaceSyncEngine {
     ) -> ExportWriteResult? {
         let parentDir = fileURL.deletingLastPathComponent()
         let standardizedURL = fileURL.standardizedFileURL
-        var json = loadRawWorkspaceJSONOffMain(at: fileURL) ?? [:]
+        let currentData = try? Data(contentsOf: fileURL)
+        var json = (currentData.flatMap { decodeWorkspaceJSONOffMain(from: $0) }) ?? [:]
         let hasPreservedLegacyAuthToken = authTokenValue(from: json) != nil
         let identityKeys: Set<String> = ["userId", "userEmail", "userDisplayName"]
         for (key, value) in settingsJSON {
@@ -711,7 +714,6 @@ final class WorkspaceSyncEngine {
         }
         let byteCount = exportedData.count
 
-        let currentData = try? Data(contentsOf: fileURL)
         guard currentData != exportedData else {
             return ExportWriteResult(
                 modificationDate: modificationDateOffMain(for: standardizedURL),
@@ -813,13 +815,8 @@ final class WorkspaceSyncEngine {
         FileModificationDate.read(url)
     }
 
-    private nonisolated static func loadRawWorkspaceJSONOffMain(at fileURL: URL) -> [String: Any]? {
-        guard let data = try? Data(contentsOf: fileURL),
-              let jsonObject = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
-            return nil
-        }
-        return jsonObject
+    private nonisolated static func decodeWorkspaceJSONOffMain(from data: Data) -> [String: Any]? {
+        try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     }
 
     /// Decodes `files`, which `mirrorChangePlan` limits to ambient history
@@ -1367,7 +1364,11 @@ final class WorkspaceSyncEngine {
         }
 
         if let modelID = snapshot.sttModel?.nilIfEmpty {
-            settingsManager.selectedModelId = modelID
+            if let onSyncedModelReceived {
+                onSyncedModelReceived(modelID)
+            } else {
+                settingsManager.selectedModelId = modelID
+            }
         }
 
         if let removeFillers = snapshot.removeFillerWords {

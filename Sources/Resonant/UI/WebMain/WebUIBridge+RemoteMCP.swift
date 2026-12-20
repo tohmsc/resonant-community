@@ -19,9 +19,11 @@ struct RemoteMCPStatusDTO: Encodable, Sendable {
     let running: Bool
     let port: UInt16?
     let localUrl: String
+    let lanUrl: String?
     let mode: String
     let tunnelState: String
     let tunnelDetail: String?
+    let cleanupWarning: String?
     let publicUrl: String?
     let activeUrl: String
     let secretPathEnabled: Bool
@@ -34,6 +36,7 @@ struct RemoteMCPStatusDTO: Encodable, Sendable {
     let tailscaleInstalled: Bool
     let tailscaleRunning: Bool
     let tailscaleDnsName: String?
+    let tailscaleIp: String?
     let hipaaBlocked: Bool
     let oauthClients: [RemoteMCPOAuthClientDTO]
     let claudeCliCommand: String
@@ -45,9 +48,11 @@ struct RemoteMCPStatusDTO: Encodable, Sendable {
         self.running = snapshot.running
         self.port = snapshot.port
         self.localUrl = snapshot.localUrl
+        self.lanUrl = snapshot.lanUrl
         self.mode = snapshot.mode
         self.tunnelState = snapshot.tunnelState
         self.tunnelDetail = snapshot.tunnelDetail
+        self.cleanupWarning = snapshot.cleanupWarning
         self.publicUrl = snapshot.publicUrl
         self.activeUrl = snapshot.activeUrl
         self.secretPathEnabled = snapshot.secretPathEnabled
@@ -60,6 +65,7 @@ struct RemoteMCPStatusDTO: Encodable, Sendable {
         self.tailscaleInstalled = snapshot.tailscaleInstalled
         self.tailscaleRunning = snapshot.tailscaleRunning
         self.tailscaleDnsName = snapshot.tailscaleDnsName
+        self.tailscaleIp = snapshot.tailscaleIp
         self.hipaaBlocked = snapshot.hipaaBlocked
         self.oauthClients = snapshot.oauthClients.map { RemoteMCPOAuthClientDTO(from: $0) }
         self.claudeCliCommand = snapshot.claudeCliCommand
@@ -129,6 +135,7 @@ extension WebUIBridge {
 
     func handleRemoteMCPStatus() throws -> any Encodable {
         let appState = try requireAppState()
+        appState.remoteMCPManager.refreshTailscaleProbeIfNeeded()
         return remoteMCPStatus(appState: appState)
     }
 

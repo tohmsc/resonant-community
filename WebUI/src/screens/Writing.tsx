@@ -1,20 +1,21 @@
 import { useCallback, useEffect, useState } from "react";
 import { Switch } from "@base-ui/react/switch";
-import { call, type FullSettings, type PersonalizationStatus, type SmartLinkDTO } from "../bridge";
+import { call, type FullSettings, type SmartLinkDTO } from "../bridge";
+import { useAIStatus } from "../components/AIStatusPill";
 import { Icons } from "../components/Icons";
-import { PersonalizationCloudExamplesRow, PersonalizationPrivacyCard, PersonalizationResetRow } from "../components/PersonalizationControls";
 import "../screens.css";
 import { PresetSegmented, SettingsRow, SettingsSection } from "../components/SettingsLayout";
+import { WritingStyleRules } from "../components/WritingStyleRules";
 import { WRITING_STYLE_OPTIONS, writingStylePatch, writingStyleState } from "../mergedControls";
-import { localizeCopy } from "../platform";
+import { byPlatform, isWindowsPlatform } from "../platform";
+import { isDictationAICleanupAvailable, rulesContextPausedReason } from "../writingStyleRules";
+import type { UpdateSettings as Update } from "./settings/useFullSettings";
 
 // Settings › Dictation: the one Writing style row on the page, and the writing
-// options folded into Dictation's Advanced section (text cleanup, per-app
-// style, email sign-off, smart links and personalization memory).
+// options folded into Dictation's Advanced section (text cleanup, style by
+// surface, writing style rules, email sign-off and smart links).
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/, "");
-
-type Update = (patch: Partial<Record<string, boolean | number | string | string[] | null>>) => Promise<void>;
 
 const POLISH_OPTIONS = [
   { id: "verbatim", label: "Verbatim" },
@@ -31,42 +32,45 @@ const FINISHING_OPTIONS = [
 /** Dictation › Writing style: Verbatim, Clean or Polish everywhere, or Custom when apps differ. */
 export function WritingStyleRow({ s, onUpdate }: { s: FullSettings | null; onUpdate: Update }) {
   const value = writingStyleState(s);
+  const contextPaused = rulesContextPausedReason(s, isWindowsPlatform());
+  const description = contextPaused
+    ? (value === "custom"
+        ? "App detection is paused, so your app and surface overrides aren’t running and dictations use “Everything else”. Pick one style to apply it everywhere."
+        : "App detection is paused, so per-app and per-surface rules aren’t running and dictations use “Everything else”.")
+    : (value === "custom"
+        ? "Your apps use different styles. Pick one to use it everywhere, or change them in Advanced."
+        : "Verbatim keeps every word; Clean fixes mistakes; Polish lightly rewrites so it reads as written.");
   return (
     <SettingsRow
       id="sec-writing-style"
       title="Writing style"
-      description={
-        value === "custom"
-          ? "Your apps use different styles. Pick one to use it everywhere, or change them in Advanced."
-          : "Verbatim keeps every word; Clean fixes mistakes; Polish lightly rewrites so it reads as written."
-      }
+      description={description}
     >
-      <PresetSegmented label="Writing style" value={value} options={WRITING_STYLE_OPTIONS} disabled={!s} onChange={(v) => void onUpdate(writingStylePatch(v))} />
+      <PresetSegmented label="Writing style" value={value} options={WRITING_STYLE_OPTIONS} disabled={!s} onChange={(v) => void onUpdate((cur) => writingStylePatch(v, cur.writingStyleRules))} />
     </SettingsRow>
   );
 }
 
+const NO_LINK = { trigger: "", url: "", label: "" };
+
 /** Dictation › Advanced: everything about how dictated text is written. */
 export function WritingAdvanced({ s, onUpdate }: { s: FullSettings | null; onUpdate: Update }) {
-  const [busyCloudExamples, setBusyCloudExamples] = useState(false);
+  const { status: ai } = useAIStatus();
   const [links, setLinks] = useState<SmartLinkDTO[]>([]);
-  const [pers, setPers] = useState<PersonalizationStatus | null>(null);
-  const [trigger, setTrigger] = useState("");
-  const [url, setUrl] = useState("");
-  const [label, setLabel] = useState("");
+  const [link, setLink] = useState(NO_LINK);
   const [signoffDraft, setSignoffDraft] = useState(s?.emailSignoffName ?? "");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const rulesPausedReason = rulesContextPausedReason(s, isWindowsPlatform());
 
   useEffect(() => {
     setSignoffDraft(s?.emailSignoffName ?? "");
   }, [s?.emailSignoffName]);
 
   const loadExtras = useCallback(() => {
-    Promise.all([call("smartLinks.list"), call("personalization.status")])
-      .then(([l, p]) => {
+    call("smartLinks.list")
+      .then((l) => {
         setLinks(l);
-        setPers(p);
         setError(null);
       })
       .catch((e) => setError(errorText(e)));
@@ -124,14 +128,14 @@ export function WritingAdvanced({ s, onUpdate }: { s: FullSettings | null; onUpd
 
   const addLink = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!trigger.trim() || !url.trim()) return;
+    const trigger = link.trigger.trim();
+    const url = link.url.trim();
+    if (!trigger || !url) return;
     setBusy(true);
     setError(null);
     try {
-      setLinks(await call("smartLinks.add", { trigger: trigger.trim(), url: url.trim(), label: label.trim() || undefined, isEnabled: true }));
-      setTrigger("");
-      setUrl("");
-      setLabel("");
+      setLinks(await call("smartLinks.add", { trigger, url, label: link.label.trim() || undefined, isEnabled: true }));
+      setLink(NO_LINK);
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -156,12 +160,35 @@ export function WritingAdvanced({ s, onUpdate }: { s: FullSettings | null; onUpd
           {renderToggle("vocabularyBoostEnabled", "Vocabulary boost", "Bias recognition toward your dictionary and learned names.")}
         </SettingsSection>
 
-        <SettingsSection title="Writing style per app" description="Set a different style for messages, email and everything else. Different styles show as Custom above.">
-          {renderSegmented("polishLevelChat", "Messages", "Slack, iMessage, and other chat apps.", POLISH_OPTIONS)}
+        <SettingsSection
+          title="Writing style by surface"
+          description={
+            rulesPausedReason
+              ? "App detection is paused, so Messages and Email rules don’t run and dictations use “Everything else”."
+              : "Set a different style for messages, email and everything else. Different styles show as Custom above."
+          }
+        >
+          {renderSegmented("polishLevelChat", "Messages", byPlatform("Slack, iMessage, and other chat apps.", "Slack, Teams, and other chat apps."), POLISH_OPTIONS)}
           {renderSegmented("polishLevelEmail", "Email", "Detected email compose windows.", POLISH_OPTIONS)}
           {renderSegmented("polishLevelOther", "Everything else", "Docs, notes, and general writing surfaces.", POLISH_OPTIONS)}
           {renderSegmented("dictationFinishingMode", "Finishing speed", "Maximum time budget for cloud polish before delivering local text.", FINISHING_OPTIONS)}
           {renderToggle("selectionTransformEnabled", "Rewrite highlighted text", "Highlight text, press your hotkey, and speak a command like “make this shorter”.")}
+        </SettingsSection>
+
+        <SettingsSection bare id="personalization" title="Writing style rules" description="Fix how dictated text looks in each place you write. Changes save as you make them.">
+          <WritingStyleRules
+            rules={s?.writingStyleRules ?? []}
+            onEdit={(edit) => onUpdate((cur) => {
+              const current = cur.writingStyleRules ?? [];
+              const next = edit(current);
+              return next === current ? null : { writingStyleRules: next };
+            })}
+            aiCleanupEnabled={isDictationAICleanupAvailable(ai)}
+            autoPunctuationEnabled={s?.autoPunctuationEnabled}
+            defaultPolish={{ chat: s?.polishLevelChat, email: s?.polishLevelEmail, other: s?.polishLevelOther }}
+            rulesPausedReason={rulesPausedReason}
+            disabled={!s}
+          />
         </SettingsSection>
 
         <SettingsSection title="Email sign-off" description="A sign-off added to dictated emails." id="sec-email-footer">
@@ -189,25 +216,25 @@ export function WritingAdvanced({ s, onUpdate }: { s: FullSettings | null; onUpd
             <input
               className="ai-input"
               placeholder="When I say (e.g. booking link)"
-              value={trigger}
-              onChange={(e) => setTrigger(e.target.value)}
+              value={link.trigger}
+              onChange={(e) => setLink({ ...link, trigger: e.target.value })}
               aria-label="Spoken trigger"
             />
             <input
               className="ai-input"
               placeholder="URL (https://…)"
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
+              value={link.url}
+              onChange={(e) => setLink({ ...link, url: e.target.value })}
               aria-label="Target URL"
             />
             <input
               className="ai-input"
               placeholder="Label (optional)"
-              value={label}
-              onChange={(e) => setLabel(e.target.value)}
+              value={link.label}
+              onChange={(e) => setLink({ ...link, label: e.target.value })}
               aria-label="Display label"
             />
-            <button className="btn p sm" type="submit" disabled={busy || !trigger.trim() || !url.trim()}>Add</button>
+            <button className="btn p sm" type="submit" disabled={busy || !link.trigger.trim() || !link.url.trim()}>Add</button>
           </form>
 
           {links.length > 0 && (
@@ -241,128 +268,6 @@ export function WritingAdvanced({ s, onUpdate }: { s: FullSettings | null; onUpd
             </div>
           )}
         </SettingsSection>
-
-        {pers?.debugDiagnosticsAvailable ? (
-          <SettingsSection title="Personalization memory" description={<>{localizeCopy(pers.disclosureLocalMemory)}</>} action={<><button className="btn g sm" type="button" onClick={loadExtras}>Refresh</button></>} id="personalization">
-
-            <div className="wr-stats">
-              <div className="wr-stat">
-                <b>{pers.eligibleTermsCount}</b>
-                <small>Eligible terms</small>
-              </div>
-              <div className="wr-stat">
-                <b>{pers.eligibleHabitsCount}</b>
-                <small>Writing habits</small>
-              </div>
-              <div className="wr-stat">
-                <b>{pers.eligibleFormattingCount}</b>
-                <small>Format rules</small>
-              </div>
-              <div className="wr-stat">
-                <b>{pers.outcomesNoEditText}</b>
-                <small>No-edit readback</small>
-              </div>
-            </div>
-
-            <PersonalizationCloudExamplesRow
-              pers={pers}
-              onToggle={(v) => {
-                setError(null);
-                call("personalization.setCloudExamples", { enabled: v })
-                  .then(setPers)
-                  .catch((e) => setError(errorText(e)));
-              }}
-            />
-
-            {pers.entities.length > 0 && (
-              <div className="wr-subblock">
-                <span className="eyebrow">Learned terms</span>
-                {pers.entities.slice(0, 12).map((ent) => (
-                  <div className="set" key={ent.id}>
-                    <div>
-                      <b>{ent.value}</b>
-                      <small>{ent.type} · {ent.scope} · {Math.round(ent.confidence * 100)}% confidence</small>
-                    </div>
-                    <div className="wr-link-acts">
-                      <button
-                        className={"btn sm " + (ent.isUserPinned ? "p" : "s")}
-                        type="button"
-                        onClick={() => call("personalization.toggleEntity", { id: ent.id, action: "pin" }).then(setPers)}
-                      >
-                        {ent.isUserPinned ? "Pinned" : "Pin"}
-                      </button>
-                      <button
-                        className="btn g sm"
-                        type="button"
-                        onClick={() => call("personalization.toggleEntity", { id: ent.id, action: "suppress" }).then(setPers)}
-                      >
-                        {ent.isSuppressed ? "Unsuppress" : "Suppress"}
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {pers.formatPreferences.length > 0 && (
-              <div className="wr-subblock">
-                <span className="eyebrow">Formatting rules</span>
-                {pers.formatPreferences.map((fp) => (
-                  <div className="set" key={fp.id}>
-                    <div>
-                      <b>{fp.category} ({fp.scope})</b>
-                      <small>Prefers: {fp.preferredValue}</small>
-                    </div>
-                    <button
-                      className="btn s sm"
-                      type="button"
-                      onClick={() => call("personalization.togglePreference", { id: fp.id, isSuppressed: !fp.isSuppressed }).then(setPers)}
-                    >
-                      {fp.isSuppressed ? "Enable" : "Disable"}
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            <PersonalizationResetRow
-              onReset={async () => {
-                setError(null);
-                try {
-                  setPers(await call("personalization.reset"));
-                } catch (e) {
-                  setError(errorText(e));
-                  throw e;
-                }
-              }}
-            />
-          </SettingsSection>
-        ) : (
-          <PersonalizationPrivacyCard
-            pers={pers}
-            busyCloudExamples={busyCloudExamples}
-            onToggleCloudExamples={async (v) => {
-              setBusyCloudExamples(true);
-              setError(null);
-              try {
-                setPers(await call("personalization.setCloudExamples", { enabled: v }));
-              } catch (e) {
-                setError(errorText(e));
-              } finally {
-                setBusyCloudExamples(false);
-              }
-            }}
-            onReset={async () => {
-              setError(null);
-              try {
-                setPers(await call("personalization.reset"));
-              } catch (e) {
-                setError(errorText(e));
-                throw e;
-              }
-            }}
-          />
-        )}
     </>
   );
 }

@@ -399,10 +399,12 @@ enum FragmentedWordRepair {
         return code == "no" ? "nb" : code
     }
 
+    private static let cachedAvailableSpellCodes: Set<String> = SpellCheckSerialization.lock.withLock {
+        Set(NSSpellChecker.shared.availableLanguages.map { String($0.prefix(2)) })
+    }
+
     private static func availableSpellCodes() -> Set<String> {
-        SpellCheckSerialization.lock.withLock {
-            Set(NSSpellChecker.shared.availableLanguages.map { String($0.prefix(2)) })
-        }
+        cachedAvailableSpellCodes
     }
 
     /// Whether `piece` is a word on its own, in the casing it arrived in.

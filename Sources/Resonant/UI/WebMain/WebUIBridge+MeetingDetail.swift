@@ -239,12 +239,20 @@ extension WebUIBridge {
         }
         let transcriptPath = row.refinedTranscriptPath ?? row.markdownPath
         let markdownPath = row.markdownPath
+        let needsActionItemsFromMarkdown = row.actionItems.isEmpty
         let userDisplayName = appState.settingsManager.userDisplayName ?? appState.settingsManager.resolvedEmailSignoffName
         let userEmail = appState.settingsManager.userEmail
         let voiceIdEnabled = appState.settingsManager.meetingVoiceprintLearningEnabled
-        let (transcript, markdown, speakerStatuses) = await Task.detached(priority: .userInitiated) { () -> (String?, String?, [SpeakerVoiceStatus]) in
-            let loadedTranscript = WorkspaceQueryEngine.loadMeetingTranscript(markdownPath: transcriptPath)
-            let loadedMarkdown = Self.readMeetingFile(markdownPath)
+        let calendarEventID = Self.nonEmpty(row.calendarEventID)
+        let calendarLookupDate = row.scheduledStartAt ?? row.startedAt
+        let appleNotesSyncManager = appState.appleNotesSyncManager
+
+        async let loadedContent: (String?, String?, [SpeakerVoiceStatus]) = Task.detached(priority: .userInitiated) {
+            let (loadedTranscript, loadedMarkdown) = Self.loadMeetingTranscriptAndMarkdown(
+                transcriptPath: transcriptPath,
+                markdownPath: markdownPath,
+                needsActionItemsFromMarkdown: needsActionItemsFromMarkdown
+            )
             let statuses = Self.buildSpeakerStatuses(
                 meetingID: row.id,
                 speakerAliases: row.speakerAliases,
@@ -259,6 +267,18 @@ extension WebUIBridge {
             )
             return (loadedTranscript, loadedMarkdown, statuses)
         }.value
+        async let appleNotesSynced = appleNotesSyncManager.isMeetingSyncedAsync(row.id)
+        async let calendarEvent: MeetingCalendarEventDetails? = {
+            guard let calendarEventID else { return nil }
+            return await MeetingCalendarEventDetails.lookup(
+                eventIdentifier: calendarEventID,
+                near: calendarLookupDate
+            )
+        }()
+
+        let (transcript, markdown, speakerStatuses) = await loadedContent
+        let isAppleNotesSynced = await appleNotesSynced
+        let resolvedCalendarEvent = await calendarEvent
         // Imported meetings (Fireflies) keep their action items only in the
         // file's "Action Items" section.
         let actionItems = row.actionItems.isEmpty
@@ -266,7 +286,7 @@ extension WebUIBridge {
             : row.actionItems.map {
                 ActionItem(id: $0.id.uuidString, text: $0.text, owner: Self.nonEmpty($0.owner), due: Self.nonEmpty($0.dueDate), done: $0.isCompleted, seconds: $0.sourceTimestamp)
             }
-        let iso = ISO8601DateFormatter()
+        let iso = Self.iso
         try? OrganizationStore.shared.reloadIfLoadFailed()
         let detailScreenScenes = Self.resolvedDetailScreenScenes(
             rowID: row.id,
@@ -290,8 +310,8 @@ extension WebUIBridge {
             calendarName: Self.nonEmpty(row.calendarName),
             summary: Self.nonEmpty(row.summary),
             enhancedNotes: Self.nonEmpty(row.enhancedNotes),
-            userNotes: Self.nonEmpty(row.userNotes),
-            postMeetingNotes: Self.nonEmpty(row.postMeetingNotes),
+            userNotes: Self.nonBlankPreservingWhitespace(row.userNotes),
+            postMeetingNotes: Self.nonBlankPreservingWhitespace(row.postMeetingNotes),
             actionItems: actionItems,
             bookmarks: row.bookmarks.map { Bookmark(label: $0.label, seconds: $0.timestampSeconds) },
             transcript: transcript,
@@ -305,7 +325,7 @@ extension WebUIBridge {
             speakerStatuses: speakerStatuses,
             voiceIdEnabled: voiceIdEnabled,
             meetingTagsEnabled: appState.settingsManager.labsMeetingTagsEnabled,
-            appleNotesSynced: await appState.appleNotesSyncManager.isMeetingSyncedAsync(row.id),
+            appleNotesSynced: isAppleNotesSynced,
             enhancedNotesEngine: Self.nonEmpty(row.enhancedNotesEngine),
             isEnhancingNotes: appState.isGeneratingMeetingSummary(for: row.id)
                 || appState.isRefiningMeeting(for: row.id)
@@ -313,8 +333,7 @@ extension WebUIBridge {
             canContinue: !row.isActive && !row.needsRemoteTranscription && !row.isPrepEligible,
             screenScenes: detailScreenScenes
         )
-        if let eventID = Self.nonEmpty(row.calendarEventID),
-           let event = await MeetingCalendarEventDetails.lookup(eventIdentifier: eventID, near: row.scheduledStartAt ?? row.startedAt) {
+        if let event = resolvedCalendarEvent {
             detail.location = Self.nonEmpty(event.location)
             detail.calendarAccount = Self.nonEmpty(event.accountTitle)
             detail.isRecurring = event.isRecurring
@@ -322,6 +341,21 @@ extension WebUIBridge {
             detail.canOpenInGoogle = event.googleCalendarURL != nil
         }
         return detail
+    }
+
+    nonisolated static func loadMeetingTranscriptAndMarkdown(
+        transcriptPath: String?,
+        markdownPath: String?,
+        needsActionItemsFromMarkdown: Bool
+    ) -> (transcript: String?, markdown: String?) {
+        if transcriptPath == markdownPath {
+            let rawMarkdown = readMeetingFile(transcriptPath)
+            let transcript = rawMarkdown.flatMap(MeetingMarkdownExporter.extractTranscript(from:))
+            return (transcript, needsActionItemsFromMarkdown ? rawMarkdown : nil)
+        }
+        let transcript = WorkspaceQueryEngine.loadMeetingTranscript(markdownPath: transcriptPath)
+        let markdown = needsActionItemsFromMarkdown ? readMeetingFile(markdownPath) : nil
+        return (transcript, markdown)
     }
 
     nonisolated static func readMeetingFile(_ path: String?) -> String? {
@@ -363,7 +397,8 @@ extension WebUIBridge {
         guard !orderedKeys.isEmpty else { return [] }
 
         let clusterByKey = Dictionary(uniqueKeysWithValues: clusters.map { ($0.storageKey, $0) })
-        let storedVoiceprints = vault.loadAllVoiceprints()
+        let voiceprintSnapshot = vault.loadVoiceprintSnapshot()
+        let storedVoiceprints = voiceprintSnapshot.allVoiceprints
 
         let captureContext = MeetingCaptureContext(
             calendarEventID: nil,
@@ -407,7 +442,7 @@ extension WebUIBridge {
         }
 
         func matchingVoiceprint(for candidate: MeetingVoiceprintVault.CandidatePerson) -> MeetingVoiceprintVault.SpeakerVoiceprint? {
-            if let direct = vault.voiceprint(for: candidate) {
+            if let direct = voiceprintSnapshot.voiceprint(for: candidate) {
                 return direct
             }
             return storedVoiceprints.first { vp in
@@ -451,7 +486,7 @@ extension WebUIBridge {
             return true
         }
 
-        let rawClusterMatches = vault.matchClusters(
+        let rawClusterMatches = voiceprintSnapshot.matchClusters(
             clusterEmbeddings: unaliasedClusterEmbeddings,
             calendarCandidates: unclaimedCalendarCandidates,
             allowGlobalFallback: true
@@ -652,9 +687,125 @@ extension WebUIBridge {
 
     // MARK: - Extended Detail, Templates & Webhooks
 
+    private struct MeetingNotesConflictError: Error {}
+
+    private struct MeetingNotesConflictDTO: Encodable {
+        let notesConflict: Bool
+        let latest: MeetingDetail
+    }
+
+    nonisolated static func nonBlankPreservingWhitespace(_ s: String?) -> String? {
+        guard let s, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return s
+    }
+
+    private enum OptionalStringFieldUpdate: Sendable {
+        case unchanged
+        case set(String?)
+    }
+
+    private enum BoolFieldUpdate: Sendable {
+        case unchanged
+        case set(Bool)
+    }
+
+    private struct ParsedMeetingUpdate: Sendable {
+        let customTitleUpdate: OptionalStringFieldUpdate
+        let userNotesUpdate: OptionalStringFieldUpdate
+        let postMeetingNotesUpdate: OptionalStringFieldUpdate
+        let expectedUserNotes: String?
+        let expectedPostMeetingNotes: String?
+        let pinnedUpdate: BoolFieldUpdate
+        let folderUpdate: OptionalStringFieldUpdate
+    }
+
+    private enum ActiveMeetingUpdateOutcome: Sendable {
+        case conflict
+        case updated(didChangeFolder: Bool, previousAliases: MeetingSpeakerAliasMap)
+    }
+
     static func applyMeetingUpdate(
         entry: MeetingEntry,
         params: [String: Any],
+        meetingFolderStore: MeetingFolderStore,
+        dataStore: DataStore,
+        ledger: MeetingAutoFileLedger,
+        orgStore: OrganizationStore,
+        sourceDeviceID: String? = nil,
+        save: (() -> Bool)? = nil
+    ) throws -> Bool {
+        let parsed = ParsedMeetingUpdate(
+            customTitleUpdate: parseCustomTitleUpdate(
+                present: params.keys.contains("customTitle"),
+                raw: params["customTitle"] as? String
+            ),
+            userNotesUpdate: parseNotesFieldUpdate(
+                present: params.keys.contains("userNotes"),
+                raw: params["userNotes"] as? String
+            ),
+            postMeetingNotesUpdate: parseNotesFieldUpdate(
+                present: params.keys.contains("postMeetingNotes"),
+                raw: params["postMeetingNotes"] as? String
+            ),
+            expectedUserNotes: params.keys.contains("expectedUserNotes")
+                ? (Self.nonBlankPreservingWhitespace(params["expectedUserNotes"] as? String) ?? "")
+                : nil,
+            expectedPostMeetingNotes: params.keys.contains("expectedPostMeetingNotes")
+                ? (Self.nonBlankPreservingWhitespace(params["expectedPostMeetingNotes"] as? String) ?? "")
+                : nil,
+            pinnedUpdate: (params["pinned"] as? Bool).map(BoolFieldUpdate.set) ?? .unchanged,
+            folderUpdate: parseFolderUpdate(
+                present: params.keys.contains("folderId"),
+                raw: params["folderId"] as? String
+            )
+        )
+        return try applyParsedMeetingUpdate(
+            entry: entry,
+            update: parsed,
+            meetingFolderStore: meetingFolderStore,
+            dataStore: dataStore,
+            ledger: ledger,
+            orgStore: orgStore,
+            sourceDeviceID: sourceDeviceID,
+            save: save
+        )
+    }
+
+    private static func parseCustomTitleUpdate(
+        present: Bool,
+        raw: String?
+    ) -> OptionalStringFieldUpdate {
+        guard present else { return .unchanged }
+        let sanitized = MeetingTranscriptSupport.sanitizedSingleLineTitle(raw ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return .set(sanitized.isEmpty ? nil : sanitized)
+    }
+
+    private static func parseNotesFieldUpdate(
+        present: Bool,
+        raw: String?
+    ) -> OptionalStringFieldUpdate {
+        guard present else { return .unchanged }
+        let rawText = raw ?? ""
+        let normalized = rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : rawText
+        return .set(normalized)
+    }
+
+    private static func parseFolderUpdate(
+        present: Bool,
+        raw: String?
+    ) -> OptionalStringFieldUpdate {
+        guard present else { return .unchanged }
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
+        return .set(normalized)
+    }
+
+    private static func applyParsedMeetingUpdate(
+        entry: MeetingEntry,
+        update: ParsedMeetingUpdate,
         meetingFolderStore: MeetingFolderStore,
         dataStore: DataStore,
         ledger: MeetingAutoFileLedger,
@@ -674,40 +825,29 @@ extension WebUIBridge {
         let previousSyncUpdatedAt = entry.syncUpdatedAt
         let previousSourceDeviceID = entry.sourceDeviceID
 
-        let hasCustomTitle = params.keys.contains("customTitle")
-        let nextCustomTitle: String? = if hasCustomTitle {
-            {
-                let rawTitle = (params["customTitle"] as? String) ?? ""
-                let sanitized = MeetingTranscriptSupport.sanitizedSingleLineTitle(rawTitle)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                return sanitized.isEmpty ? nil : sanitized
-            }()
-        } else { nil }
+        if let expected = update.expectedUserNotes {
+            let current = Self.nonBlankPreservingWhitespace(entry.userNotes) ?? ""
+            if current != expected {
+                throw MeetingNotesConflictError()
+            }
+        }
+        if let expected = update.expectedPostMeetingNotes {
+            let current = Self.nonBlankPreservingWhitespace(entry.postMeetingNotes) ?? ""
+            if current != expected {
+                throw MeetingNotesConflictError()
+            }
+        }
 
-        let hasUserNotes = params.keys.contains("userNotes")
-        let nextUserNotes: String? = if hasUserNotes {
-            {
-                let raw = (params["userNotes"] as? String) ?? ""
-                return raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : raw
-            }()
-        } else { nil }
-
-        let hasPostMeetingNotes = params.keys.contains("postMeetingNotes")
-        let nextPostMeetingNotes: String? = if hasPostMeetingNotes {
-            {
-                let raw = (params["postMeetingNotes"] as? String) ?? ""
-                return raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : raw
-            }()
-        } else { nil }
-
-        let nextPinned = params["pinned"] as? Bool
-        let didChangeFolder = params.keys.contains("folderId")
-        let nextFolderID: String? = if didChangeFolder {
-            {
-                let rawFolder = (params["folderId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                return (rawFolder?.isEmpty == false) ? rawFolder : nil
-            }()
-        } else { nil }
+        let didChangeFolder: Bool
+        let nextFolderID: String?
+        switch update.folderUpdate {
+        case .unchanged:
+            didChangeFolder = false
+            nextFolderID = nil
+        case .set(let folderID):
+            didChangeFolder = true
+            nextFolderID = folderID
+        }
 
         if didChangeFolder {
             try ledger.reloadIfLoadFailed()
@@ -728,16 +868,24 @@ extension WebUIBridge {
             }
         }
 
-        if hasCustomTitle { entry.customTitle = nextCustomTitle }
-        if hasUserNotes { entry.userNotes = nextUserNotes }
-        if hasPostMeetingNotes { entry.postMeetingNotes = nextPostMeetingNotes }
-        if let nextPinned { entry.pinned = nextPinned }
+        if case .set(let nextCustomTitle) = update.customTitleUpdate {
+            entry.customTitle = nextCustomTitle
+        }
+        if case .set(let nextUserNotes) = update.userNotesUpdate {
+            entry.userNotes = nextUserNotes
+        }
+        if case .set(let nextPostMeetingNotes) = update.postMeetingNotesUpdate {
+            entry.postMeetingNotes = nextPostMeetingNotes
+        }
+        if case .set(let nextPinned) = update.pinnedUpdate {
+            entry.pinned = nextPinned
+        }
         if didChangeFolder {
             meetingFolderStore.assign(folderID: nextFolderID, to: entry)
         }
-        // Stamp offline-sync metadata so this Mac edit wins last-write-wins against the iPhone copy.
+        // Stamp syncUpdatedAt unconditionally so local/processing edits win against stale recorder snapshots.
+        entry.syncUpdatedAt = Date()
         if let sourceDeviceID {
-            entry.syncUpdatedAt = Date()
             entry.sourceDeviceID = sourceDeviceID
         }
 
@@ -774,34 +922,164 @@ extension WebUIBridge {
             guard let rawID = params["id"] as? String, let id = UUID(uuidString: rawID) else {
                 throw BridgeError(errorDescription: "meetings.update needs a valid id")
             }
-            guard let entry = fetchMeetingEntry(id: id, appState: appState) else {
-                throw BridgeError(errorDescription: "Meeting not found.")
-            }
-            let previousAliases = entry.speakerAliases
-            let sourceDeviceID = await appState.localMeetingSyncManager.resolvedLocalDeviceID()
-            let didChangeFolder = try Self.applyMeetingUpdate(
-                entry: entry,
-                params: params,
-                meetingFolderStore: appState.meetingFolderStore,
-                dataStore: appState.dataStore,
-                ledger: .shared,
-                orgStore: .shared,
-                sourceDeviceID: sourceDeviceID
+            let parsedUpdate = ParsedMeetingUpdate(
+                customTitleUpdate: Self.parseCustomTitleUpdate(
+                    present: params.keys.contains("customTitle"),
+                    raw: params["customTitle"] as? String
+                ),
+                userNotesUpdate: Self.parseNotesFieldUpdate(
+                    present: params.keys.contains("userNotes"),
+                    raw: params["userNotes"] as? String
+                ),
+                postMeetingNotesUpdate: Self.parseNotesFieldUpdate(
+                    present: params.keys.contains("postMeetingNotes"),
+                    raw: params["postMeetingNotes"] as? String
+                ),
+                expectedUserNotes: params.keys.contains("expectedUserNotes")
+                    ? (Self.nonBlankPreservingWhitespace(params["expectedUserNotes"] as? String) ?? "")
+                    : nil,
+                expectedPostMeetingNotes: params.keys.contains("expectedPostMeetingNotes")
+                    ? (Self.nonBlankPreservingWhitespace(params["expectedPostMeetingNotes"] as? String) ?? "")
+                    : nil,
+                pinnedUpdate: (params["pinned"] as? Bool).map(BoolFieldUpdate.set) ?? .unchanged,
+                folderUpdate: Self.parseFolderUpdate(
+                    present: params.keys.contains("folderId"),
+                    raw: params["folderId"] as? String
+                )
             )
-            appState.notifyMemorySourceUpdated(type: .meeting, id: entry.id)
-            appState.feedManager.refreshMeeting(entry)
-            if let path = Self.nonEmpty(entry.markdownPath) {
+            let updatedTitleKey: Bool
+            if case .set = parsedUpdate.customTitleUpdate { updatedTitleKey = true } else { updatedTitleKey = false }
+            let updatedNotesKey: Bool
+            if case .set = parsedUpdate.userNotesUpdate { updatedNotesKey = true } else { updatedNotesKey = false }
+            let updatedPostKey: Bool
+            if case .set = parsedUpdate.postMeetingNotesUpdate { updatedPostKey = true } else { updatedPostKey = false }
+
+            let sourceDeviceID = await appState.localMeetingSyncManager.resolvedLocalDeviceID()
+            let updatedEntry: MeetingEntry
+            let previousAliases: MeetingSpeakerAliasMap
+            let didChangeFolder: Bool
+
+            if let manager = appState.meetingRecorderManager,
+               let activeSession = manager.activeSession,
+               activeSession.id == id {
+                let outcome = try await appState.localMeetingSyncManager.serializeMeetingMutation(
+                    for: id
+                ) { @MainActor [weak self] () async throws -> ActiveMeetingUpdateOutcome in
+                    guard let self, let appState = self.appState else {
+                        throw BridgeError(errorDescription: "App state unavailable")
+                    }
+                    guard await appState.canPersistActiveSessionRow(for: activeSession) else {
+                        throw BridgeError(
+                            errorDescription: "This recording no longer owns the meeting because it was deleted or replaced on another device."
+                        )
+                    }
+                    guard let entry = self.fetchMeetingEntry(id: id, appState: appState),
+                          entry.syncDeletedAt == nil,
+                          entry.activeJSONLPath == activeSession.jsonlRelativePath else {
+                        throw BridgeError(
+                            errorDescription: "This recording no longer owns the meeting because it was deleted or replaced on another device."
+                        )
+                    }
+                    let priorAliases = entry.speakerAliases
+                    let folderChanged: Bool
+                    do {
+                        folderChanged = try Self.applyParsedMeetingUpdate(
+                            entry: entry,
+                            update: parsedUpdate,
+                            meetingFolderStore: appState.meetingFolderStore,
+                            dataStore: appState.dataStore,
+                            ledger: .shared,
+                            orgStore: .shared,
+                            sourceDeviceID: sourceDeviceID
+                        )
+                    } catch is MeetingNotesConflictError {
+                        return .conflict
+                    }
+                    if updatedTitleKey {
+                        manager.updateActiveTitle(entry.customTitle)
+                        appState.meetingCompanionState.title = entry.customTitle
+                    }
+                    if updatedNotesKey {
+                        manager.notepad.liveNotes = entry.userNotes ?? ""
+                    }
+                    if updatedPostKey {
+                        manager.notepad.postMeetingNotes = entry.postMeetingNotes ?? ""
+                    }
+                    appState.recordProcessingFieldUpdates(
+                        meetingID: entry.id,
+                        updatedCustomTitle: updatedTitleKey,
+                        customTitleCleared: updatedTitleKey && entry.customTitle == nil,
+                        updatedUserNotes: updatedNotesKey,
+                        userNotesCleared: updatedNotesKey && entry.userNotes == nil,
+                        updatedPostMeetingNotes: updatedPostKey,
+                        postMeetingNotesCleared: updatedPostKey && entry.postMeetingNotes == nil
+                    )
+                    return .updated(didChangeFolder: folderChanged, previousAliases: priorAliases)
+                }
+                switch outcome {
+                case .conflict:
+                    return MeetingNotesConflictDTO(
+                        notesConflict: true,
+                        latest: try await loadMeetingDetail(id: id)
+                    )
+                case .updated(let folderChanged, let priorAliases):
+                    guard let entry = fetchMeetingEntry(id: id, appState: appState) else {
+                        throw BridgeError(errorDescription: "Meeting not found.")
+                    }
+                    updatedEntry = entry
+                    previousAliases = priorAliases
+                    didChangeFolder = folderChanged
+                }
+            } else {
+                guard let entry = fetchMeetingEntry(id: id, appState: appState) else {
+                    throw BridgeError(errorDescription: "Meeting not found.")
+                }
+                previousAliases = entry.speakerAliases
+                do {
+                    didChangeFolder = try Self.applyParsedMeetingUpdate(
+                        entry: entry,
+                        update: parsedUpdate,
+                        meetingFolderStore: appState.meetingFolderStore,
+                        dataStore: appState.dataStore,
+                        ledger: .shared,
+                        orgStore: .shared,
+                        sourceDeviceID: sourceDeviceID
+                    )
+                } catch is MeetingNotesConflictError {
+                    return MeetingNotesConflictDTO(
+                        notesConflict: true,
+                        latest: try await loadMeetingDetail(id: id)
+                    )
+                }
+                updatedEntry = entry
+                let isActiveOrFinalizing = entry.activeJSONLPath != nil
+                    || appState.meetingRecorderManager?.isFinalizing == true
+                if isActiveOrFinalizing {
+                    appState.recordProcessingFieldUpdates(
+                        meetingID: entry.id,
+                        updatedCustomTitle: updatedTitleKey,
+                        customTitleCleared: updatedTitleKey && entry.customTitle == nil,
+                        updatedUserNotes: updatedNotesKey,
+                        userNotesCleared: updatedNotesKey && entry.userNotes == nil,
+                        updatedPostMeetingNotes: updatedPostKey,
+                        postMeetingNotesCleared: updatedPostKey && entry.postMeetingNotes == nil
+                    )
+                }
+            }
+            appState.notifyMemorySourceUpdated(type: .meeting, id: updatedEntry.id)
+            appState.feedManager.refreshMeeting(updatedEntry)
+            if let path = Self.nonEmpty(updatedEntry.markdownPath) {
                 _ = await appState.archiveWriter.patchMeetingArchive(
                     markdownPath: path,
-                    effectiveTitle: entry.displayTitle,
-                    headingTitle: MeetingTranscriptSupport.sanitizedSingleLineTitle(entry.displayTitle),
-                    userNotes: entry.userNotes ?? "",
-                    postMeetingNotes: entry.postMeetingNotes ?? "",
+                    effectiveTitle: updatedEntry.displayTitle,
+                    headingTitle: MeetingTranscriptSupport.sanitizedSingleLineTitle(updatedEntry.displayTitle),
+                    userNotes: updatedEntry.userNotes ?? "",
+                    postMeetingNotes: updatedEntry.postMeetingNotes ?? "",
                     oldSpeakerAliases: previousAliases,
-                    newSpeakerAliases: entry.speakerAliases
+                    newSpeakerAliases: updatedEntry.speakerAliases
                 )
             }
-            appState.appleNotesSyncManager.scheduleAutoSync(for: entry.id)
+            appState.appleNotesSyncManager.scheduleAutoSync(for: updatedEntry.id)
             if didChangeFolder {
                 NotificationCenter.default.post(name: .organizationChanged, object: nil)
             }
@@ -889,6 +1167,11 @@ extension WebUIBridge {
             entry.syncUpdatedAt = Date()
             entry.sourceDeviceID = await appState.localMeetingSyncManager.resolvedLocalDeviceID()
             _ = appState.dataStore.saveChanges()
+            appState.recordProcessingSpeakerAliasUpdate(
+                meetingID: entry.id,
+                speakerKey: p.speakerKey,
+                cleared: trimmedLabel.isEmpty
+            )
 
             if let path = Self.nonEmpty(entry.markdownPath) {
                 _ = await appState.archiveWriter.patchMeetingArchive(

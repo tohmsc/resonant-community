@@ -11,14 +11,16 @@ pub mod dictionary;
 pub mod fillers;
 pub mod formatter;
 pub mod itn;
+pub(crate) mod question_guard;
 pub mod selection_transform;
 pub mod smart_links;
 pub mod spoken_commands;
+pub mod writing_style;
 
 pub use dictionary::{
-    post_paste_diff_learn, CorrectionCandidate, CorrectionClassification, CorrectionDiffEngine,
-    DictionaryCorrectionApplier, DictionaryCorrectionSnapshot, DiffExtractionResult,
-    LearnedCasingApplier,
+    post_paste_diff_learn, restore_canonical_casings, CorrectionCandidate,
+    CorrectionClassification, CorrectionDiffEngine, DictionaryCorrectionApplier,
+    DictionaryCorrectionSnapshot, DiffExtractionResult, LearnedCasingApplier,
 };
 pub use fillers::FillerRemover;
 pub use formatter::{
@@ -34,6 +36,14 @@ pub use selection_transform::{
 };
 pub use smart_links::{SmartLink, SmartLinkProcessor, SmartLinkResult};
 pub use spoken_commands::SpokenCommandProcessor;
+pub use writing_style::{
+    apply_opening_case_policy, apply_post_ai_style_policy, apply_post_ai_style_policy_checked,
+    apply_post_ai_style_policy_checked_for_sender, apply_trailing_period_policy,
+    classify_surface_scope, effective_polish_level, has_valid_target_context,
+    introduced_bullet_list, normalize_writing_style_rules, resolve_writing_style_rule,
+    should_skip_sentence_case_opening, WritingAutoBullets, WritingOpeningCase, WritingStyleRule,
+    WritingStyleScope, WritingTrailingPeriod,
+};
 
 use crate::text_processing::dictionary::is_known_common_word;
 use crate::text_processing::formatter::capitalized_leading_letter;
@@ -74,6 +84,8 @@ pub struct PostProcessingConfiguration {
     pub learned_style_policy: StylePolicy,
     #[serde(default)]
     pub smart_links: Vec<SmartLink>,
+    #[serde(default)]
+    pub email_signoff_name: Option<String>,
 }
 
 impl Default for PostProcessingConfiguration {
@@ -93,6 +105,7 @@ impl Default for PostProcessingConfiguration {
             suppress_leading_capitalization: false,
             learned_style_policy: StylePolicy::INHERIT,
             smart_links: Vec::new(),
+            email_signoff_name: None,
         }
     }
 }
@@ -392,21 +405,29 @@ impl PostProcessor {
                 };
             let mut styled_input = input.to_string();
             if configuration.learned_style_policy.opening_case == OpeningCasePolicy::Lowercase {
-                styled_input = lowercased_opening(&styled_input);
+                styled_input = apply_opening_case_policy(&styled_input, OpeningCasePolicy::Lowercase);
             }
             if configuration.auto_punctuation_enabled
                 && configuration.learned_style_policy.trailing_period == TrailingPeriodPolicy::Omit
             {
-                styled_input = removing_trailing_period(&styled_input);
+                styled_input = apply_trailing_period_policy(&styled_input, TrailingPeriodPolicy::Omit);
             }
-            TextFormatter::finalize(
+            let finalized = TextFormatter::finalize_for_sender(
                 &styled_input,
                 configuration.bullet_points_enabled
                     && configuration.learned_style_policy.list_markers != ListMarkersPolicy::Omit,
                 ensure_trailing_punctuation,
                 capitalize_leading_letters,
                 language,
-            )
+                configuration.email_signoff_name.as_deref(),
+            );
+            if configuration.learned_style_policy.opening_case == OpeningCasePolicy::Lowercase {
+                let written_forms: Vec<String> =
+                    corrections.iter().map(|c| c.written.clone()).collect();
+                restore_canonical_casings(&written_forms, &configuration.learned_word_casings, &finalized)
+            } else {
+                finalized
+            }
         });
 
         // Stage 6: Question inference.
@@ -521,30 +542,6 @@ fn record_unchanged_stage(stage: &str, text: &str, log: &mut StageLog) {
 
 fn is_short_chat_message(text: &str) -> bool {
     !text.contains('\n') && text.split_whitespace().count() <= 12
-}
-
-fn lowercased_opening(text: &str) -> String {
-    for (idx, ch) in text.char_indices() {
-        if ch.is_alphabetic() {
-            if ch.is_uppercase() {
-                let mut out = text.to_string();
-                let lower: String = ch.to_lowercase().collect();
-                out.replace_range(idx..idx + ch.len_utf8(), &lower);
-                return out;
-            }
-            return text.to_string();
-        }
-    }
-    text.to_string()
-}
-
-fn removing_trailing_period(text: &str) -> String {
-    let trimmed = text.trim();
-    if trimmed.ends_with('.') && !trimmed.ends_with("..") {
-        trimmed[..trimmed.len() - 1].to_string()
-    } else {
-        text.to_string()
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2802,6 +2799,15 @@ mod tests {
         };
         let casual = PostProcessor::run("We shipped the build.", &config, &[], None, &[], Some("en"));
         assert_eq!(casual.text, "we shipped the build");
+
+        let nasa = PostProcessor::run("NASA launched e.g.", &config, &[], None, &[], Some("en"));
+        assert_eq!(nasa.text, "NASA launched e.g.");
+
+        let i_ll = PostProcessor::run("I'll check Figma today.", &config, &[DictionaryCorrectionSnapshot::new("figma", "Figma")], None, &[], Some("en"));
+        assert_eq!(i_ll.text, "I'll check Figma today");
+
+        let figma_start = PostProcessor::run("Figma works well.", &config, &[DictionaryCorrectionSnapshot::new("figma", "Figma")], None, &[], Some("en"));
+        assert_eq!(figma_start.text, "Figma works well");
     }
 
     #[test]
@@ -2812,5 +2818,110 @@ mod tests {
         ];
         let res = PostProcessor::run("please open github now", &config, &[], None, &[], Some("en"));
         assert_eq!(res.text, "Please [GitHub](https://github.com/resonant) now.");
+
+        let mut styled_config = PostProcessingConfiguration::default();
+        styled_config.learned_style_policy = StylePolicy {
+            opening_case: OpeningCasePolicy::Lowercase,
+            list_markers: ListMarkersPolicy::Inherit,
+            trailing_period: TrailingPeriodPolicy::Omit,
+        };
+        styled_config.smart_links = vec![
+            SmartLink::new("docs", "https://example.com/acme").with_label("Docs"),
+        ];
+        let dict = [DictionaryCorrectionSnapshot::new("acme", "Acme")];
+        let styled_res =
+            PostProcessor::run("Open docs for acme today.", &styled_config, &dict, None, &[], Some("en"));
+        assert_eq!(
+            styled_res.text,
+            "open [Docs](https://example.com/acme) for Acme today"
+        );
+    }
+
+    #[test]
+    fn pipeline_protects_mixed_case_brand_openings_under_default_policy() {
+        let mut config = PostProcessingConfiguration::default();
+        config.learned_style_policy = StylePolicy::default();
+        config.learned_word_casings =
+            std::collections::HashMap::from([("iphone".to_string(), "iPhone".to_string())]);
+        let dict = [DictionaryCorrectionSnapshot::new("iphone", "iPhone")];
+
+        let single = PostProcessor::run("iphone works well", &config, &dict, None, &[], Some("en"));
+        assert_eq!(single.text, "iPhone works well.");
+
+        let second_line = PostProcessor::run(
+            "hello there\niphone works well",
+            &config,
+            &dict,
+            None,
+            &[],
+            Some("en"),
+        );
+        assert_eq!(second_line.text, "Hello there\niPhone works well.");
+
+        let first_line = PostProcessor::run(
+            "iphone works well\nhello there",
+            &config,
+            &dict,
+            None,
+            &[],
+            Some("en"),
+        );
+        assert_eq!(first_line.text, "iPhone works well\nHello there.");
+    }
+
+    #[test]
+    fn pipeline_smart_bullet_list_respects_opening_case_policy() {
+        let mut default_config = PostProcessingConfiguration::default();
+        default_config.bullet_points_enabled = true;
+        default_config.learned_style_policy = StylePolicy::default();
+        let default_list = PostProcessor::run(
+            "plan: first check tests, second review diff, third ship it",
+            &default_config,
+            &[],
+            None,
+            &[],
+            Some("en"),
+        );
+        assert_eq!(
+            default_list.text,
+            "Plan:\n1. Check tests,\n2. Review diff,\n3. Ship it"
+        );
+
+        let mut lowercase_config = PostProcessingConfiguration::default();
+        lowercase_config.bullet_points_enabled = true;
+        lowercase_config.learned_style_policy = StylePolicy {
+            opening_case: OpeningCasePolicy::Lowercase,
+            list_markers: ListMarkersPolicy::Inherit,
+            trailing_period: TrailingPeriodPolicy::Inherit,
+        };
+        let lowercase_list = PostProcessor::run(
+            "Plan: first check tests, second review diff, third ship it",
+            &lowercase_config,
+            &[],
+            None,
+            &[],
+            Some("en"),
+        );
+        assert_eq!(
+            lowercase_list.text,
+            "plan:\n1. check tests,\n2. review diff,\n3. ship it"
+        );
+    }
+
+    #[test]
+    fn pipeline_preserves_email_closing_signatures_under_always_period_policy() {
+        let mut config = PostProcessingConfiguration::default();
+        config.auto_punctuation_enabled = true;
+        config.learned_style_policy = StylePolicy {
+            opening_case: OpeningCasePolicy::Inherit,
+            list_markers: ListMarkersPolicy::Inherit,
+            trailing_period: TrailingPeriodPolicy::Require,
+        };
+
+        let best = PostProcessor::run("Best,\nAlex", &config, &[], None, &[], Some("en"));
+        assert_eq!(best.text, "Best,\nAlex");
+
+        let thanks = PostProcessor::run("Thanks,\nAlex", &config, &[], None, &[], Some("en"));
+        assert_eq!(thanks.text, "Thanks,\nAlex");
     }
 }

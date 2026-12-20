@@ -53,7 +53,7 @@ final class MeetingRecorderManager {
     var onWarning: ((String) -> Void)?
     var onMicrophoneSilent: ((String) -> Void)?
     var onMicrophoneRecovered: (() -> Void)?
-    var onSystemAudioSilent: (() -> Void)?
+    var onSystemAudioSilent: ((MeetingSystemAudioIssueReason) -> Void)?
     var onSystemAudioRecovered: (() -> Void)?
     var onSystemAudioTransportDetected: ((MeetingAudioTransport) -> Void)?
     var onActiveSpeakerLifecycleHint: ((MeetingActiveSpeakerObserver.LifecycleHint) -> Void)?
@@ -87,6 +87,11 @@ final class MeetingRecorderManager {
     /// Sets the elapsed time the pill and companion show, for captures and tests.
     func debugSetDisplayedElapsedForTesting(_ seconds: TimeInterval) {
         displayedElapsedSeconds = seconds
+    }
+
+    /// Installs a caller-constructed `MeetingSessionInfo` as the active recording session for tests.
+    func debugInstallActiveSession(_ session: MeetingSessionInfo) {
+        lifecycle.markRecordingStarted(session)
     }
     #endif
 
@@ -612,11 +617,11 @@ final class MeetingRecorderManager {
         transcriptionEngine.onFatalError = { [weak self] message in
             self?.onError?(message)
         }
-        transcriptionEngine.onSystemAudioSilent = { [weak self] in
+        transcriptionEngine.onSystemAudioSilent = { [weak self] reason in
             if self?.systemAudioSilentSince == nil {
                 self?.systemAudioSilentSince = Date()
             }
-            self?.onSystemAudioSilent?()
+            self?.onSystemAudioSilent?(reason)
         }
         transcriptionEngine.onSystemAudioRecovered = { [weak self] in
             self?.systemAudioSilentSince = nil
@@ -1403,7 +1408,7 @@ final class MeetingRecorderManager {
         let configuredBackend = SettingsManager.shared.meetingTranscriptionBackend
         let backendKindAtStart: MeetingBackendKind
         if localOnly && configuredBackend == .deepgram {
-            let localCandidates: [MeetingBackendKind] = [.parakeet, .parakeetUltra, .nemotron35Lite, .qwen3, .cohere2Nano, .cohere2, .cohere]
+            let localCandidates: [MeetingBackendKind] = [.parakeet, .parakeetUltra, .nemotron35Lite, .qwen3, .cohere2Nano, .cohere2NanoANE, .cohere2, .cohere]
             guard let fallbackLocal = localCandidates.first(where: { $0.isAvailable && MeetingBackendDownloader.isDownloaded($0) }) else {
                 onError?("Download a local speech model in Settings › Speech Models to transcribe iPhone recordings offline.")
                 lifecycle.finishImport()
@@ -1833,11 +1838,27 @@ final class MeetingRecorderManager {
 
         let rootURL = store.rootURL
         let fileName = store.enrollmentFileName
-        guard let samples = try? await Task.detached(priority: .userInitiated, operation: {
-            try MeetingVoiceProfileStore(rootURL: rootURL, enrollmentFileName: fileName)
-                .loadEnrollmentSamples()
-        }).value,
-        let localEmbedding = try? await offlineDiarizer.embedAudio(samples: samples) else {
+        let resolvedEmbedding: [Float]? = await {
+            if let cached = await Task.detached(priority: .userInitiated, operation: {
+                MeetingVoiceProfileStore(rootURL: rootURL, enrollmentFileName: fileName)
+                    .cachedWeSpeakerEmbedding()
+            }).value {
+                return cached
+            }
+            guard let samples = try? await Task.detached(priority: .userInitiated, operation: {
+                try MeetingVoiceProfileStore(rootURL: rootURL, enrollmentFileName: fileName)
+                    .loadEnrollmentSamples()
+            }).value,
+            let computed = try? await offlineDiarizer.embedAudio(samples: samples) else {
+                return nil
+            }
+            Task.detached(priority: .utility) {
+                MeetingVoiceProfileStore(rootURL: rootURL, enrollmentFileName: fileName)
+                    .saveCachedWeSpeakerEmbedding(computed)
+            }
+            return computed
+        }()
+        guard let localEmbedding = resolvedEmbedding else {
             return nil
         }
 

@@ -260,11 +260,17 @@ describe("IndicatorsScreen", () => {
 
   it("describes the call tab, not the Mac's pill, on Windows", () => {
     expect(glassOnlyPlacard("meetings").name).toBe("Glass Pill");
+    expect(glassOnlyPlacard("dictation", { glassCircle: true }).size).toBe("34×34 pt");
     document.documentElement.classList.add("platform-win");
     try {
       expect(glassOnlyPlacard("dictation").name).toBe("Glass Pill");
+      expect(glassOnlyPlacard("dictation", { glassCircle: true }).name).toBe("Glass Circle");
+      const circle = glassOnlyPlacard("dictation", { glassCircle: true });
+      expect(circle.size).toBe("60×60 px, 66×66 px while recording");
+      expect(circle.line).toContain("60 px circle");
       const tab = glassOnlyPlacard("meetings");
       expect(tab.name).toBe("Glass Tab");
+      expect(glassOnlyPlacard("meetings", { glassCircle: true }).name).toBe("Glass Tab");
       expect(JSON.stringify(tab)).not.toMatch(/Dock|Bottom center|red dot/);
     } finally {
       document.documentElement.classList.remove("platform-win");
@@ -455,5 +461,220 @@ describe("IndicatorsScreen", () => {
     await act(async () => { refreshBtn.click(); });
     await settle();
     expect(q<HTMLSelectElement>('select[aria-label="Indicator display"]')?.value).toBe("1");
+  });
+
+  it("lets users switch between Glass Pill and Glass Circle in Glass-only mode and configure circle controls", async () => {
+    await mock("settings.update", {
+      patch: {
+        glassOnlyIndicators: true,
+        bottomPillLayout: "glass",
+        glassCircleEnabled: false,
+        glassCircleHideWhenIdle: false,
+        glassCirclePositionPinned: false,
+      },
+    });
+    act(() => root.render(createElement(IndicatorsScreen, {})));
+    await settle();
+
+    // Default: Glass Pill with real filmed clip and no circle child switches yet.
+    expect(title()).toBe("Glass Pill");
+    expect(clip()).toBe("listening");
+    expect(q("#sec-glass-form")).not.toBeNull();
+    expect(q('[aria-label="Hide when idle"]')).toBeNull();
+
+    const shapeBtns = [...q('[aria-label="Indicator shape"]')!.querySelectorAll<HTMLButtonElement>("button")];
+    const pillBtn = shapeBtns.find((b) => b.textContent?.includes("Glass Pill"))!;
+    const circleBtn = shapeBtns.find((b) => b.textContent?.includes("Glass Circle"))!;
+    expect(pillBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(circleBtn.getAttribute("aria-pressed")).toBe("false");
+
+    // Switch to Glass Circle: updates placard, shows circle preview + chips, and reveals child controls.
+    act(() => circleBtn.click());
+    await settle();
+    expect(((await mock("settings.full", undefined)) as FullSettings).glassCircleEnabled).toBe(true);
+    expect(title()).toBe("Glass Circle");
+    expect(clip()).toBeNull();
+    expect(q("svg.gc")).not.toBeNull();
+    expect(chips()).toEqual(["Listening", "Hands-free", "Working", "Meeting"]);
+
+    const hideSw = q<HTMLElement>('[aria-label="Hide when idle"]')!;
+    const pinSw = q<HTMLElement>('[aria-label="Pin position"]')!;
+    expect(hideSw).not.toBeNull();
+    expect(pinSw).not.toBeNull();
+    const atDefaultBtn = [...q("#sec-glass-form")!.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("At default spot"));
+    expect(atDefaultBtn?.disabled).toBe(true);
+
+    act(() => hideSw.click());
+    await settle();
+    act(() => pinSw.click());
+    await settle();
+    const afterToggles = (await mock("settings.full", undefined)) as FullSettings;
+    expect(afterToggles.glassCircleHideWhenIdle).toBe(true);
+    expect(afterToggles.glassCirclePositionPinned).toBe(true);
+
+    // When moved off home, Reset position becomes enabled and sends resetGlassCirclePosition.
+    await mock("settings.update", { patch: { isGlassCircleAtHome: false } });
+    act(() => root.unmount());
+    root = createRoot(host);
+    act(() => root.render(createElement(IndicatorsScreen, {})));
+    await settle();
+    const resetBtn = [...q("#sec-glass-form")!.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("Reset position"))!;
+    expect(resetBtn.disabled).toBe(false);
+    act(() => resetBtn.click());
+    await settle();
+    expect(((await mock("settings.full", undefined)) as FullSettings).isGlassCircleAtHome).toBe(true);
+
+    // Switch back to Glass Pill: restores the filmed pill clip.
+    const pillBack = [...q('[aria-label="Indicator shape"]')!.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("Glass Pill"))!;
+    act(() => pillBack.click());
+    await settle();
+    expect(((await mock("settings.full", undefined)) as FullSettings).glassCircleEnabled).toBe(false);
+    expect(title()).toBe("Glass Pill");
+    expect(clip()).toBe("listening");
+    expect(q("svg.gc")).toBeNull();
+  });
+
+  it("offers Capsule and Circle shape controls for Bottom Pill in full museum mode and previews Circle on Meetings wing", async () => {
+    await mock("settings.update", {
+      patch: {
+        glassOnlyIndicators: false,
+        labsAllIndicatorsEnabled: true,
+        dictationIndicatorStyle: "bottomPill",
+        bottomPillLayout: "glass",
+        glassCircleEnabled: false,
+      },
+    });
+    act(() => root.render(createElement(IndicatorsScreen, { initialAnchor: "bottomPill" })));
+    await settle();
+
+    const shapeGroup = q('[aria-labelledby="di-pill-shape"]');
+    expect(shapeGroup).not.toBeNull();
+    const circleShapeBtn = [...shapeGroup!.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("Circle"))!;
+    act(() => circleShapeBtn.click());
+    await settle();
+
+    const saved = (await mock("settings.full", undefined)) as FullSettings;
+    expect(saved).toMatchObject({
+      dictationIndicatorStyle: "bottomPill",
+      dictationAtBottom: true,
+      bottomPillLayout: "glass",
+      glassCircleEnabled: true,
+    });
+    expect(title()).toBe("Glass Circle");
+    expect(q("svg.gc")).not.toBeNull();
+    expect(q('[aria-label="Hide when idle"]')).not.toBeNull();
+    expect(q('[aria-label="Pin position"]')).not.toBeNull();
+
+    // Switching to Meetings wing (screenEdge) while dictation uses bottomPill + glass shows Glass Circle.
+    const meetings = [...host.querySelectorAll<HTMLButtonElement>(".mu-wing")].find((b) => b.textContent?.includes("Meetings"))!;
+    act(() => meetings.click());
+    expect(title()).toBe("Glass Circle");
+    expect(q("svg.gc")).not.toBeNull();
+
+    // Switching layout away from Glass clears glassCircleEnabled so non-Glass layouts/styles don't stay stuck on Circle.
+    const dictation = [...host.querySelectorAll<HTMLButtonElement>(".mu-wing")].find((b) => b.textContent?.includes("Dictation"))!;
+    act(() => dictation.click());
+    const classicBtn = [...q('[aria-labelledby="di-pill-layout"]')!.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Classic")!;
+    act(() => classicBtn.click());
+    await settle();
+    expect(((await mock("settings.full", undefined)) as FullSettings).glassCircleEnabled).toBe(false);
+
+    // Re-enable Glass + Circle, step to Glass Orb and click "Use this": also clears glassCircleEnabled and keeps Meetings on Screen Edge.
+    const glassBtn = [...q('[aria-labelledby="di-pill-layout"]')!.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Glass")!;
+    act(() => glassBtn.click());
+    await settle();
+    const circleBtnAgain = [...q('[aria-labelledby="di-pill-shape"]')!.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("Circle"))!;
+    act(() => circleBtnAgain.click());
+    await settle();
+    act(() => q<HTMLButtonElement>(".mu-arrow.next")!.click());
+    expect(title()).toBe("Glass Orb");
+    act(() => q<HTMLButtonElement>(".mu-use")!.click());
+    await settle();
+    const orbSaved = (await mock("settings.full", undefined)) as FullSettings;
+    expect(orbSaved).toMatchObject({ dictationIndicatorStyle: "glassOrb", glassCircleEnabled: false });
+
+    // Even if glassCircleEnabled were enabled while dictationIndicatorStyle is glassOrb, Meetings Screen Edge does not preview Circle.
+    await mock("settings.update", { patch: { glassCircleEnabled: true } });
+    act(() => root.unmount());
+    root = createRoot(host);
+    act(() => root.render(createElement(IndicatorsScreen, { initialAnchor: "screenEdge" })));
+    await settle();
+    expect(title()).toBe("Screen Edge");
+    expect(q("svg.gc")).toBeNull();
+  });
+
+  it("shows Labs telemetry disclosure before activating Glass Circle when needed and hides it when already enabled or under HIPAA", async () => {
+    await mock("settings.update", {
+      patch: {
+        glassOnlyIndicators: true,
+        glassCircleEnabled: false,
+        analyticsEnabled: true,
+        hipaaMode: false,
+        extendedTelemetryEnabled: false,
+      },
+    });
+    act(() => root.render(createElement(IndicatorsScreen, {})));
+    await settle();
+    expect(q("#sec-glass-form")?.textContent).toContain("Labs telemetry");
+    act(() => root.unmount());
+
+    await mock("settings.update", { patch: { extendedTelemetryEnabled: true } });
+    root = createRoot(host);
+    act(() => root.render(createElement(IndicatorsScreen, {})));
+    await settle();
+    expect(q("#sec-glass-form")?.textContent).not.toContain("Labs telemetry");
+    act(() => root.unmount());
+
+    await mock("settings.update", { patch: { extendedTelemetryEnabled: false, hipaaMode: true } });
+    root = createRoot(host);
+    act(() => root.render(createElement(IndicatorsScreen, {})));
+    await settle();
+    expect(q("#sec-glass-form")?.textContent).not.toContain("Labs telemetry");
+  });
+
+  it("shows Glass Circle controls with Pin position for Dictation on Windows while keeping Meetings on Glass Tab", async () => {
+    await mock("settings.update", {
+      patch: {
+        glassOnlyIndicators: true,
+        bottomPillLayout: "glass",
+        glassCircleEnabled: true,
+        isGlassCircleAtHome: false,
+        glassCirclePositionPinned: false,
+      },
+    });
+    document.documentElement.classList.add("platform-win");
+    try {
+      act(() => root.render(createElement(IndicatorsScreen, {})));
+      await settle();
+
+      expect(title()).toBe("Glass Circle");
+      expect(q("svg.gc")).not.toBeNull();
+      expect(chips()).toEqual(["Listening", "Hands-free", "Working"]);
+      expect(q("#sec-glass-form")).not.toBeNull();
+      expect(q("#sec-glass-form")?.textContent).toContain("top center");
+      expect(q('[aria-label="Hide when idle"]')).not.toBeNull();
+      const pinSw = q<HTMLElement>('[aria-label="Pin position"]');
+      expect(pinSw).not.toBeNull();
+
+      act(() => pinSw!.click());
+      await settle();
+      expect(((await mock("settings.full", undefined)) as FullSettings).glassCirclePositionPinned).toBe(true);
+
+      // Reset position remains enabled and still works while pinned.
+      const resetBtn = [...q("#sec-glass-form")!.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("Reset position"));
+      expect(resetBtn).toBeDefined();
+      expect(resetBtn?.disabled).toBe(false);
+      act(() => resetBtn!.click());
+      await settle();
+      expect(((await mock("settings.full", undefined)) as FullSettings).isGlassCircleAtHome).toBe(true);
+
+      const meetings = [...host.querySelectorAll<HTMLButtonElement>(".mu-wing")].find((b) => b.textContent?.includes("Meetings"))!;
+      act(() => meetings.click());
+      expect(title()).toBe("Glass Tab");
+      expect(q("svg.gc")).toBeNull();
+      expect(q("#sec-glass-form")).toBeNull();
+    } finally {
+      document.documentElement.classList.remove("platform-win");
+    }
   });
 });

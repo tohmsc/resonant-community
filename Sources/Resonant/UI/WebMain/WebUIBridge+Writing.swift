@@ -187,7 +187,7 @@ extension WebUIBridge {
             return await personalizationStatus(appState: appState)
 
         case "personalization.reset":
-            await appState.personalizationMemoryStore.clearPersonalizationMemory()
+            try await appState.resetPersonalizationMemory()
             return await personalizationStatus(appState: appState)
 
         default:

@@ -59,40 +59,12 @@ extension MemoryNote {
     static func formatHabit(_ activation: FormatHabitActivation) -> MemoryNote {
         switch activation.kind {
         case .preference(let id, let category, let scopeKey, let preferredValue):
-            let value = preferredValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            let novelty = "\(category.rawValue):\(scopeKey.lowercased()):\(value.lowercased())"
-            switch category {
-            case .wordCasing, .emailCasing:
-                // All lowercase already: there is no before and after to show.
-                let isLowercase = value.lowercased() == value
-                return .formatHabit(
-                    spoken: isLowercase ? nil : value.lowercased(),
-                    written: isLowercase ? "Writes \(value)" : value,
-                    preferenceID: id.uuidString,
-                    noveltyKey: novelty
-                )
-            case .urlExpansionRevert:
-                let host = scopeKey.trimmingCharacters(in: .whitespacesAndNewlines)
-                let hasHost = !host.isEmpty && host != FormatCorrectionClassifier.globalScope
-                return .formatHabit(
-                    spoken: hasHost ? host : nil,
-                    written: hasHost ? value : "Keeps \(value) as a word",
-                    preferenceID: id.uuidString,
-                    noveltyKey: novelty
-                )
-            case .phoneStyle:
-                return .formatHabit(
-                    written: "Phone numbers your way",
-                    preferenceID: id.uuidString,
-                    noveltyKey: novelty
-                )
-            case .punctuation:
-                return .formatHabit(
-                    written: "Punctuation your way",
-                    preferenceID: id.uuidString,
-                    noveltyKey: novelty
-                )
-            }
+            return MemoryNote.preferenceFormatHabit(
+                id: id,
+                category: category,
+                scopeKey: scopeKey,
+                preferredValue: preferredValue
+            )
         case .stylePolicy(let rule, let surfaceName, let styleKey):
             let name = surfaceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let place = name.isEmpty ? "" : " in \(name)"

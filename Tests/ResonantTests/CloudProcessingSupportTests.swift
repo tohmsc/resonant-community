@@ -27,6 +27,27 @@ final class CloudProcessingSupportTests: XCTestCase {
         )
     }
 
+    func testNormalizeAppKeyUsesAuthoritativeClassifierForChatAndNonChat() {
+        XCTAssertEqual(
+            CloudProcessingSupport.normalizeAppKey(
+                appName: "Google Chrome",
+                bundleId: "com.google.Chrome",
+                windowTitle: "Slackware Linux - Google Chrome",
+                browserURL: "https://www.slackware.com"
+            ),
+            "other"
+        )
+        XCTAssertEqual(
+            CloudProcessingSupport.normalizeAppKey(
+                appName: "Slack",
+                bundleId: "com.tinyspeck.slackmacgap",
+                windowTitle: "#general",
+                browserURL: nil
+            ),
+            "chat"
+        )
+    }
+
     func testEmailCleanupUsesDedicatedPrompt() {
         let profile = CloudProcessingSupport.cleanupPromptProfile(
             appName: "Thunderbird",
@@ -1008,5 +1029,217 @@ final class CloudProcessingSupportTests: XCTestCase {
             - Announce on Friday.
             """
         )
+    }
+
+    func testEmailFullSanitizerAcceptsCompoundAndSplitHolidayClosings() {
+        let original = "Hey Elona, everything worked out just fine. Kind regards and have a great holiday season, Thomas."
+        let singleBlock = """
+        Hey Elona,
+
+        Everything worked out just fine.
+
+        Kind regards and have a great holiday season,
+        Thomas
+        """
+        let splitBlock = """
+        Hey Elona,
+
+        Everything worked out just fine.
+
+        Have a great holiday season.
+
+        Kind regards,
+        Thomas
+        """
+        XCTAssertTrue(
+            CloudProcessingSupport.sanitizePostProcessingOutput(
+                original: original,
+                result: singleBlock,
+                profile: .emailFull
+            ).accepted
+        )
+        XCTAssertTrue(
+            CloudProcessingSupport.sanitizePostProcessingOutput(
+                original: original,
+                result: splitBlock,
+                profile: .emailFull
+            ).accepted
+        )
+    }
+
+    func testEmailFullSanitizerStillRejectsUndictatedCreativeClosing() {
+        let original = "Hey Elona, everything worked out just fine."
+        let invented = """
+        Hey Elona,
+
+        Everything worked out just fine.
+
+        Wishing you a magical break,
+        Thomas
+        """
+        let result = CloudProcessingSupport.sanitizePostProcessingOutput(
+            original: original,
+            result: invented,
+            profile: .emailFull
+        )
+        XCTAssertFalse(result.accepted)
+        XCTAssertEqual(result.reason, "inserted-email-signoff")
+
+        let singleNewlineInvented = CloudProcessingSupport.sanitizePostProcessingOutput(
+            original: "We agreed.",
+            result: "We agreed.\nBest,\nThomas",
+            profile: .emailFull
+        )
+        XCTAssertFalse(singleNewlineInvented.accepted)
+        XCTAssertEqual(singleNewlineInvented.reason, "inserted-email-signoff")
+
+        let longBody = "We reviewed the quarterly roadmap with the partner team and confirmed all deliverables for next week's client launch."
+        let inventedAprilFull = CloudProcessingSupport.sanitizePostProcessingOutput(
+            original: longBody,
+            result: "\(longBody)\n\nBest regards,\nApril",
+            profile: .emailFull
+        )
+        XCTAssertFalse(inventedAprilFull.accepted)
+        XCTAssertEqual(inventedAprilFull.reason, "inserted-email-signoff")
+
+        let inventedAprilFragment = CloudProcessingSupport.sanitizePostProcessingOutput(
+            original: longBody,
+            result: "\(longBody)\nBest regards,\nApril",
+            profile: .emailFragment
+        )
+        XCTAssertFalse(inventedAprilFragment.accepted)
+        XCTAssertEqual(inventedAprilFragment.reason, "inserted-email-signoff")
+
+        let inventedAprilCompound = CloudProcessingSupport.sanitizePostProcessingOutput(
+            original: longBody,
+            result: "\(longBody)\n\nKind regards and have a great weekend,\nApril",
+            profile: .emailFull
+        )
+        XCTAssertFalse(inventedAprilCompound.accepted)
+        XCTAssertEqual(inventedAprilCompound.reason, "inserted-email-signoff")
+
+        let dictatedApril = CloudProcessingSupport.sanitizePostProcessingOutput(
+            original: "\(longBody) Best regards, April.",
+            result: "\(longBody)\n\nBest regards,\nApril",
+            profile: .emailFull,
+            fallbackSenderName: "April"
+        )
+        XCTAssertTrue(dictatedApril.accepted)
+
+        for inventedSuffix in [
+            " Best, Bob.",
+            " Best, April.",
+            " Best regards.",
+            "\n\nBest regards,",
+            " Best Bob.",
+        ] {
+            let outcome = CloudProcessingSupport.sanitizePostProcessingOutput(
+                original: longBody,
+                result: longBody + inventedSuffix,
+                profile: .emailFull
+            )
+            XCTAssertFalse(outcome.accepted, inventedSuffix)
+            XCTAssertEqual(outcome.reason, "inserted-email-signoff", inventedSuffix)
+        }
+
+        for fragmentSuffix in [" Best, Bob.", " Best regards."] {
+            let outcome = CloudProcessingSupport.sanitizePostProcessingOutput(
+                original: longBody,
+                result: longBody + fragmentSuffix,
+                profile: .emailFragment
+            )
+            XCTAssertFalse(outcome.accepted, fragmentSuffix)
+            XCTAssertEqual(outcome.reason, "inserted-email-signoff", fragmentSuffix)
+        }
+
+        let unchangedThanks = "\(longBody) Thanks."
+        XCTAssertTrue(
+            CloudProcessingSupport.sanitizePostProcessingOutput(
+                original: unchangedThanks,
+                result: unchangedThanks,
+                profile: .emailFragment
+            ).accepted
+        )
+
+        for inventedSenderResult in [
+            "\(longBody) Thanks, Bob.",
+            "\(longBody)\n\nThanks,\nBob",
+        ] {
+            let outcome = CloudProcessingSupport.sanitizePostProcessingOutput(
+                original: unchangedThanks,
+                result: inventedSenderResult,
+                profile: .emailFull,
+                fallbackSenderName: "Thomas"
+            )
+            XCTAssertFalse(outcome.accepted, inventedSenderResult)
+            XCTAssertEqual(outcome.reason, "inserted-email-signoff", inventedSenderResult)
+        }
+
+        let swappedSender = CloudProcessingSupport.sanitizePostProcessingOutput(
+            original: "\(longBody) Best regards, Thomas.",
+            result: "\(longBody)\n\nBest regards,\nBob",
+            profile: .emailFull,
+            fallbackSenderName: "Thomas"
+        )
+        XCTAssertFalse(swappedSender.accepted)
+        XCTAssertEqual(swappedSender.reason, "inserted-email-signoff")
+
+        for calendarWishSuffix in [
+            " Have a great weekend, April.",
+            " Wishing you a magical break, April.",
+        ] {
+            let outcome = CloudProcessingSupport.sanitizePostProcessingOutput(
+                original: longBody,
+                result: longBody + calendarWishSuffix,
+                profile: .emailFull
+            )
+            XCTAssertFalse(outcome.accepted, calendarWishSuffix)
+            XCTAssertEqual(outcome.reason, "inserted-email-signoff", calendarWishSuffix)
+        }
+
+        let bareBlock = CloudProcessingSupport.sanitizePostProcessingOutput(
+            original: "\(longBody) Best regards,",
+            result: "\(longBody)\n\nBest regards,",
+            profile: .emailFull
+        )
+        XCTAssertTrue(bareBlock.accepted)
+        XCTAssertEqual(bareBlock.text, "\(longBody)\n\nBest regards,")
+    }
+
+    func testEmailFullSanitizerAcceptsCommaFreeDictatedClosings() {
+        XCTAssertTrue(
+            CloudProcessingSupport.sanitizePostProcessingOutput(
+                original: "Hi Sarah, we met. Best Thomas.",
+                result: "Hi Sarah,\n\nWe met.\n\nBest,\nThomas",
+                profile: .emailFull
+            ).accepted
+        )
+        XCTAssertTrue(
+            CloudProcessingSupport.sanitizePostProcessingOutput(
+                original: "We agreed. Wishing you a bright 2027 Thomas.",
+                result: "We agreed.\n\nWishing you a bright 2027,\nThomas",
+                profile: .emailFull
+            ).accepted
+        )
+    }
+
+    func testDirectAICleanupPromptIncludesEmailFormattingOnlyForFullEmail() {
+        let emailPrompt = CloudProcessingSupport.directAICleanupPrompt(for: .clean, profile: .emailFull)
+        let defaultPrompt = CloudProcessingSupport.directAICleanupPrompt(for: .clean, profile: .default)
+        XCTAssertTrue(emailPrompt.contains("Email formatting (use newline characters):"))
+        XCTAssertFalse(defaultPrompt.contains("Email formatting (use newline characters):"))
+    }
+
+    func testEmailModeTreatsParenthesizedResonantFooterAsBoilerplate() {
+        let mode = CloudProcessingSupport.emailDictationMode(
+            transcript: "Thanks for the update.",
+            focusedFieldContent: "Sent with Resonant (https://www.onresonant.com/?utm_source=resonant_email_signature)",
+            appName: "Brave Browser",
+            bundleId: "com.brave.Browser",
+            windowTitle: "Proton Mail",
+            browserURL: "https://mail.proton.me/u/0/inbox",
+            fallbackSenderName: "Thomas"
+        )
+        XCTAssertEqual(mode, .fullEmail)
     }
 }

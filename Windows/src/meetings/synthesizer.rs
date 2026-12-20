@@ -165,6 +165,25 @@ fn parse_timestamp_secs(ts: &str) -> Option<f64> {
     }
 }
 
+pub(crate) fn extract_human_anchors(notes: &str) -> Vec<String> {
+    notes
+        .trim()
+        .lines()
+        .map(|l| {
+            let t = l.trim();
+            t.strip_prefix("- [ ] ")
+                .or_else(|| t.strip_prefix("- [x] "))
+                .or_else(|| t.strip_prefix("- [X] "))
+                .or_else(|| t.strip_prefix("- "))
+                .or_else(|| t.strip_prefix("* "))
+                .unwrap_or(t)
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 pub enum LocalMeetingNoteSynthesizer {}
 
 impl LocalMeetingNoteSynthesizer {
@@ -179,7 +198,7 @@ impl LocalMeetingNoteSynthesizer {
     }
 
     pub fn synthesize_with_screens(
-        title: &str,
+        _title: &str,
         lines: &[MeetingTranscriptLine],
         user_notes: &str,
         template: &MeetingTemplate,
@@ -217,34 +236,23 @@ impl LocalMeetingNoteSynthesizer {
         let mut action_items = extract_local_action_items(user_notes, lines, &[]);
         action_items.truncate(max_items.max(8));
 
-        let summary = if !user_notes.trim().is_empty() {
-            format!(
-                "{} ({} utterances transcribed). {}",
-                title,
-                lines.len(),
-                user_notes.lines().next().unwrap_or("")
-            )
-        } else if let Some(first) = lines.first() {
-            format!("{}: {}", title, first.text)
-        } else if !screen_scenes.is_empty() {
-            let count = screen_scenes.len();
-            format!(
-                "{title}: {count} shared screen{} captured.",
-                if count == 1 { "" } else { "s" }
-            )
-        } else {
-            format!("{title}: No speech captured.")
-        };
-
         let mut sections_md = Vec::new();
+        let raw_anchors = extract_human_anchors(user_notes);
+        if !raw_anchors.is_empty() {
+            let anchors: Vec<String> = raw_anchors.into_iter().map(|s| format!("- **{s}**")).collect();
+            let heading = if lines.is_empty() {
+                "## Notes"
+            } else {
+                "## Your Notes, Expanded"
+            };
+            sections_md.push(format!("{heading}\n{}", anchors.join("\n")));
+        }
+
         for spec in &template.sections {
             let mut body = Vec::new();
             match spec.kind {
                 SectionKind::Overview => {
-                    body.push(format!("- {summary}"));
-                    if !user_notes.trim().is_empty() {
-                        body.push(format!("- **Your Notes**: {}", user_notes.trim().replace('\n', " ")));
-                    }
+                    continue;
                 }
                 SectionKind::Topics | SectionKind::KeyPoints | SectionKind::Custom => {
                     for p in key_points.iter().take(max_items) {
@@ -277,7 +285,7 @@ impl LocalMeetingNoteSynthesizer {
                 }
             }
             if body.is_empty() {
-                body.push("- None captured.".to_string());
+                body.push("*None captured.*".to_string());
             }
             sections_md.push(format!("## {}\n{}", spec.title, body.join("\n")));
         }
@@ -291,9 +299,15 @@ impl LocalMeetingNoteSynthesizer {
             sections_md.push(format!("## Shared Screens\n{}", screen_bullets.join("\n")));
         }
 
+        let enhanced_notes = if sections_md.is_empty() {
+            "No notes or speech captured yet.".to_string()
+        } else {
+            sections_md.join("\n\n")
+        };
+
         SynthesizedNotes {
-            summary,
-            enhanced_notes: sections_md.join("\n\n"),
+            summary: String::new(),
+            enhanced_notes,
             action_items,
             engine_name: Some("Built-in Local Engine".to_string()),
         }
@@ -470,5 +484,90 @@ mod tests {
         );
         assert!(empty_synth.action_items.is_empty());
         assert!(empty_synth.enhanced_notes.contains("*No action items.*"));
+    }
+
+    #[test]
+    fn local_synthesizer_produces_empty_summary_and_no_overview_noise() {
+        let general_tpl = MeetingTemplate::built_in_templates()
+            .into_iter()
+            .find(|t| t.id == "default")
+            .unwrap();
+        let lines = vec![
+            MeetingTranscriptLine {
+                speaker_label: "Speaker 1".into(),
+                text: "Yeah hmm because the thing we need to build is the demo.".into(),
+                offset_seconds: 15.0,
+            },
+            MeetingTranscriptLine {
+                speaker_label: "Them".into(),
+                text: "Need to get the thing done person by person.".into(),
+                offset_seconds: 45.0,
+            },
+        ];
+        let enhanced = LocalMeetingNoteSynthesizer::synthesize(
+            "Claudathon Prep",
+            &lines,
+            "Split demo and backend work",
+            &general_tpl,
+            MeetingSummaryStyle::DetailedNotes,
+        );
+        assert_eq!(enhanced.summary, "");
+        assert!(!enhanced.enhanced_notes.contains("focused on"));
+        assert!(!enhanced.enhanced_notes.contains("## Overview"));
+
+        // Transcript-only local synthesis with casual remarks must produce an empty feed preview
+        // rather than leaking `- [0:15] **Speaker 1**: ...` or `*None captured.*` placeholders.
+        let casual_lines = vec![
+            MeetingTranscriptLine {
+                speaker_label: "Speaker 1".into(),
+                text: "Yeah hmm we talked through the demo layout and pacing.".into(),
+                offset_seconds: 15.0,
+            },
+            MeetingTranscriptLine {
+                speaker_label: "Them".into(),
+                text: "Sounds reasonable, catching up again next week.".into(),
+                offset_seconds: 45.0,
+            },
+        ];
+        let synth_only = LocalMeetingNoteSynthesizer::synthesize(
+            "Claudathon Prep",
+            &casual_lines,
+            "",
+            &general_tpl,
+            MeetingSummaryStyle::DetailedNotes,
+        );
+        assert!(synth_only.action_items.is_empty());
+        assert!(synth_only.enhanced_notes.contains("- [0:15] **Speaker 1**:"));
+        assert!(synth_only.enhanced_notes.contains("*None captured.*"));
+        let preview_only = crate::meetings::summary_gist::feed_preview(
+            Some(&synth_only.summary),
+            Some(&synth_only.enhanced_notes),
+            None,
+            None,
+            "Claudathon Prep",
+        );
+        assert_eq!(preview_only, "");
+
+        // Legacy `- None captured.` placeholder + Windows `- [0:15] **Speaker 1**:` lines also yield empty.
+        assert_eq!(
+            crate::meetings::summary_gist::feed_preview(
+                None,
+                Some("## Key Discussion Points\n- [0:15] **Speaker 1**: Yeah hmm...\n\n## Decisions\n- None captured."),
+                None,
+                None,
+                "Claudathon Prep",
+            ),
+            ""
+        );
+
+        // When the user captured notes, feed preview surfaces the user note cleanly.
+        let preview_with_notes = crate::meetings::summary_gist::feed_preview(
+            Some(&enhanced.summary),
+            Some(&enhanced.enhanced_notes),
+            Some("Split demo and backend work"),
+            None,
+            "Claudathon Prep",
+        );
+        assert_eq!(preview_with_notes, "Split demo and backend work");
     }
 }

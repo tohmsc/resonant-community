@@ -16,6 +16,9 @@ enum GlassPillMetrics {
     static let gap: CGFloat = 8
     static let inset: CGFloat = 6.5
     static let cornerRadius: CGFloat = 17
+    /// A disc follows the pill's curve at 6.5; square-ended words need 13.
+    static let textInset: CGFloat = glyph
+    static let textTrailingPadding: CGFloat = textInset - inset
 
     static let barCount = 15
     static let barWidth: CGFloat = 2
@@ -307,6 +310,38 @@ struct GlassPillPalette: Equatable, Sendable {
 
     func restingBar(opacity: Double) -> Color {
         ink.opacity(opacity * restingBarStrength)
+    }
+
+    /// The line under a problem's message, and its `×` at rest: a step
+    /// stronger than `detail`, which stays as it is for the menus.
+    var issueDetail: Color {
+        switch kind {
+        case .darkHud: .white.opacity(0.66)
+        case .clearLight: Self.warmInk.opacity(0.68)
+        case .clearDark: .white.opacity(0.70)
+        }
+    }
+
+    /// A problem's main action: the ink inverted into a solid tile.
+    var issueTileFill: Color {
+        switch kind {
+        case .darkHud, .clearDark: .white.opacity(0.92)
+        case .clearLight: Self.warmInk.opacity(0.88)
+        }
+    }
+
+    var issueTileFillHover: Color {
+        switch kind {
+        case .darkHud, .clearDark: .white
+        case .clearLight: Self.warmInk.opacity(0.96)
+        }
+    }
+
+    var issueTileText: Color {
+        switch kind {
+        case .darkHud, .clearDark: Self.warmInk
+        case .clearLight: .white
+        }
     }
 
     /// The warm near-black the pill's dark glass is made of, as ink.
@@ -1288,13 +1323,24 @@ struct GlassPillGooShape: Shape {
         guard let blob, pill.width > 0, blob.rise > 0.001 || blob.spread > 0.001 else {
             return Path(CGPath(roundedRect: pill, cornerWidth: pillRadius, cornerHeight: pillRadius, transform: nil))
         }
-        // The surface and the glass's own fill ask for the same frame.
+        // The surface and the glass's own fill ask for the same frame; static open/hover
+        // frames also repeat across transitions. Keep a bounded 32-entry LRU cache.
         let key = Frame(size: pill.size, radius: pillRadius, blob: blob)
         let local = cache.withLock { state -> CGPath in
-            if let last = state.last, last.frame == key { return last.path }
+            if let hitIndex = state.entries.firstIndex(where: { $0.frame == key }) {
+                let entry = state.entries[hitIndex]
+                if hitIndex != state.entries.count - 1 {
+                    state.entries.remove(at: hitIndex)
+                    state.entries.append(entry)
+                }
+                return entry.path
+            }
             let path = GlassPillLiquid(pillSize: pill.size, pillRadius: pillRadius, blob: blob)
                 .outline(using: &state.scratch)
-            state.last = (key, path)
+            if state.entries.count >= 32 {
+                state.entries.removeFirst()
+            }
+            state.entries.append((key, path))
             return path
         }
         var shift = CGAffineTransform(translationX: pill.minX, y: pill.minY)
@@ -1308,7 +1354,7 @@ struct GlassPillGooShape: Shape {
     }
 
     private struct Cache {
-        var last: (frame: Frame, path: CGPath)?
+        var entries: [(frame: Frame, path: CGPath)] = []
         var scratch = GlassPillLiquid.Scratch()
     }
 
@@ -1926,7 +1972,7 @@ struct GlassPillModelDisc: View {
             Circle()
                 .strokeBorder(accent.opacity(0.55), lineWidth: 1.25)
         } else {
-            TimelineView(.animation) { context in
+            TimelineView(.animation(minimumInterval: SystemLoadMonitor.shared.level.animationInterval(1.0 / 30.0))) { context in
                 let turn = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 0.8) / 0.8
                 Circle()
                     .trim(from: 0, to: 0.17)
@@ -2102,7 +2148,8 @@ struct GlassPillWaveform: View {
             if let fixedHeights {
                 Self.bars(heights: fixedHeights, opacities: nil, accent: accent, ink: palette.bar)
             } else {
-                TimelineView(.animation) { context in
+                let interval = SystemLoadMonitor.shared.level.animationInterval(mode == .working ? (1.0 / 24.0) : (1.0 / 30.0))
+                TimelineView(.animation(minimumInterval: interval, paused: reduceMotion && mode == .working)) { context in
                     let (voice, resolvedAccent) = sampleInput()
                     let frame = advance(to: context.date.timeIntervalSinceReferenceDate, voice: voice)
                     Self.bars(heights: frame.heights, opacities: frame.opacities, accent: resolvedAccent, ink: palette.bar)
@@ -2193,23 +2240,29 @@ struct GlassPillStateSlot: View {
 
     let glyph: Glyph
     var isWarning = false
+    /// The room is loud (see `RecordingNoiseGlyph`).
+    var isNoisy = false
     var opacity: Double = 0.8
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.glassPillPalette) private var palette
 
     var body: some View {
-        Image(systemName: glyph.symbolName)
-            .font(.system(size: glyph == .command ? 10 : 12, weight: .medium))
-            .foregroundStyle(isWarning || glyph == .warning ? palette.warning : palette.ink.opacity(opacity))
-            .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
-            .frame(width: GlassPillMetrics.disc, height: GlassPillMetrics.disc)
-            .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.3, dampingFraction: 0.7), value: glyph)
+        RecordingNoiseGlyph(
+            symbolName: glyph.symbolName,
+            ink: isWarning || glyph == .warning ? palette.warning : palette.ink.opacity(opacity),
+            tint: palette.warning,
+            isNoisy: isNoisy && !isWarning
+        )
+        .font(.system(size: glyph == .command ? 10 : 12, weight: .medium))
+        .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+        .frame(width: GlassPillMetrics.disc, height: GlassPillMetrics.disc)
+        .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.3, dampingFraction: 0.7), value: glyph)
     }
 }
 
 /// The state slot while recording. It brightens with your voice and turns
-/// amber for a fallback mic. Hovering it grows the mic menu out of the pill.
+/// amber for a fallback mic, or from below in a loud room. Hovering it grows the mic menu out of the pill.
 struct GlassPillRecordingSlot: View {
     let coordinator: NotchCoordinator
     let glyph: GlassPillStateSlot.Glyph
@@ -2224,10 +2277,13 @@ struct GlassPillRecordingSlot: View {
         let level = Double(min(max(coordinator.audioLevel, 0), 1))
         let isSilent = coordinator.isAudioInputSilent
         let isWarning = hasProblem || (info.map(MicSwitcherPolicy.glyphIsWarning) ?? false)
+        let isNoisy = coordinator.noiseWarning.isActive
+        let label = info.map(MicSwitcherPolicy.accessibilityLabel) ?? "Recording"
 
         GlassPillStateSlot(
             glyph: glyph,
             isWarning: isWarning,
+            isNoisy: isNoisy,
             opacity: isSilent ? 0.4 : 0.6 + 0.4 * level
         )
         .opacity(glyphOpacity)
@@ -2235,7 +2291,7 @@ struct GlassPillRecordingSlot: View {
             AlwaysActiveHoverOverlay { hovering, _ in onHover(hovering) }
         }
         .accessibilityElement()
-        .accessibilityLabel(info.map(MicSwitcherPolicy.accessibilityLabel) ?? "Recording")
+        .accessibilityLabel(isNoisy ? "\(label). \(RecordingNoiseCopy.title)" : label)
         .accessibilityAction(named: "Change microphone", onOpenMenu)
     }
 }
@@ -2500,12 +2556,39 @@ struct GlassPillMotion: Equatable, Sendable {
 @Observable
 final class GlassPillHoverModel {
     /// The menu being drawn. Stays set while it flows back into the pill.
-    private(set) var zone: GlassPillZone?
+    private(set) var zone: GlassPillZone? {
+        didSet { if zone != .mic { micNoiseLatch = .unset } }
+    }
     private(set) var isOpen = false
     /// True while the drop is actively opening, sliding, or closing; pauses idle TimelineViews at rest.
     private(set) var isAnimating = false
 
-    @ObservationIgnored private var hovered: Set<String> = []
+    /// The pointer is on the pill or on the menu that is out.
+    private(set) var isHeld = false
+    /// True when the current menu opened automatically (live words, noise notice, etc.).
+    private(set) var isOpenedByResting = false
+    /// The menu the pointer is holding out, if any.
+    var heldZone: GlassPillZone? { isHeld ? zone : nil }
+    /// The active zone when either hovered or explicitly opened (e.g. via VoiceOver).
+    var interactiveZone: GlassPillZone? {
+        if isHeld { return zone }
+        return (isOpen && !isOpenedByResting) ? zone : nil
+    }
+    /// True while the open mic menu has reserved footer space for the noise warning.
+    var micMenuReservesNoiseSpace: Bool {
+        zone == .mic && micNoiseLatch == .noisy
+    }
+
+    private enum MicNoiseLatch {
+        case unset
+        case quiet
+        case noisy
+    }
+
+    @ObservationIgnored private var micNoiseLatch: MicNoiseLatch = .unset
+    @ObservationIgnored private var hovered: Set<String> = [] {
+        didSet { if isHeld == hovered.isEmpty { isHeld.toggle() } }
+    }
     @ObservationIgnored private var closeTask: Task<Void, Never>?
     @ObservationIgnored private var motion = GlassPillMotion()
     @ObservationIgnored private var lastFrameTime: TimeInterval?
@@ -2591,6 +2674,10 @@ final class GlassPillHoverModel {
     }
 
     func open(_ newZone: GlassPillZone) {
+        openZone(newZone, openedByResting: false)
+    }
+
+    private func openZone(_ newZone: GlassPillZone, openedByResting: Bool) {
         closeTask?.cancel()
         closeTask = nil
         let wasOpen = isOpen
@@ -2612,7 +2699,9 @@ final class GlassPillHoverModel {
             zone = newZone
         }
         isOpen = true
+        isOpenedByResting = openedByResting
         if !sameZone || !wasOpen {
+            micNoiseLatch = .unset
             if lastFrameTime == nil {
                 transitionStartedAt = Date.timeIntervalSinceReferenceDate
             }
@@ -2629,7 +2718,8 @@ final class GlassPillHoverModel {
         restingZone = newZone
         guard hovered.isEmpty else { return }
         if let newZone {
-            if !isOpen || zone != newZone { open(newZone) }
+            if isOpen, !isOpenedByResting, zone != newZone { return }
+            if !isOpen || zone != newZone { openZone(newZone, openedByResting: true) }
         } else if let previous, isOpen, zone == previous {
             close()
         }
@@ -2654,11 +2744,16 @@ final class GlassPillHoverModel {
         guard zone != nil else { return }
         if !immediately, let restingZone {
             // A menu picked from goes back to the words, not into the pill.
-            if zone != restingZone { open(restingZone) }
+            if zone != restingZone {
+                openZone(restingZone, openedByResting: true)
+            } else {
+                isOpenedByResting = true
+            }
             return
         }
         let wasOpen = isOpen
         isOpen = false
+        isOpenedByResting = false
         if immediately {
             motion = GlassPillMotion()
             lastFrameTime = nil
@@ -2683,6 +2778,27 @@ final class GlassPillHoverModel {
     /// sent to another part they can dissolve out while it slides.
     func showing(_ content: GlassPillMenuContent) {
         lastContent = content
+    }
+
+    /// Latches the microphone menu's noise footer for the duration of one open
+    /// session so rows never shift under the pointer when noise starts or clears.
+    func micMenuShowsNoise(liveIsNoisy: Bool) -> Bool {
+        guard zone == .mic else { return false }
+        switch micNoiseLatch {
+        case .unset:
+            micNoiseLatch = liveIsNoisy ? .noisy : .quiet
+            return liveIsNoisy
+        case .quiet:
+            return false
+        case .noisy:
+            return true
+        }
+    }
+
+    /// True while a menu that came out by itself flows back with nobody
+    /// pointing: it keeps what it said instead of changing on the way in.
+    func isReturning(_ content: GlassPillMenuContent) -> Bool {
+        !isHeld && lastContent == content
     }
 
     /// True when the icon the menu carries is the glyph the pill shows.
@@ -2796,11 +2912,16 @@ final class GlassPillHoverModel {
             self.closeTask = nil
             if self.hovered.isEmpty, self.isOpen, let resting = self.restingZone {
                 // Back to the words: the same drop slides home.
-                if self.zone != resting { self.open(resting) }
+                if self.zone != resting {
+                    self.openZone(resting, openedByResting: true)
+                } else {
+                    self.isOpenedByResting = true
+                }
                 return
             }
             if self.hovered.isEmpty, self.isOpen {
                 self.isOpen = false
+                self.isOpenedByResting = false
                 if self.lastFrameTime == nil {
                     self.transitionStartedAt = Date.timeIntervalSinceReferenceDate
                 }
@@ -3103,25 +3224,24 @@ enum GlassPillMeetingQuickAction: Equatable, Sendable {
 enum GlassPillMenuContent: Equatable {
     case models([GlassPillModelOption])
     case meetingQuickBar(isPaused: Bool, isNotesOpen: Bool)
-    case mics([MicSwitcherOption], pendingName: String?)
+    case mics([MicSwitcherOption], pendingName: String?, isNoisy: Bool = false, reservesNoteSpace: Bool = false)
     case meetingMics([MicSwitcherOption], listeningFrom: GlassPillListeningFrom)
     /// What you've said so far, or how to stop when there are no words yet.
     case words(String, isHint: Bool)
+    /// The room is too loud to hear you over: out for a moment by itself.
+    case noise
     /// A problem and its fix, out of the hazard in the right disc.
     case issue(GlassPillIssue)
     /// Something Resonant just remembered, on one quiet row.
     case whisper(GlassPillWhisper)
 
     static let wordsFont = NSFont.systemFont(ofSize: 12, weight: .medium)
-    static let wordsInset: CGFloat = 13
+    static let wordsInset: CGFloat = GlassPillMetrics.textInset
     /// The words bubble is one row, never two. It reaches past the pill on
     /// both sides as you speak, up to the menu's 233 plus the pill's 34.
     static let wordsMaxWidth: CGFloat = GlassPillMenuGeometry.width + GlassPillMetrics.height
-    /// How far in from each edge the words dissolve (blur, then fade) once
-    /// they overflow: the pill's height (34) on the left where old words leave,
-    /// and a disc (21) on the right so the 21 pt right feather mirrors the left
-    /// dissolve's perceptual inset, keeping visible text optically centred while
-    /// incoming words softly blur in and settled words stay crisp.
+    /// How far in from each edge overflowing words dissolve (blur, then fade):
+    /// a pill height (34) where old words leave, a disc (21) where new ones arrive.
     static let wordsLeadingFeather: CGFloat = GlassPillMetrics.height
     static let wordsTrailingFeather: CGFloat = GlassPillMetrics.disc
 
@@ -3154,9 +3274,43 @@ enum GlassPillMenuContent: Equatable {
 
     var prefersCentredMenu: Bool {
         switch self {
-        case .meetingQuickBar, .issue, .words, .whisper: true
+        case .meetingQuickBar, .issue, .words, .noise, .whisper: true
         case .models, .mics, .meetingMics: false
         }
+    }
+
+    /// The line under the mics. A pick just made outranks the noise: it is
+    /// what the person did about it.
+    static func micsNote(pendingName: String?, isNoisy: Bool) -> String? {
+        if pendingName != nil { return "Switches when you next start talking" }
+        return isNoisy ? RecordingNoiseCopy.note : nil
+    }
+
+    /// True only when the mic menu actually renders the loud-noise footer note
+    /// (at least one selectable device and not overridden by a pending pick).
+    static func micsShowsNoiseFooter(
+        options: [MicSwitcherOption],
+        pendingName: String?,
+        isNoisy: Bool
+    ) -> Bool {
+        !options.isEmpty && micsNote(pendingName: pendingName, isNoisy: isNoisy) == RecordingNoiseCopy.note
+    }
+
+    /// Caps displayed microphones so a 21 pt footer note never pushes the drop
+    /// past `GlassPillGooShape.topMargin` (164 pt) or the 210 pt pill panel,
+    /// while keeping the currently selected microphone visible.
+    static func visibleMicOptions(
+        _ options: [MicSwitcherOption],
+        hasNote: Bool
+    ) -> [MicSwitcherOption] {
+        let limit = hasNote ? max(1, GlassPillMenuGeometry.maxRows - 1) : GlassPillMenuGeometry.maxRows
+        var listed = Array(options.prefix(limit))
+        if !listed.contains(where: \.isSelected),
+           let selected = options.first(where: \.isSelected),
+           !listed.isEmpty {
+            listed[listed.count - 1] = selected
+        }
+        return listed
     }
 
     /// True when the drop contains clickable controls and should capture pointer events.
@@ -3169,7 +3323,7 @@ enum GlassPillMenuContent: Equatable {
             return issue.isInteractive
         case .whisper(let whisper):
             return !whisper.whisper.actions(hovered: true).isEmpty
-        case .words:
+        case .words, .noise:
             return false
         }
     }
@@ -3180,10 +3334,13 @@ enum GlassPillMenuContent: Equatable {
             return CGSize(width: width, height: GlassPillMenuGeometry.menuHeight(rows: options.count))
         case .meetingQuickBar:
             return CGSize(width: Self.quickBarWidth, height: GlassPillMetrics.height)
-        case .mics(let options, let pendingName):
+        case .mics(let options, let pendingName, let isNoisy, let reservesNoteSpace):
+            let hasNote = Self.micsNote(pendingName: pendingName, isNoisy: isNoisy) != nil
+            let reservesSpace = reservesNoteSpace || hasNote
+            let visible = Self.visibleMicOptions(options, hasNote: reservesSpace)
             return CGSize(
                 width: width,
-                height: GlassPillMenuGeometry.menuHeight(rows: options.count, extra: pendingName == nil ? 0 : Self.noteHeight)
+                height: GlassPillMenuGeometry.menuHeight(rows: visible.count, extra: reservesSpace ? Self.noteHeight : 0)
             )
         case .meetingMics(let options, _):
             let rows = min(options.count, Self.maxMeetingMicRows)
@@ -3198,6 +3355,8 @@ enum GlassPillMenuContent: Equatable {
         case .words(let text, _):
             // Always one row, exactly as tall as the pill.
             return Self.wordsSize(text)
+        case .noise:
+            return RecordingNoiseLayout.dropSize
         case .whisper(let whisper):
             return whisper.size
         }
@@ -3311,6 +3470,140 @@ struct GlassPillWordsStream: View {
     }
 }
 
+/// The inside of a problem's drop: what is wrong (and any detail or
+/// progress) set from the leading edge, a quiet `×` in the corner, and the
+/// actions as tiles along the bottom. Every measure comes from
+/// `GlassPillIssue.layout`, so the drop is exactly as large as its contents.
+struct GlassPillIssueDropView: View {
+    let issue: GlassPillIssue
+    var onFix: (GlassPillIssue.Solution) -> Void = { _ in }
+    var onDismiss: () -> Void = {}
+
+    @Environment(\.glassPillMenuReveal) private var reveal
+    @Environment(\.glassPillPalette) private var palette
+
+    private typealias M = GlassPillIssue.LayoutMetrics
+
+    var body: some View {
+        let layout = issue.layout
+        // Nothing is shown until the drop can hold it whole: no word is
+        // ever cut by the edge, and the fix never shows before its drop.
+        let fit = GlassPillIssue.fit(drop: reveal.drop.size, full: layout.size)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: M.percentGap) {
+                Text(issue.message)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(palette.primary)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(layout.messageLines)
+                    .truncationMode(.tail)
+                    .frame(width: layout.messageColumnWidth, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                if layout.percentInHeader {
+                    percent
+                }
+            }
+            .frame(height: layout.messageHeight, alignment: .center)
+            .padding(.leading, M.headerHorizontalInset)
+            .padding(.top, M.headerTopInset)
+            .riding(reveal, centreY: layout.messageCentreY)
+
+            if issue.hasDetail, let detail = issue.detail {
+                HStack(alignment: .firstTextBaseline, spacing: M.percentGap) {
+                    Text(detail)
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(palette.issueDetail)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(layout.detailLines)
+                        .truncationMode(.tail)
+                        .frame(width: layout.detailColumnWidth, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if layout.showsPercent {
+                        percent
+                    }
+                }
+                .frame(height: layout.detailHeight, alignment: .center)
+                .padding(.leading, M.headerHorizontalInset)
+                .padding(.top, M.detailGap)
+                .riding(reveal, centreY: layout.detailCentreY)
+            }
+
+            if issue.hasProgressRow {
+                Group {
+                    if let progress = issue.progress {
+                        GlassPillIssueProgress(progress: progress, expandsToFill: true)
+                    } else {
+                        GlassPillIndeterminateProgress(expandsToFill: true)
+                    }
+                }
+                .padding(.horizontal, M.headerHorizontalInset)
+                .padding(.top, M.progressGap)
+                .riding(reveal, centreY: layout.progressCentreY)
+            }
+
+            if issue.hasActionTiles {
+                HStack(spacing: M.tileGap) {
+                    ForEach(Array(issue.actions.enumerated()), id: \.offset) { index, action in
+                        GlassPillIssueActionTile(
+                            label: action.label,
+                            icon: action.icon,
+                            prominence: index == 0 ? .primary : .secondary
+                        ) {
+                            onFix(action)
+                        }
+                        .frame(width: layout.tileWidths[index])
+                    }
+                }
+                .padding(.horizontal, M.footerGutter)
+                .padding(.top, M.actionGap)
+                .padding(.bottom, M.footerGutter)
+                .riding(reveal, centreY: layout.tilesCentreY)
+            } else {
+                Color.clear.frame(width: 0, height: M.infoBottomInset)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .overlay(alignment: .topTrailing) {
+            if issue.showsDismiss {
+                GlassPillDismissButton(action: onDismiss)
+                    .padding(.top, M.dismissEdgeInset)
+                    .padding(.trailing, M.dismissEdgeInset)
+                    .riding(reveal, centreY: M.dismissEdgeInset + M.dismissHitSize / 2)
+            }
+        }
+        .opacity(fit)
+        .blur(radius: 3 * (1 - fit))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(issue.message)
+    }
+}
+
+private extension GlassPillIssueDropView {
+    /// How far a download has got, in tabular digits so it never shifts.
+    @ViewBuilder
+    var percent: some View {
+        if let progress = issue.progress {
+            Text("\(Int((min(max(progress, 0), 1) * 100).rounded()))%")
+                .font(.system(size: 11, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(palette.progressLabel)
+                .lineLimit(1)
+                .frame(width: GlassPillIssue.percentWidth, alignment: .trailing)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+private extension View {
+    /// A part of a problem's drop comes into focus once the drop's edge has
+    /// passed its middle, rising the last few points into place.
+    func riding(_ reveal: GlassPillMenuReveal, centreY: CGFloat) -> some View {
+        let shown = reveal.opacity(centreY: centreY)
+        let lift = (1 - shown) * GlassPillMenuReveal.rowLift
+        return opacity(shown).offset(y: reveal.edge == .below ? -lift : lift)
+    }
+}
+
 /// The inside of a hover menu. The glass behind it is `GlassPillSurface`.
 struct GlassPillMenuView: View {
     let content: GlassPillMenuContent
@@ -3375,12 +3668,15 @@ struct GlassPillMenuView: View {
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Meeting controls")
 
-        case .mics(let options, let pendingName):
-            let active = options.firstIndex(where: \.isSelected)
-            let count = options.count + (pendingName == nil ? 0 : 1)
+        case .mics(let options, let pendingName, let isNoisy, let reservesNoteSpace):
+            let note = GlassPillMenuContent.micsNote(pendingName: pendingName, isNoisy: isNoisy)
+            let reservesSpace = reservesNoteSpace || note != nil
+            let visibleOptions = GlassPillMenuContent.visibleMicOptions(options, hasNote: reservesSpace)
+            let active = visibleOptions.firstIndex(where: \.isSelected)
+            let count = visibleOptions.count + (reservesSpace ? 1 : 0)
             let mirrored = mirroredOverride ?? true
             VStack(spacing: 0) {
-                ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
+                ForEach(Array(visibleOptions.enumerated()), id: \.element.id) { index, option in
                     GlassPillMenuRow(
                         title: MicLabelFormatter.compactName(option.name, maxCharacters: 26).isEmpty
                             ? option.name
@@ -3394,14 +3690,16 @@ struct GlassPillMenuView: View {
                     }
                     .glassPillMaterialise(reveal, row: index, of: count)
                 }
-                if pendingName != nil {
-                    Text("Switches when you next start talking")
+                if reservesSpace {
+                    Text(note ?? "")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(palette.detail)
+                        .foregroundStyle(pendingName == nil ? palette.warning : palette.detail)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: mirrored ? .trailing : .leading)
                         .padding(.horizontal, GlassPillMenuGeometry.rowInset)
                         .frame(height: GlassPillMenuContent.noteHeight)
+                        .opacity(note == nil ? 0 : 1)
+                        .accessibilityHidden(note == nil)
                         .glassPillMaterialise(reveal, row: count - 1, of: count)
                 }
             }
@@ -3447,98 +3745,15 @@ struct GlassPillMenuView: View {
             .accessibilityLabel("Listening sources and microphone")
 
         case .issue(let issue):
-            // Centred and balanced over the pill: what is wrong (plus optional
-            // detail and progress), and under it the actions.
-            let hasDetail = issue.detail?.isEmpty == false
-            let hasSeparateProgress = issue.hasProgressRow && issue.hasButtonRow
-            let hasBottomRow = issue.hasProgressRow || issue.hasButtonRow
-            let count = 1 + (hasDetail ? 1 : 0) + (hasSeparateProgress ? 1 : 0) + (hasBottomRow ? 1 : 0)
-            let detailIndex = 1
-            let progressIndex = 1 + (hasDetail ? 1 : 0)
-            let bottomIndex = 1 + (hasDetail ? 1 : 0) + (hasSeparateProgress ? 1 : 0)
-            // Nothing is shown until the drop can hold it whole: no word is
-            // ever cut by the edge, and the fix never shows before its drop.
-            let fit = GlassPillIssue.fit(drop: reveal.drop.size, full: issue.size)
-            VStack(alignment: .center, spacing: 0) {
-                Text(issue.message)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(palette.primary)
-                    .multilineTextAlignment(.center)
-                    .lineLimit(issue.lines)
-                    .truncationMode(.tail)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.horizontal, GlassPillMenuGeometry.rowInset)
-                    .frame(height: issue.messageRowHeight, alignment: .center)
-                    .opacity(reveal.rowOpacity(0, of: count))
-                    .offset(y: reveal.rowOffset(0, of: count))
-
-                if hasDetail, let detail = issue.detail {
-                    Text(detail)
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(palette.detail)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.horizontal, GlassPillMenuGeometry.rowInset)
-                        .frame(height: GlassPillIssue.detailHeight, alignment: .top)
-                        .opacity(reveal.rowOpacity(detailIndex, of: count))
-                        .offset(y: reveal.rowOffset(detailIndex, of: count))
-                }
-
-                if hasSeparateProgress {
-                    Group {
-                        if let progress = issue.progress {
-                            GlassPillIssueProgress(progress: progress)
-                        } else {
-                            GlassPillIndeterminateProgress()
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .frame(height: GlassPillIssue.progressRowHeight, alignment: .center)
-                    .opacity(reveal.rowOpacity(progressIndex, of: count))
-                    .offset(y: reveal.rowOffset(progressIndex, of: count))
-                }
-
-                if hasBottomRow {
-                    HStack(spacing: GlassPillMetrics.gap) {
-                        if !hasSeparateProgress && issue.hasProgressRow {
-                            if let progress = issue.progress {
-                                GlassPillIssueProgress(progress: progress)
-                            } else {
-                                GlassPillIndeterminateProgress()
-                            }
-                        } else {
-                            if let solution = issue.solution {
-                                GlassPillFixButton(label: solution.label, icon: solution.icon) {
-                                    onFix(solution)
-                                }
-                            }
-                            if let secondary = issue.secondarySolution {
-                                GlassPillFixButton(label: secondary.label, icon: secondary.icon) {
-                                    onFix(secondary)
-                                }
-                            }
-                        }
-                        if issue.showsDismiss {
-                            GlassPillDismissButton(action: onDismissIssue)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .frame(height: GlassPillMenuGeometry.rowHeight, alignment: .top)
-                    .opacity(reveal.rowOpacity(bottomIndex, of: count))
-                    .offset(y: reveal.rowOffset(bottomIndex, of: count))
-                }
-            }
-            .padding(GlassPillMenuGeometry.padding)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .opacity(fit)
-            .blur(radius: 3 * (1 - fit))
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel(issue.message)
+            GlassPillIssueDropView(issue: issue, onFix: onFix, onDismiss: onDismissIssue)
 
         case .words(let text, let isHint):
             GlassPillWordsStream(text: text, isHint: isHint)
+                .glassPillMaterialise(reveal, centreY: GlassPillMetrics.height / 2)
+                .mask { GlassPillWipe(reveal: reveal) }
+
+        case .noise:
+            GlassPillNoiseNotice()
                 .glassPillMaterialise(reveal, centreY: GlassPillMetrics.height / 2)
                 .mask { GlassPillWipe(reveal: reveal) }
 
@@ -4075,7 +4290,7 @@ struct GlassPillMeetingRecordDisc: View {
                     .fill(GlassPillMeetingColors.crimson.opacity(0.78))
                     .frame(width: 7, height: 7)
             } else {
-                TimelineView(.animation) { context in
+                TimelineView(.animation(minimumInterval: SystemLoadMonitor.shared.level.animationInterval(1.0 / 24.0))) { context in
                     let wave = 0.55 + 0.45 * abs(sin(context.date.timeIntervalSinceReferenceDate * 3.0))
                     Circle()
                         .fill(GlassPillMeetingColors.crimson.opacity(wave))
@@ -4105,7 +4320,7 @@ struct GlassPillMeetingRecordDisc: View {
             if reduceMotion {
                 savingDotsCanvas(frame: GlassPillProcessingMark.frame(gather: 1, angle: 0, steady: true))
             } else {
-                TimelineView(.animation) { context in
+                TimelineView(.animation(minimumInterval: SystemLoadMonitor.shared.level.animationInterval(1.0 / 30.0))) { context in
                     let angle = GlassPillProcessingMark.angle(
                         time: context.date.timeIntervalSinceReferenceDate,
                         reduceMotion: false

@@ -14,6 +14,7 @@ final class WebSignInView {
         let bridge = WebUIBridge(appState: appState, surface: .auth)
         let proxy = WeakScriptMessageHandlerProxy(target: bridge)
         let config = WKWebViewConfiguration()
+        config.processPool = WebMainWindow.sharedProcessPool
         config.userContentController.addScriptMessageHandler(proxy, contentWorld: .page, name: WebMainWindow.scriptMessageHandlerName)
         let webView = ResonantWebView(frame: .zero, configuration: config)
         webView.setValue(false, forKey: "drawsBackground")

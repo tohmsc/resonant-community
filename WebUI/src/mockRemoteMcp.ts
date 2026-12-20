@@ -13,6 +13,7 @@ interface MockRemoteConfigState {
 
 const VALID_REMOTE_MODES = new Set<RemoteMCPMode>([
   "local",
+  "lan",
   "cloudflare_quick",
   "cloudflare_named",
   "tailscale_funnel",
@@ -43,6 +44,11 @@ interface TunnelOutcome {
 }
 
 const STATIC_TUNNEL_OUTCOMES: Partial<Record<RemoteMCPMode, TunnelOutcome>> = {
+  lan: {
+    publicUrl: "http://192.168.1.42:19223/mcp",
+    tunnelState: "ready",
+    tunnelDetail: "Reachable on your local network (API key required).",
+  },
   cloudflare_quick: {
     publicUrl: "https://resonant-demo-cloud.trycloudflare.com/mcp",
     tunnelState: "ready",
@@ -78,9 +84,12 @@ function resolveNamedTunnelOutcome(cfg: MockRemoteConfigState): TunnelOutcome {
   };
 }
 
-function resolveTunnelOutcome(cfg: MockRemoteConfigState): TunnelOutcome {
+function resolveTunnelOutcome(cfg: MockRemoteConfigState, hipaaMode: boolean): TunnelOutcome {
   if (!cfg.enabled) {
     return { publicUrl: null, tunnelState: "off", tunnelDetail: null };
+  }
+  if (hipaaMode) {
+    return { publicUrl: null, tunnelState: "blocked_hipaa", tunnelDetail: "Remote MCP URLs and tunnels are disabled while HIPAA mode is enabled." };
   }
   const fixed = STATIC_TUNNEL_OUTCOMES[cfg.mode];
   if (fixed) return fixed;
@@ -92,29 +101,69 @@ function resolveTunnelOutcome(cfg: MockRemoteConfigState): TunnelOutcome {
     publicUrl: normalized || null,
     tunnelState: "ready",
     tunnelDetail: normalized
-      ? "Listening locally with custom public URL."
+      ? "Listening locally with custom URL."
       : "Listening locally on loopback only.",
   };
 }
 
-export function buildMockRemoteMcpStatus(): RemoteMCPStatus {
-  const localUrl = "http://127.0.0.1:19223/mcp";
-  const outcome = resolveTunnelOutcome(mockRemoteConfig);
-  const activeUrl = outcome.publicUrl ?? localUrl;
+function buildMockSnippets(activeUrl: string, bearerToken: string) {
+  if (!activeUrl) {
+    return { claudeCliCommand: "", codexCliCommand: "", httpJsonConfig: "" };
+  }
+  return {
+    claudeCliCommand: `claude mcp add --transport http resonant ${activeUrl} --header "Authorization: Bearer ${bearerToken}"`,
+    codexCliCommand: `codex mcp add resonant --url ${activeUrl}`,
+    httpJsonConfig: JSON.stringify(
+      {
+        mcpServers: {
+          resonant: {
+            type: "http",
+            url: activeUrl,
+            headers: { Authorization: `Bearer ${bearerToken}` },
+          },
+        },
+      },
+      null,
+      2,
+    ),
+  };
+}
+
+function resolveMockSecretPathUrl(
+  activeUrl: string,
+  enabled: boolean,
+  hipaaMode: boolean,
+): string | null {
+  if (!enabled || hipaaMode || !activeUrl) return null;
   const origin = activeUrl.endsWith("/mcp") ? activeUrl.slice(0, -4) : activeUrl;
-  const secretPathUrl = mockRemoteConfig.secretPathEnabled
-    ? `${origin}/mcp/t/${mockRemoteConfig.bearerToken}`
-    : null;
+  return `${origin}/mcp/t/${mockRemoteConfig.bearerToken}`;
+}
+
+export function buildMockRemoteMcpStatus(hipaaMode: boolean): RemoteMCPStatus {
+  const localUrl = "http://127.0.0.1:19223/mcp";
+  const outcome = resolveTunnelOutcome(mockRemoteConfig, hipaaMode);
+  const running = mockRemoteConfig.enabled && !hipaaMode;
+  const endpointReady = running && outcome.tunnelState === "ready";
+  const publicUrl = endpointReady ? outcome.publicUrl : null;
+  const activeUrl = endpointReady ? (publicUrl ?? localUrl) : "";
+  const secretPathUrl = resolveMockSecretPathUrl(
+    activeUrl,
+    mockRemoteConfig.secretPathEnabled && endpointReady,
+    hipaaMode,
+  );
+  const snippets = buildMockSnippets(activeUrl, mockRemoteConfig.bearerToken);
 
   return {
     enabled: mockRemoteConfig.enabled,
-    running: mockRemoteConfig.enabled,
-    port: mockRemoteConfig.enabled ? 19223 : null,
+    running,
+    port: running ? 19223 : null,
     localUrl,
+    lanUrl: "http://192.168.1.42:19223/mcp",
     mode: mockRemoteConfig.mode,
     tunnelState: outcome.tunnelState,
     tunnelDetail: outcome.tunnelDetail,
-    publicUrl: outcome.publicUrl,
+    cleanupWarning: null,
+    publicUrl,
     activeUrl,
     secretPathEnabled: mockRemoteConfig.secretPathEnabled,
     secretPathUrl,
@@ -126,23 +175,10 @@ export function buildMockRemoteMcpStatus(): RemoteMCPStatus {
     tailscaleInstalled: true,
     tailscaleRunning: true,
     tailscaleDnsName: "mac-studio.tail1234.ts.net",
-    hipaaBlocked: false,
+    tailscaleIp: "100.122.15.2",
+    hipaaBlocked: hipaaMode,
     oauthClients: [...mockRemoteConfig.oauthClients],
-    claudeCliCommand: `claude mcp add --transport http resonant ${activeUrl}`,
-    codexCliCommand: `codex mcp add resonant --url ${activeUrl}`,
-    httpJsonConfig: JSON.stringify(
-      {
-        mcpServers: {
-          resonant: {
-            type: "http",
-            url: activeUrl,
-            headers: { Authorization: `Bearer ${mockRemoteConfig.bearerToken}` },
-          },
-        },
-      },
-      null,
-      2,
-    ),
+    ...snippets,
   };
 }
 
@@ -219,27 +255,21 @@ function applyRemoteRevoke(obj: object): void {
   };
 }
 
-export function mockRemoteMcpCall(method: string, params: unknown): RemoteMCPStatus {
+export function mockRemoteMcpCall(method: string, params: unknown, hipaaMode: boolean): RemoteMCPStatus {
   const obj = typeof params === "object" && params !== null ? params : {};
   if (method === "mcp.remoteStatus") {
-    return buildMockRemoteMcpStatus();
+    return buildMockRemoteMcpStatus(hipaaMode);
   }
   if (method === "mcp.remoteConfigure") {
     applyRemoteConfigure(obj);
   } else if (method === "mcp.remoteRotateToken") {
-    mockRemoteConfig = {
-      ...mockRemoteConfig,
-      bearerToken: `rmcp_${randomMockHex(64)}`,
-    };
+    mockRemoteConfig = { ...mockRemoteConfig, bearerToken: `rmcp_${randomMockHex(64)}` };
   } else if (method === "mcp.remoteRotatePairingCode") {
-    mockRemoteConfig = {
-      ...mockRemoteConfig,
-      pairingCode: randomMockPairingCode(),
-    };
+    mockRemoteConfig = { ...mockRemoteConfig, pairingCode: randomMockPairingCode() };
   } else if (method === "mcp.remoteRevokeClient") {
     applyRemoteRevoke(obj);
   }
-  const status = buildMockRemoteMcpStatus();
+  const status = buildMockRemoteMcpStatus(hipaaMode);
   queueMicrotask(() => window.__resonantPush?.("mcp.remoteChanged", status));
   return status;
 }

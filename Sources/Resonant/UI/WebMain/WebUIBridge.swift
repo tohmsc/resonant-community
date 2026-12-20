@@ -42,8 +42,8 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
     /// may still cancel it, and `Task.cancel()` is thread-safe.
     nonisolated(unsafe) var authAttempt: Task<AuthResult, Error>?
 
-    /// Installed app icons by bundle id (`nil` = not installed), for `icons.native`.
-    var iconCache: [String: String?] = [:]
+    /// Installed app icons by bundle id (`nil` = not installed), shared across surfaces for `icons.native`.
+    static var sharedIconCache: [String: String?] = [:]
 
     /// Live mic meter and voice-ID enrollment state owned for the active surface.
     var micMonitor: MicrophoneInputLevelMonitor?
@@ -63,6 +63,12 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
     nonisolated(unsafe) private var notificationTokens: [NSObjectProtocol] = []
     private var lastPushedPhotosVersion: UInt64 = 0
     private var lastPushedSuggestionVersion: UInt64 = 0
+    private var lastPushedMicLevel: Level?
+    private var lastPushedMeetingLevels: MeetingLevels?
+    nonisolated(unsafe) private var feedCoalesceTask: Task<Void, Never>?
+    nonisolated(unsafe) private var meetingCoalesceTask: Task<Void, Never>?
+    nonisolated(unsafe) var modelsThrottleTask: Task<Void, Never>?
+    var lastModelPushAt: Date = .distantPast
 
     init(appState: AppState?, surface: Surface) {
         self.appState = appState
@@ -80,6 +86,9 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
         micTestTask?.cancel()
         voiceEnrollmentPollTask?.cancel()
         onboardingPollTask?.cancel()
+        feedCoalesceTask?.cancel()
+        meetingCoalesceTask?.cancel()
+        modelsThrottleTask?.cancel()
     }
 
     /// The app state for a request, or a bridge error once it is gone.
@@ -189,7 +198,7 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
              .importSources, .importRun, .iconsDomains, .iconsPeople, .iconsNative,
              .appUpdateState, .appCheckForUpdates, .appRelaunchForUpdate:
             return try await handleHomeAndFeed(rpc, params: params)
-        case .meetingsToday, .meetingsRecord, .meetingsJoinAndRecord, .meetingsContinue, .meetingsDismiss, .meetingsStop,
+        case .meetingsToday, .meetingsRecord, .meetingsJoinAndRecord, .meetingsContinue, .meetingsDismiss, .meetingsSetEventHidden, .meetingsStop,
              .meetingsJoin, .meetingsStartRoom, .meetingsKeepRecording, .meetingsPause, .meetingsBookmark,
              .meetingsSelectMic, .meetingsAudioSettings, .meetingsRecipes, .meetingsSaveRecipe, .meetingsDeleteRecipe,
              .meetingsAsk, .meetingsNotes, .meetingsFileSaved,
@@ -286,10 +295,16 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
     // MARK: Navigation
 
     func navigate(to route: WebNavigationRoute) {
-        if isWebReady && lifecycle.isVisible && webView?.window?.isVisible == true {
-            push("nav.open", payload: route)
+        if isWebReady && push("nav.open", payload: route) {
+            pendingNavigation = nil
         } else {
             pendingNavigation = route
+        }
+    }
+
+    func flushPendingNavigation() {
+        if let route = pendingNavigation, push("nav.open", payload: route) {
+            pendingNavigation = nil
         }
     }
 
@@ -297,7 +312,9 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
 
     /// The host window was shown (`true`) or closed, miniaturized or ordered
     /// out (`false`). Observers and level timers only run while visible.
-    func setVisible(_ visible: Bool) {
+    /// Auxiliary Voice ID capture is only cancelled when the window closes
+    /// (`cancelAuxiliaryCapture: true`) or the bridge tears down, never on transient occlusion.
+    func setVisible(_ visible: Bool, cancelAuxiliaryCapture: Bool = false) {
         if visible {
             // Audio may have started or stopped while hidden (nothing was
             // observing). Refresh the facts first so `.show` starts or skips
@@ -305,9 +322,23 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
             syncAudioFacts()
             apply(.show)
         } else {
-            stopAuxiliaryCaptureAndPolling()
+            if cancelAuxiliaryCapture {
+                stopAuxiliaryCaptureAndPolling()
+            } else {
+                pauseAuxiliaryPollingForHide()
+            }
             apply(.hide)
         }
+        deliverSurfaceVisibility(lifecycle.isVisible)
+    }
+
+    func deliverSurfaceVisibility(_ visible: Bool) {
+        guard !lifecycle.isTornDown, let webView else { return }
+        let attrOp = visible
+            ? "document.documentElement.removeAttribute('data-surface-hidden')"
+            : "document.documentElement.setAttribute('data-surface-hidden','')"
+        let js = "\(attrOp);window.dispatchEvent(new CustomEvent('resonant:visibility',{detail:{visible:\(visible ? "true" : "false")}}));"
+        webView.evaluateJavaScript(js)
     }
 
     /// Ends the bridge for good: observers and timers stop, a sign-in attempt
@@ -322,20 +353,26 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
         missedPushWhileWindowHidden = false
     }
 
-    private func stopAuxiliaryCaptureAndPolling() {
+    private func pauseAuxiliaryPollingForHide() {
         micTestTask?.cancel()
         micTestTask = nil
         micMonitor?.stop()
         micMonitor = nil
         voiceEnrollmentPollTask?.cancel()
         voiceEnrollmentPollTask = nil
-        if let controller = voiceEnrollmentController {
-            Task { @MainActor in
-                await controller.cancelIfRecording()
-            }
-        }
         onboardingPollTask?.cancel()
         onboardingPollTask = nil
+    }
+
+    private func stopAuxiliaryCaptureAndPolling() {
+        pauseAuxiliaryPollingForHide()
+        if let controller = voiceEnrollmentController {
+            Task { @MainActor [weak self] in
+                await controller.cancelIfRecording()
+                guard let self, !self.lifecycle.isTornDown, let appState = self.appState else { return }
+                self.push("voice.enrollState", payload: self.voiceStatusSnapshot(appState: appState))
+            }
+        }
     }
 
     /// Floating companion only: stream meeting audio (you and them) while recording.
@@ -479,6 +516,12 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
         removeNotificationObservers()
         onboardingPollTask?.cancel()
         onboardingPollTask = nil
+        feedCoalesceTask?.cancel()
+        feedCoalesceTask = nil
+        meetingCoalesceTask?.cancel()
+        meetingCoalesceTask = nil
+        modelsThrottleTask?.cancel()
+        modelsThrottleTask = nil
     }
 
     private func removeNotificationObservers() {
@@ -498,9 +541,19 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self, self.lifecycle.isCurrent(generation: generation) else { return }
-                self.push("feed.changed", payload: nil)
+                self.scheduleCoalescedFeedPush(generation: generation)
                 self.observeFeed(generation: generation)
             }
+        }
+    }
+
+    private func scheduleCoalescedFeedPush(generation: UInt64) {
+        feedCoalesceTask?.cancel()
+        feedCoalesceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(20))
+            guard !Task.isCancelled, let self, self.lifecycle.isCurrent(generation: generation) else { return }
+            self.feedCoalesceTask = nil
+            self.push("feed.changed", payload: nil)
         }
     }
 
@@ -579,10 +632,20 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self, self.lifecycle.isCurrent(generation: generation) else { return }
-                self.push("meeting.changed", payload: nil)
                 self.syncAudioFacts()
+                self.scheduleCoalescedMeetingPush(generation: generation)
                 self.observeMeetings(generation: generation)
             }
+        }
+    }
+
+    private func scheduleCoalescedMeetingPush(generation: UInt64) {
+        meetingCoalesceTask?.cancel()
+        meetingCoalesceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(50))
+            guard !Task.isCancelled, let self, self.lifecycle.isCurrent(generation: generation) else { return }
+            self.meetingCoalesceTask = nil
+            self.push("meeting.changed", payload: nil)
         }
     }
 
@@ -617,10 +680,11 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
 
     /// Brings a visible page up to date after it was hidden or re-shown.
     func refreshAll() {
-        guard lifecycle.isVisible, let appState else { return }
+        guard lifecycle.isVisible, let appState, (isWebReady || webView == nil) else { return }
         if webView?.window?.isVisible == true {
             missedPushWhileWindowHidden = false
         }
+        flushPendingNavigation()
         let topics = lifecycle.activeTopics
         if topics.contains(.feed) {
             push("feed.changed", payload: nil)
@@ -643,6 +707,16 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
         if topics.contains(.updates) { push("update.changed", payload: appUpdateState(appState: appState)) }
         if topics.contains(.onboarding) { push("onboarding.changed", payload: makeOnboardingSnapshot(appState: appState)) }
         if topics.contains(.appleNotes) { push("appleNotes.changed", payload: appleNotesStatus(appState: appState)) }
+        if topics.contains(.localSync) { push("localSync.changed", payload: localSyncStatus(appState: appState)) }
+        if surface == .main, let controller = voiceEnrollmentController {
+            if !controller.isRecording {
+                controller.refresh()
+            }
+            push("voice.enrollState", payload: voiceStatusSnapshot(appState: appState))
+            if controller.isRecording {
+                startVoiceEnrollmentPolling(appState: appState)
+            }
+        }
         if surface == .main, let pendingPairing = appState.commandPairingCoordinator.pendingPairing() {
             push("commands.pairing", payload: pendingPairing)
         }
@@ -710,6 +784,7 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
     private func setMicLevelTimer(running: Bool) {
         micLevelTimer?.invalidate()
         micLevelTimer = nil
+        lastPushedMicLevel = nil
         guard running else { return }
         let timer = Timer(timeInterval: 1.0 / 15.0, repeats: true) { [weak self] _ in
             // Scheduled on the main run loop below.
@@ -732,17 +807,21 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
             apply(.dictationAudioActiveChanged(false))
             return
         }
-        push("mic.level", payload: Level(
+        let level = Level(
             level: Self.perceptualMicLevel(sample.rawLevel),
             active: true,
             source: sample.source,
             micName: sample.micName
-        ))
+        )
+        guard level != lastPushedMicLevel else { return }
+        lastPushedMicLevel = level
+        push("mic.level", payload: level)
     }
 
     private func setMeetingLevelTimer(running: Bool) {
         meetingLevelTimer?.invalidate()
         meetingLevelTimer = nil
+        lastPushedMeetingLevels = nil
         guard running else { return }
         let timer = Timer(timeInterval: 1.0 / 15.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -756,7 +835,10 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
     private func meetingLevelTick() {
         guard lifecycle.isMeetingLevelTimerRunning, let manager = appState?.meetingRecorderManager else { return }
         let round2 = { (v: Float) in (Double(max(0, min(1, v))) * 100).rounded() / 100 }
-        push("meeting.level", payload: MeetingLevels(me: round2(manager.micLevel), them: round2(manager.systemLevel)))
+        let levels = MeetingLevels(me: round2(manager.micLevel), them: round2(manager.systemLevel))
+        guard levels != lastPushedMeetingLevels else { return }
+        lastPushedMeetingLevels = levels
+        push("meeting.level", payload: levels)
     }
 
     // MARK: Push
@@ -776,7 +858,10 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply, WKNavigation
     @discardableResult
     func push(_ name: String, payload: (any Encodable)?) -> Bool {
         guard lifecycle.isVisible else { return false }
-        guard webView?.window?.isVisible == true else {
+        guard let win = webView?.window,
+              win.isVisible,
+              !win.isMiniaturized,
+              win.occlusionState.contains(.visible) else {
             missedPushWhileWindowHidden = true
             return false
         }
@@ -842,6 +927,7 @@ extension WebUIBridge {
         case meetingsContinue = "meetings.continue"
         case meetingsStop = "meetings.stop"
         case meetingsDismiss = "meetings.dismiss"
+        case meetingsSetEventHidden = "meetings.setEventHidden"
         case meetingsJoin = "meetings.join"
         case meetingsStartRoom = "meetings.startRoom"
         case meetingsKeepRecording = "meetings.keepRecording"
@@ -1062,6 +1148,7 @@ extension WebUIBridge {
         case .meetingsJoinAndRecord: ("meetings", "join_and_record")
         case .meetingsContinue: ("meetings", "continue")
         case .meetingsRecord: ("meetings", "record")
+        case .meetingsSetEventHidden: ("meetings", "hide_calendar_event")
         case .orgCreateFolder: ("organization", "create_folder")
         case .orgAddToFolder: ("organization", "add_to_folder")
         case .orgSetTags: ("organization", "set_tags")

@@ -3,9 +3,10 @@ import { Switch } from "@base-ui/react/switch";
 import { call, type FullSettings, type PrivacyExcludedApps } from "../bridge";
 import { Icons } from "../components/Icons";
 import "../screens.css";
-import { fileManagerName, thisDevice } from "../platform";
+import { fileManagerName, isWindowsPlatform, thisDevice } from "../platform";
 import { PresetSegmented, SettingsAdvanced, SettingsHead, SettingsRow, SettingsSection } from "../components/SettingsLayout";
 import { helpImprovePatch, helpImproveState, keepAudioPatch, keepAudioState, ON_OFF_OPTIONS } from "../mergedControls";
+import { clearAllMeetingEditDrafts } from "../meetingEditDrafts";
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/, "");
 
@@ -18,11 +19,15 @@ const RETENTION_OPTIONS = [
 
 export function PrivacyScreen({
   s,
+  settingsError,
+  onRetrySettings,
   onUpdate,
   onBack,
   onClearedWorkspace,
 }: {
   s: FullSettings | null;
+  settingsError?: string | null;
+  onRetrySettings?: () => void;
   onUpdate: (patch: Partial<Record<string, boolean | number | string | string[] | null>>) => Promise<void>;
   onBack?: () => void;
   onClearedWorkspace: () => void;
@@ -72,6 +77,7 @@ export function PrivacyScreen({
     setError(null);
     try {
       await call("workspace.clear");
+      clearAllMeetingEditDrafts();
       setConfirmClear(false);
       setCleared(true);
       onClearedWorkspace();
@@ -87,17 +93,20 @@ export function PrivacyScreen({
   const curlExample = `curl -s ${apiUrl}/search?q=roadmap`;
 
   const hipaa = Boolean(s?.hipaaMode);
-  const audio = keepAudioState(s);
+  const win = isWindowsPlatform();
+  const winHipaaAudioOff = hipaa && win;
+  const audio = winHipaaAudioOff ? "off" : keepAudioState(s);
   const share = helpImproveState(s);
+  const shownError = error ?? settingsError ?? null;
 
   return (
     <section className="col set-page">
       <SettingsHead title="Privacy" sub="What Resonant keeps, what it reads, and what it shares." onBack={onBack} />
 
-      {error && (
+      {shownError && (
         <div className="scr-err" role="alert">
-          <span>{error}</span>
-          <button className="btn g sm" type="button" onClick={loadPrivacyData}>Retry</button>
+          <span>{shownError}</span>
+          <button className="btn g sm" type="button" onClick={() => { loadPrivacyData(); onRetrySettings?.(); }}>Retry</button>
         </div>
       )}
 
@@ -128,12 +137,14 @@ export function PrivacyScreen({
             id="sec-keep-audio"
             title="Keep audio recordings"
             description={
-              audio === "custom"
-                ? (s?.saveAudioEnabled ? "Custom: dictation and memo audio is kept, meeting audio isn’t." : "Custom: meeting audio is kept, dictation and memo audio isn’t.")
-                : "Keep playable audio for dictations, memos and meetings, so you can replay and re-transcribe them."
+              winHipaaAudioOff
+                ? "Off while HIPAA mode is on."
+                : audio === "custom"
+                  ? (s?.saveAudioEnabled ? "Custom: dictation and memo audio is kept, meeting audio isn’t." : "Custom: meeting audio is kept, dictation and memo audio isn’t.")
+                  : "Keep playable audio for dictations, memos and meetings, so you can replay and re-transcribe them."
             }
           >
-            <PresetSegmented label="Keep audio recordings" value={audio} options={ON_OFF_OPTIONS} disabled={!s} onChange={(v) => void onUpdate(keepAudioPatch(v))} />
+            <PresetSegmented label="Keep audio recordings" value={audio} options={ON_OFF_OPTIONS} disabled={!s || winHipaaAudioOff} onChange={(v) => void onUpdate(keepAudioPatch(v))} />
           </SettingsRow>
 
           <div className="set">
@@ -171,14 +182,33 @@ export function PrivacyScreen({
             id="sec-hipaa"
             title="HIPAA mode"
             description={hipaa
-              ? "On. Analytics, crash reports, extended telemetry, ambient context and cloud correction examples stay off."
-              : "Off. Your organization turns this on to keep every kind of sharing off."}
+              ? (win
+                  ? "Analytics, crash reports, extended telemetry, audio recordings, ambient context, cloud correction examples and Remote MCP URLs stay off."
+                  : "Analytics, crash reports, extended telemetry, ambient context, cloud correction examples and Remote MCP URLs stay off.")
+              : (win
+                  ? "Turn on to keep analytics, crash reports, audio recordings, ambient context, cloud correction examples and Remote MCP URLs off."
+                  : "Turn on to keep analytics, crash reports, ambient context, cloud correction examples and Remote MCP URLs off.")}
           >
-            <span className={"set-badge" + (hipaa ? " on" : "")}>
-              <span className="set-dot" aria-hidden="true" />
-              {hipaa ? "On" : "Off"}
-            </span>
+            <Switch.Root className="sw" checked={hipaa} disabled={!s} onCheckedChange={(v) => void onUpdate({ hipaaMode: v })} aria-label="HIPAA mode">
+              <Switch.Thumb className="sw-th" />
+            </Switch.Root>
           </SettingsRow>
+          {Boolean(s?.cloudPersonalizationExamplesEnabled && !hipaa) && (
+            <SettingsRow
+              id="sec-cloud-examples"
+              title="Share correction examples"
+              description="Sends up to three prior correction snippets with cloud cleanup using limited automatic redaction. Turn off to stop sending correction snippets."
+            >
+              <button
+                className="btn s sm"
+                type="button"
+                disabled={!s}
+                onClick={() => void onUpdate({ cloudPersonalizationExamplesEnabled: false })}
+              >
+                Turn off
+              </button>
+            </SettingsRow>
+          )}
         </SettingsSection>
 
         <SettingsSection id="sec-danger-zone" title="Danger zone" description="These can’t be undone." cardClassName="danger-zone">
@@ -232,7 +262,7 @@ export function PrivacyScreen({
             </div>
             <Switch.Root
               className="sw"
-              checked={Boolean(s?.ambientContextEnabled)}
+              checked={Boolean(s?.ambientContextEnabled && !hipaa)}
               disabled={!s || !s.contextMetadataEnabled || Boolean(s.hipaaMode)}
               onCheckedChange={(v) => onUpdate({ ambientContextEnabled: v })}
               aria-label="Ambient local context"

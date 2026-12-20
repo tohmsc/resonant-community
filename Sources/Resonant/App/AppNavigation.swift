@@ -6,6 +6,7 @@ struct WebNavigationRoute: Encodable, Equatable, Sendable {
     var section: String? = nil
     var itemId: String? = nil
     var anchor: String? = nil
+    var reason: String? = nil
 
     static let home = WebNavigationRoute(screen: "home")
     static let meetings = WebNavigationRoute(screen: "meetings")

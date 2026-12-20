@@ -1,5 +1,25 @@
+import Darwin
 import Foundation
 import SwiftData
+
+enum ReconcileInventoryEntry: Sendable {
+    case snapshot(MemorySourceSnapshot)
+    case unchanged(type: MemorySourceType, id: String)
+
+    var sourceType: MemorySourceType {
+        switch self {
+        case .snapshot(let snapshot): return snapshot.sourceType
+        case .unchanged(let type, _): return type
+        }
+    }
+
+    var sourceID: String {
+        switch self {
+        case .snapshot(let snapshot): return snapshot.sourceID
+        case .unchanged(_, let id): return id
+        }
+    }
+}
 
 /// Checked inventory source for Unified Memory reconciliation.
 /// Implementations MUST throw on any read error rather than returning an empty array,
@@ -7,6 +27,17 @@ import SwiftData
 protocol MemoryInventoryProvider: Sendable {
     func fetchAllSnapshotsChecked() async throws -> [MemorySourceSnapshot]
     func fetchSnapshotChecked(type: MemorySourceType, id: UUID) async throws -> MemorySourceSnapshot?
+    func fetchInventoryForReconcileChecked(
+        existingRevisions: [MemorySourceType: [String: MemoryStore.IndexedSourceRevision]]
+    ) async throws -> [ReconcileInventoryEntry]
+}
+
+extension MemoryInventoryProvider {
+    func fetchInventoryForReconcileChecked(
+        existingRevisions _: [MemorySourceType: [String: MemoryStore.IndexedSourceRevision]]
+    ) async throws -> [ReconcileInventoryEntry] {
+        try await fetchAllSnapshotsChecked().map(ReconcileInventoryEntry.snapshot)
+    }
 }
 
 struct MemoryInventoryUnavailableError: LocalizedError, Sendable {
@@ -17,9 +48,21 @@ struct MemoryInventoryUnavailableError: LocalizedError, Sendable {
 /// Paged, checked SwiftData inventory reader that creates its own background `ModelContext`
 /// and maps directly to `Sendable` canonical snapshots without blocking `@MainActor`.
 final class SwiftDataMemoryInventoryProvider: MemoryInventoryProvider, @unchecked Sendable {
+    private struct CachedMeetingTranscriptDigest: Sendable {
+        let metadataHash: String
+        let path: String
+        let inode: UInt64
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let revisionHash: String
+    }
+
     private let containerProvider: @Sendable () async -> ModelContainer?
     private let appSupportRoot: URL
     private let pageSize: Int
+    private let cacheLock = NSLock()
+    private var meetingTranscriptDigestCache: [UUID: CachedMeetingTranscriptDigest] = [:]
 
     init(
         containerProvider: @escaping @Sendable () async -> ModelContainer?,
@@ -32,17 +75,48 @@ final class SwiftDataMemoryInventoryProvider: MemoryInventoryProvider, @unchecke
     }
 
     func fetchAllSnapshotsChecked() async throws -> [MemorySourceSnapshot] {
+        let entries = try await fetchInventory(existingRevisions: nil)
+        return entries.compactMap { entry in
+            if case .snapshot(let snapshot) = entry { return snapshot }
+            return nil
+        }
+    }
+
+    func fetchInventoryForReconcileChecked(
+        existingRevisions: [MemorySourceType: [String: MemoryStore.IndexedSourceRevision]]
+    ) async throws -> [ReconcileInventoryEntry] {
+        try await fetchInventory(existingRevisions: existingRevisions)
+    }
+
+    private func cachedDigest(for meetingID: UUID) -> CachedMeetingTranscriptDigest? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return meetingTranscriptDigestCache[meetingID]
+    }
+
+    private func storeCachedDigest(_ digest: CachedMeetingTranscriptDigest, for meetingID: UUID) {
+        cacheLock.lock()
+        if meetingTranscriptDigestCache.count >= 2048 && meetingTranscriptDigestCache[meetingID] == nil {
+            meetingTranscriptDigestCache.removeAll(keepingCapacity: true)
+        }
+        meetingTranscriptDigestCache[meetingID] = digest
+        cacheLock.unlock()
+    }
+
+    private func fetchInventory(
+        existingRevisions: [MemorySourceType: [String: MemoryStore.IndexedSourceRevision]]?
+    ) async throws -> [ReconcileInventoryEntry] {
         guard let container = await containerProvider() else {
             throw MemoryInventoryUnavailableError(reason: "SwiftData container is not ready.")
         }
         let appSupportRoot = self.appSupportRoot
         let pageSize = self.pageSize
 
-        return try await Task.detached(priority: .utility) {
+        return try await Task.detached(priority: .utility) { [weak self] in
             let bgContext = ModelContext(container)
             bgContext.autosaveEnabled = false
 
-            var snapshots: [MemorySourceSnapshot] = []
+            var entries: [ReconcileInventoryEntry] = []
 
             // 1. Meetings (paged, finalized only)
             var offset = 0
@@ -54,11 +128,81 @@ final class SwiftDataMemoryInventoryProvider: MemoryInventoryProvider, @unchecke
                 descriptor.fetchOffset = offset
                 let page = try bgContext.fetch(descriptor)
                 for meeting in page {
+                    if let activePath = meeting.activeJSONLPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !activePath.isEmpty {
+                        continue
+                    }
+
+                    let meetingIDString = meeting.id.uuidString.lowercased()
+                    var preStat: stat?
+                    var resolvedFile: (kind: String, url: URL)?
+                    var metadataHash: String?
+
+                    if let self, let existingRevisions {
+                        if let resolved = MemorySourceSnapshotBuilder.resolveActiveTranscriptFile(
+                            refinedPath: meeting.refinedTranscriptPath,
+                            originalPath: meeting.originalTranscriptPath,
+                            markdownPath: meeting.markdownPath,
+                            appSupportRoot: appSupportRoot
+                        ) {
+                            var st = stat()
+                            if stat(resolved.url.path, &st) == 0 {
+                                let metaHash = MemorySourceSnapshotBuilder.meetingMetadataHash(
+                                    for: meeting,
+                                    activeTranscriptKind: resolved.kind
+                                )
+                                if let cached = self.cachedDigest(for: meeting.id),
+                                   cached.metadataHash == metaHash,
+                                   cached.path == resolved.url.path,
+                                   cached.inode == UInt64(st.st_ino),
+                                   cached.size == Int64(st.st_size),
+                                   cached.mtimeSec == Int(st.st_mtimespec.tv_sec),
+                                   cached.mtimeNsec == Int(st.st_mtimespec.tv_nsec),
+                                   let existing = existingRevisions[.meeting]?[meetingIDString],
+                                   existing.extractorVersion == MemorySchemaConstants.extractorVersion,
+                                   existing.revisionHash == cached.revisionHash {
+                                    entries.append(.unchanged(type: .meeting, id: meetingIDString))
+                                    continue
+                                }
+                                preStat = st
+                                resolvedFile = resolved
+                                metadataHash = metaHash
+                            }
+                        }
+                    }
+
                     if let snap = MemorySourceSnapshotBuilder.snapshot(
                         from: meeting,
                         appSupportRoot: appSupportRoot
                     ) {
-                        snapshots.append(.meeting(snap))
+                        if let self,
+                           let preStat,
+                           let resolvedFile,
+                           let metadataHash,
+                           snap.activeTranscriptKind == resolvedFile.kind,
+                           snap.activeTranscriptContent != nil {
+                            var postStat = stat()
+                            if stat(resolvedFile.url.path, &postStat) == 0,
+                               UInt64(postStat.st_ino) == UInt64(preStat.st_ino),
+                               Int64(postStat.st_size) == Int64(preStat.st_size),
+                               Int(postStat.st_mtimespec.tv_sec) == Int(preStat.st_mtimespec.tv_sec),
+                               Int(postStat.st_mtimespec.tv_nsec) == Int(preStat.st_mtimespec.tv_nsec) {
+                                let fullHash = MemorySourceSnapshotBuilder.revisionHash(for: snap)
+                                self.storeCachedDigest(
+                                    CachedMeetingTranscriptDigest(
+                                        metadataHash: metadataHash,
+                                        path: resolvedFile.url.path,
+                                        inode: UInt64(postStat.st_ino),
+                                        size: Int64(postStat.st_size),
+                                        mtimeSec: Int(postStat.st_mtimespec.tv_sec),
+                                        mtimeNsec: Int(postStat.st_mtimespec.tv_nsec),
+                                        revisionHash: fullHash
+                                    ),
+                                    for: meeting.id
+                                )
+                            }
+                        }
+                        entries.append(.snapshot(.meeting(snap)))
                     }
                 }
                 if page.count < pageSize { break }
@@ -75,7 +219,7 @@ final class SwiftDataMemoryInventoryProvider: MemoryInventoryProvider, @unchecke
                 descriptor.fetchOffset = offset
                 let page = try bgContext.fetch(descriptor)
                 for dictation in page {
-                    snapshots.append(.dictation(MemorySourceSnapshotBuilder.snapshot(from: dictation)))
+                    entries.append(.snapshot(.dictation(MemorySourceSnapshotBuilder.snapshot(from: dictation))))
                 }
                 if page.count < pageSize { break }
                 offset += page.count
@@ -91,13 +235,13 @@ final class SwiftDataMemoryInventoryProvider: MemoryInventoryProvider, @unchecke
                 descriptor.fetchOffset = offset
                 let page = try bgContext.fetch(descriptor)
                 for memo in page {
-                    snapshots.append(.memo(MemorySourceSnapshotBuilder.snapshot(from: memo)))
+                    entries.append(.snapshot(.memo(MemorySourceSnapshotBuilder.snapshot(from: memo))))
                 }
                 if page.count < pageSize { break }
                 offset += page.count
             }
 
-            return snapshots
+            return entries
         }.value
     }
 
@@ -168,6 +312,7 @@ actor MemoryReconciler {
 
     private var periodicTask: Task<Void, Never>?
     private var isQuiescedForWorkspaceClear = false
+    private var needsReconcileAfterCapture = false
     private var inFlightWorkCount = 0
     private var idleWaiters: [CheckedContinuation<Void, Never>] = []
     /// FIFO serializer for SwiftData snapshot→commit passes (`reconcileNow`, `rebuild`, `indexSource`).
@@ -225,6 +370,11 @@ actor MemoryReconciler {
     /// Captures the store's monotonic `mutationSequence` BEFORE inventory fetch so a
     /// concurrent `removeSource` can never be resurrected by a stale inventory snapshot.
     /// If ANY SwiftData fetch throws, aborts immediately without deleting or pruning any row.
+    func reconcileIfNeededAfterCapture() async {
+        guard needsReconcileAfterCapture else { return }
+        _ = try? await reconcileNow()
+    }
+
     @discardableResult
     func reconcileNow() async throws -> ReconcileReport {
         let storeSuspended = await store.isSuspended()
@@ -235,6 +385,7 @@ actor MemoryReconciler {
             return ReconcileReport(skippedReason: "paused", upsertedCount: 0, deletedCount: 0, totalInventoryCount: 0)
         }
         if await isCaptureOrClearActive() {
+            needsReconcileAfterCapture = true
             return ReconcileReport(skippedReason: "active_capture", upsertedCount: 0, deletedCount: 0, totalInventoryCount: 0)
         }
 
@@ -256,8 +407,10 @@ actor MemoryReconciler {
         let fetchStartSequence = await store.currentMutationSequence()
         let fetchStartEpoch = await store.currentControlEpoch()
 
+        let existingRevisions = try await store.indexedRevisions()
+
         // Complete checked inventory pass — throws on ANY error, preventing mass deletion!
-        let snapshots = try await inventory.fetchAllSnapshotsChecked()
+        let entries = try await inventory.fetchInventoryForReconcileChecked(existingRevisions: existingRevisions)
 
         // Re-check pause/clear/epoch fences after async SwiftData inventory read.
         let suspendedAfterInventory = await store.isSuspended()
@@ -267,10 +420,9 @@ actor MemoryReconciler {
             || suspendedAfterInventory
             || pausedAfterInventory
             || epochAfterInventory != fetchStartEpoch {
-            return ReconcileReport(skippedReason: "fenced_after_inventory", upsertedCount: 0, deletedCount: 0, totalInventoryCount: snapshots.count)
+            return ReconcileReport(skippedReason: "fenced_after_inventory", upsertedCount: 0, deletedCount: 0, totalInventoryCount: entries.count)
         }
 
-        let existingRevisions = try await store.indexedRevisions()
         var presentIDsByType: [MemorySourceType: Set<String>] = [
             .meeting: [],
             .dictation: [],
@@ -278,10 +430,14 @@ actor MemoryReconciler {
         ]
         var payloadsToUpsert: [MemoryIndexedSourcePayload] = []
 
-        for snapshot in snapshots {
-            let type = snapshot.sourceType
-            let id = snapshot.sourceID
+        for entry in entries {
+            let type = entry.sourceType
+            let id = entry.sourceID
             presentIDsByType[type, default: []].insert(id)
+
+            guard case .snapshot(let snapshot) = entry else {
+                continue
+            }
 
             let currentHash = snapshot.revisionHash()
             let existing = existingRevisions[type]?[id]
@@ -298,24 +454,34 @@ actor MemoryReconciler {
         var upsertedCount = 0
         if !payloadsToUpsert.isEmpty {
             let batchSize = 50
+            #if DEBUG
+            let deferMaterialization = (afterUpsertBatchForTesting == nil)
+            #else
+            let deferMaterialization = true
+            #endif
             var start = 0
             var batchIndex = 0
             while start < payloadsToUpsert.count {
                 let pausedDuringBatch = await store.isPausedOrUnreadable()
                 let epochDuringBatch = await store.currentControlEpoch()
-                if isQuiescedForWorkspaceClear || pausedDuringBatch || epochDuringBatch != fetchStartEpoch {
+                let captureDuringBatch = await isCaptureOrClearActive()
+                if isQuiescedForWorkspaceClear || pausedDuringBatch || epochDuringBatch != fetchStartEpoch || captureDuringBatch {
+                    if !isQuiescedForWorkspaceClear && !pausedDuringBatch && epochDuringBatch == fetchStartEpoch && captureDuringBatch {
+                        needsReconcileAfterCapture = true
+                    }
                     return ReconcileReport(
                         skippedReason: "interrupted",
                         upsertedCount: upsertedCount,
                         deletedCount: 0,
-                        totalInventoryCount: snapshots.count
+                        totalInventoryCount: entries.count
                     )
                 }
                 let end = min(start + batchSize, payloadsToUpsert.count)
                 upsertedCount += try await store.upsertSourcesBatch(
                     Array(payloadsToUpsert[start..<end]),
                     capturedAtSequence: fetchStartSequence,
-                    capturedAt: inventoryStartedAt
+                    capturedAt: inventoryStartedAt,
+                    deferIdentityMaterialization: deferMaterialization
                 )
                 #if DEBUG
                 if let hook = afterUpsertBatchForTesting {
@@ -338,13 +504,16 @@ actor MemoryReconciler {
             inventoryStartedAt: inventoryStartedAt,
             expectedControlEpoch: fetchStartEpoch
         )
-        await store.checkpointIdle()
+        needsReconcileAfterCapture = false
+        if upsertedCount > 0 || deletedCount > 0 {
+            await store.checkpointIdle()
+        }
 
         return ReconcileReport(
             skippedReason: nil,
             upsertedCount: upsertedCount,
             deletedCount: deletedCount,
-            totalInventoryCount: snapshots.count
+            totalInventoryCount: entries.count
         )
     }
 
@@ -550,6 +719,7 @@ actor MemoryReconciler {
     /// `state = paused` so background reconciliation and any in-flight `rebuild()` stay fenced
     /// until explicitly resumed or rebuilt.
     func clearAndPause() async throws {
+        needsReconcileAfterCapture = false
         try await store.clearAndPause(now: clock())
     }
 
@@ -681,6 +851,7 @@ actor MemoryReconciler {
     @discardableResult
     func quiesceForWorkspaceClear() async -> Bool {
         isQuiescedForWorkspaceClear = true
+        needsReconcileAfterCapture = false
         stopPeriodicReconciliation()
         // Fence readers FIRST (even before waiting for any slow background inventory) so
         // live --mcp/LocalAPI readers stop serving the old workspace immediately.

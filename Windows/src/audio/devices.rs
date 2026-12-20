@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 use wasapi::{DeviceEnumerator, Direction};
+use winreg::RegKey;
+use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
 
 use crate::audio::capture::{
     AudioCaptureSession, CaptureConfig, normalized_audio_power, perceptual_mic_level,
@@ -94,6 +96,93 @@ pub struct MicrophoneRoutingResult {
     pub is_fallback: bool,
     /// Name of the disconnected preferred device when `is_fallback` is true.
     pub unavailable_name: Option<String>,
+}
+
+/// Windows microphone privacy permission status evaluated from Group Policy and
+/// CapabilityAccessManager ConsentStore registry keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicrophoneAccessStatus {
+    Allowed,
+    Denied,
+    Unknown,
+}
+
+/// Raw Windows registry snapshot for microphone privacy policy and consent keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowsMicrophonePrivacySnapshot {
+    pub policy_hklm: Option<u32>,
+    pub hklm_microphone: Option<String>,
+    pub hkcu_microphone: Option<String>,
+    pub hklm_non_packaged: Option<String>,
+    pub hkcu_non_packaged: Option<String>,
+}
+
+fn is_consent_value(raw: Option<&str>, expected: &str) -> bool {
+    raw.is_some_and(|v| v.trim().eq_ignore_ascii_case(expected))
+}
+
+/// Evaluates whether Windows microphone privacy allows, denies, or leaves access undetermined.
+pub fn evaluate_microphone_privacy(
+    snap: &WindowsMicrophonePrivacySnapshot,
+) -> MicrophoneAccessStatus {
+    let any_hklm_deny = is_consent_value(snap.hklm_microphone.as_deref(), "deny")
+        || is_consent_value(snap.hklm_non_packaged.as_deref(), "deny");
+    let any_hkcu_deny = is_consent_value(snap.hkcu_microphone.as_deref(), "deny")
+        || is_consent_value(snap.hkcu_non_packaged.as_deref(), "deny");
+
+    if snap.policy_hklm == Some(2) || any_hklm_deny {
+        return MicrophoneAccessStatus::Denied;
+    }
+    if any_hkcu_deny {
+        // Group Policy Force Allow vs per-user desktop deny can conflict; treat as Unknown so we
+        // suppress the early start cue without blocking real capture from deciding access.
+        return if snap.policy_hklm == Some(1) {
+            MicrophoneAccessStatus::Unknown
+        } else {
+            MicrophoneAccessStatus::Denied
+        };
+    }
+    if snap.policy_hklm == Some(1)
+        || is_consent_value(snap.hklm_microphone.as_deref(), "allow")
+        || is_consent_value(snap.hkcu_microphone.as_deref(), "allow")
+        || is_consent_value(snap.hklm_non_packaged.as_deref(), "allow")
+        || is_consent_value(snap.hkcu_non_packaged.as_deref(), "allow")
+    {
+        return MicrophoneAccessStatus::Allowed;
+    }
+    MicrophoneAccessStatus::Unknown
+}
+
+fn read_reg_u32(root: winreg::HKEY, subkey: &str, value: &str) -> Option<u32> {
+    RegKey::predef(root)
+        .open_subkey_with_flags(subkey, KEY_READ)
+        .ok()
+        .and_then(|k| k.get_value::<u32, _>(value).ok())
+}
+
+fn read_reg_string(root: winreg::HKEY, subkey: &str, value: &str) -> Option<String> {
+    RegKey::predef(root)
+        .open_subkey_with_flags(subkey, KEY_READ)
+        .ok()
+        .and_then(|k| k.get_value::<String, _>(value).ok())
+}
+
+/// Checks Windows privacy settings for desktop (non-packaged) microphone access.
+pub fn check_windows_microphone_access() -> MicrophoneAccessStatus {
+    const POLICY_KEY: &str = r"SOFTWARE\Policies\Microsoft\Windows\AppPrivacy";
+    const CONSENT_KEY: &str =
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
+    const NON_PACKAGED_KEY: &str =
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged";
+
+    let snap = WindowsMicrophonePrivacySnapshot {
+        policy_hklm: read_reg_u32(HKEY_LOCAL_MACHINE, POLICY_KEY, "LetAppsAccessMicrophone"),
+        hklm_microphone: read_reg_string(HKEY_LOCAL_MACHINE, CONSENT_KEY, "Value"),
+        hkcu_microphone: read_reg_string(HKEY_CURRENT_USER, CONSENT_KEY, "Value"),
+        hklm_non_packaged: read_reg_string(HKEY_LOCAL_MACHINE, NON_PACKAGED_KEY, "Value"),
+        hkcu_non_packaged: read_reg_string(HKEY_CURRENT_USER, NON_PACKAGED_KEY, "Value"),
+    };
+    evaluate_microphone_privacy(&snap)
 }
 
 /// Enumerates all active Windows WASAPI capture (microphone) endpoints.
@@ -689,6 +778,72 @@ mod tests {
         assert_eq!(
             resolve_mic_test_status(0.0, 4.0, Some(2.5), Some(2.5)),
             MicTestStatus::PickingUpAudio
+        );
+    }
+
+    #[test]
+    fn evaluate_microphone_privacy_covers_policy_and_consent_cases() {
+        assert_eq!(
+            evaluate_microphone_privacy(&WindowsMicrophonePrivacySnapshot::default()),
+            MicrophoneAccessStatus::Unknown
+        );
+
+        assert_eq!(
+            evaluate_microphone_privacy(&WindowsMicrophonePrivacySnapshot {
+                policy_hklm: Some(2),
+                hkcu_microphone: Some("Allow".into()),
+                hkcu_non_packaged: Some("Allow".into()),
+                ..Default::default()
+            }),
+            MicrophoneAccessStatus::Denied
+        );
+
+        // Policy Force Allow conflicting with per-user Deny must be treated as Unknown rather
+        // than Allowed, suppressing the early cue until real capture establishes access.
+        assert_eq!(
+            evaluate_microphone_privacy(&WindowsMicrophonePrivacySnapshot {
+                policy_hklm: Some(1),
+                hkcu_non_packaged: Some("Deny".into()),
+                ..Default::default()
+            }),
+            MicrophoneAccessStatus::Unknown
+        );
+
+        assert_eq!(
+            evaluate_microphone_privacy(&WindowsMicrophonePrivacySnapshot {
+                policy_hklm: Some(1),
+                ..Default::default()
+            }),
+            MicrophoneAccessStatus::Allowed
+        );
+
+        assert_eq!(
+            evaluate_microphone_privacy(&WindowsMicrophonePrivacySnapshot {
+                hklm_microphone: Some("deny".into()),
+                hkcu_microphone: Some("Allow".into()),
+                ..Default::default()
+            }),
+            MicrophoneAccessStatus::Denied
+        );
+
+        assert_eq!(
+            evaluate_microphone_privacy(&WindowsMicrophonePrivacySnapshot {
+                hklm_microphone: Some("Allow".into()),
+                hkcu_microphone: Some("Allow".into()),
+                hkcu_non_packaged: Some("Deny".into()),
+                ..Default::default()
+            }),
+            MicrophoneAccessStatus::Denied
+        );
+
+        assert_eq!(
+            evaluate_microphone_privacy(&WindowsMicrophonePrivacySnapshot {
+                hklm_microphone: Some("Allow".into()),
+                hkcu_microphone: Some("Allow".into()),
+                hkcu_non_packaged: Some("Allow".into()),
+                ..Default::default()
+            }),
+            MicrophoneAccessStatus::Allowed
         );
     }
 }

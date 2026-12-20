@@ -50,6 +50,17 @@ final class DictationQualityLintTests: XCTestCase {
         )
 
         XCTAssertEqual(result.issues, [.malformedEmailClosing])
+
+        for prose in ["I would love to help.", "I love to travel."] {
+            let proseResult = DictationQualityLint.evaluate(
+                originalTranscript: prose,
+                candidateText: prose,
+                profile: .emailFull,
+                appKey: "email",
+                surfaceKind: "email"
+            )
+            XCTAssertEqual(proseResult.issues, [], prose)
+        }
     }
 
     func testDetectsUnformattedEmailEnvelope() {
@@ -62,6 +73,39 @@ final class DictationQualityLintTests: XCTestCase {
         )
 
         XCTAssertEqual(result.issues, [.unformattedEmailEnvelope])
+    }
+
+    func testDetectsHalfFormattedEmailWithInlineCompoundClosing() {
+        let halfFormatted = """
+        Hey Elona,
+
+        Just wanted to close the loop with you. Kind regards and have a great holiday season, Thomas.
+        """
+        let result = DictationQualityLint.evaluate(
+            originalTranscript: halfFormatted,
+            candidateText: halfFormatted,
+            profile: .emailFull,
+            appKey: "email",
+            surfaceKind: "email"
+        )
+        XCTAssertEqual(result.issues, [.unformattedEmailEnvelope])
+
+        let formatted = """
+        Hey Elona,
+
+        Just wanted to close the loop with you.
+
+        Kind regards and have a great holiday season,
+        Thomas
+        """
+        let cleanResult = DictationQualityLint.evaluate(
+            originalTranscript: halfFormatted,
+            candidateText: formatted,
+            profile: .emailFull,
+            appKey: "email",
+            surfaceKind: "email"
+        )
+        XCTAssertTrue(cleanResult.issues.isEmpty)
     }
 
     func testDetectsLongUnstructuredDocsText() {

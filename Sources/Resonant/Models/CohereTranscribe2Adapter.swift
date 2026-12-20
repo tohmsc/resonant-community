@@ -1,3 +1,4 @@
+import Accelerate
 import CTranscribe
 import Darwin
 import Defaults
@@ -36,7 +37,7 @@ enum CohereTranscribe2LoadError: LocalizedError, Equatable {
 /// verbatim/clean style controls, and energy-aware chunking for long audio.
 /// Isolated behind the standard `Transcriber` protocol so it can later be swapped to
 /// CoreML/ANE when upstream FluidAudio adds Cohere Transcribe 2 support.
-final class CohereTranscribe2Adapter: LivePreviewCapableTranscriber, @unchecked Sendable {
+final class CohereTranscribe2Adapter: LivePreviewCapableTranscriber, StreamingDictationTranscriber, @unchecked Sendable {
 
     enum Variant: String, CaseIterable, Sendable {
         case nano
@@ -98,34 +99,10 @@ final class CohereTranscribe2Adapter: LivePreviewCapableTranscriber, @unchecked 
             }
         }
 
-        // Kept inline rather than in a `*Manifest.swift` file because these public
-        // GGUFs come directly from HuggingFace rather than the R2 mirror.
         var manifest: ModelFileManifest {
             switch self {
-            case .nano:
-                ModelFileManifest(
-                    repo: "handy-computer/cohere-transcribe-2.0-nano-gguf",
-                    revision: "e964315c3683c5c767418452ccce0819f455ac11",
-                    files: [
-                        .init(
-                            path: "cohere-transcribe-2.0-nano-Q8_0.gguf",
-                            size: 527_797_280,
-                            sha256: "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89"
-                        )
-                    ]
-                )
-            case .large:
-                ModelFileManifest(
-                    repo: "handy-computer/cohere-transcribe-2.0-gguf",
-                    revision: "c5ee570b152bafdede71a08da15a10526d889209",
-                    files: [
-                        .init(
-                            path: "cohere-transcribe-2.0-Q8_0.gguf",
-                            size: 2_352_361_856,
-                            sha256: "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca"
-                        )
-                    ]
-                )
+            case .nano: .cohereTranscribe2Nano
+            case .large: .cohereTranscribe2Large
             }
         }
 
@@ -163,6 +140,7 @@ final class CohereTranscribe2Adapter: LivePreviewCapableTranscriber, @unchecked 
     let preservesVerifiedDownloadOnLoadTimeout = true
 
     var supportsLivePreview: Bool { variant == .nano }
+    var supportsSpeculativeStreaming: Bool { variant == .nano }
 
     private let store: MeetingSharedModelStore
     private let lock = NSLock()
@@ -203,6 +181,13 @@ final class CohereTranscribe2Adapter: LivePreviewCapableTranscriber, @unchecked 
         Self.isDownloaded(variant: variant)
     }
 
+    func verifyDownloadedIntegrity() async throws -> DownloadedModelIntegrity {
+        try await ResumableModelDownloader.verifyManifest(
+            variant.manifest,
+            in: Self.modelDirectory(for: variant)
+        )
+    }
+
     var onDiskCacheBytes: Int64 {
         let url = Self.modelFileURL(for: variant)
         let partialURL = URL(fileURLWithPath: url.path + ".partial")
@@ -240,8 +225,7 @@ final class CohereTranscribe2Adapter: LivePreviewCapableTranscriber, @unchecked 
             ModelCacheBackupExclusion.excludeDirectory(parentDir)
             ModelCacheBackupExclusion.excludeDirectory(dir)
 
-            var downloader = ResumableModelDownloader(manifest: variant.manifest)
-            downloader.baseURLs = [ResumableModelDownloader.huggingFaceBaseURL]
+            let downloader = ResumableModelDownloader(manifest: variant.manifest)
             try await downloader.download(to: dir) { completedBytes, totalBytes in
                 let fraction = totalBytes > 0 ? Double(completedBytes) / Double(totalBytes) : 0
                 onProgress(ModelDownloadProgress(fraction: min(fraction, 1), phase: .downloading))
@@ -493,6 +477,80 @@ final class CohereTranscribe2Adapter: LivePreviewCapableTranscriber, @unchecked 
             prepared: prepared,
             language: language,
             timestamps: TRANSCRIBE_TIMESTAMPS_WORD
+        )
+    }
+
+    func makeDictationStream(language: String?) async throws -> any DictationStreamingDecoder {
+        guard variant == .nano else {
+            throw TranscriberError.transcriptionFailed("Cohere Transcribe 2 Large does not support speculative streaming.")
+        }
+        if !isLoaded {
+            try await load()
+        }
+        let emitRollingPreview = Defaults[.liveTranscriptPreviewEnabled]
+            || (Defaults[.liveFieldStreamingEnabled] && Defaults[.autoPasteEnabled])
+        return try makeCohere2Stream(
+            language: language,
+            emitRollingPreview: emitRollingPreview
+        )
+    }
+
+    func makeCohere2Stream(
+        language: String?,
+        emitRollingPreview: Bool,
+        policy: CohereTranscribe2StreamingDecoder.Policy = .init(),
+        isLivePreviewSystemAllowed: @escaping CohereTranscribe2StreamingDecoder.LivePreviewAllowedCheck = {
+            SystemLoadLevel.resolve(
+                thermalState: ProcessInfo.processInfo.thermalState,
+                isLowPowerModeEnabled: ProcessInfo.processInfo.isLowPowerModeEnabled
+            ).allowsLiveTranscriptPreview
+        },
+        uptimeProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) throws -> CohereTranscribe2StreamingDecoder {
+        guard variant == .nano else {
+            throw TranscriberError.transcriptionFailed("Cohere Transcribe 2 Large does not support speculative streaming.")
+        }
+        guard let handle = lock.withLock({ handle }), handle.isUsable else {
+            throw TranscriberError.notLoaded
+        }
+        let store = self.store
+        let variant = self.variant
+        let primedLanguages = Defaults[.primedLanguages]
+        let style = Self.resolvedTranscriptStyle(
+            removeFillersEnabled: Defaults[.removeFillersEnabled],
+            removeFalseStartsEnabled: Defaults[.removeFalseStartsEnabled]
+        )
+        return CohereTranscribe2StreamingDecoder(
+            policy: policy,
+            explicitLanguage: language,
+            primedLanguages: primedLanguages,
+            style: style,
+            emitRollingPreview: emitRollingPreview,
+            decodeChunk: { [weak self] request in
+                guard handle.isUsable else {
+                    self?.releaseUnusableHandle(handle)
+                    throw TranscriberError.notLoaded
+                }
+                do {
+                    return try await handle.transcribe(
+                        samples: request.samples,
+                        languageHint: request.languageHint,
+                        style: request.style,
+                        timestamps: request.timestamps,
+                        skipSilentChunks: request.skipSilentChunks
+                    )
+                } catch {
+                    if !handle.isUsable {
+                        self?.releaseUnusableHandle(handle)
+                    }
+                    throw error
+                }
+            },
+            isMeetingBusy: {
+                await store.cohere2RefCount(variant: variant) > 1
+            },
+            isLivePreviewSystemAllowed: isLivePreviewSystemAllowed,
+            uptimeProvider: uptimeProvider
         )
     }
 
@@ -797,6 +855,21 @@ final class CohereTranscribe2Adapter: LivePreviewCapableTranscriber, @unchecked 
     static let silencePeakFrameRMSThreshold: Float = 3e-4
 
     private static func frameMeanSquareExcludingPeak(_ samples: [Float], range: Range<Int>) -> Float {
+        let count = range.count
+        if count > 1 {
+            var sumSq: Float = 0
+            var maxMag: Float = 0
+            samples.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                let ptr = base + range.lowerBound
+                vDSP_svesq(ptr, 1, &sumSq, vDSP_Length(count))
+                vDSP_maxmgv(ptr, 1, &maxMag, vDSP_Length(count))
+            }
+            if sumSq.isFinite && maxMag.isFinite {
+                let remaining = max(0.0, Double(sumSq) - Double(maxMag) * Double(maxMag))
+                return Float(remaining / Double(count - 1))
+            }
+        }
         var sumSq = 0.0
         var maxSq = 0.0
         var finiteCount = 0
@@ -805,17 +878,12 @@ final class CohereTranscribe2Adapter: LivePreviewCapableTranscriber, @unchecked 
             if sample.isFinite {
                 let sq = Double(sample) * Double(sample)
                 sumSq += sq
-                if sq > maxSq {
-                    maxSq = sq
-                }
+                if sq > maxSq { maxSq = sq }
                 finiteCount += 1
             }
         }
         guard finiteCount > 0 else { return 0 }
-        if finiteCount == 1 {
-            return Float(sumSq)
-        }
-        return Float((sumSq - maxSq) / Double(finiteCount - 1))
+        return finiteCount == 1 ? Float(sumSq) : Float((sumSq - maxSq) / Double(finiteCount - 1))
     }
 
     /// Returns `true` when every 20 ms window sits below `silencePeakFrameRMSThreshold`
@@ -1256,25 +1324,13 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
                 if let candidateModel {
                     transcribe_model_free(candidateModel)
                 }
-                let message = Self.statusDescription(status)
                 switch status {
-                case TRANSCRIBE_ERR_GGUF,
-                     TRANSCRIBE_ERR_FILE_NOT_FOUND,
-                     TRANSCRIBE_ERR_UNSUPPORTED_ARCH,
-                     TRANSCRIBE_ERR_UNSUPPORTED_VARIANT:
-                    throw CohereTranscribe2LoadError.corruptOrMissingFile(
-                        "Cohere Transcribe 2 model file is invalid or missing (\(message))."
-                    )
                 case TRANSCRIBE_ERR_BACKEND, TRANSCRIBE_ERR_OOM:
-                    lastError = CohereTranscribe2LoadError.resourceUnavailable(
-                        "Cohere Transcribe 2 compute backend unavailable (\(message))."
-                    )
+                    lastError = Self.loadError(for: status)
                     Self.log.warning("Backend \(backend.rawValue) unavailable during load; falling back")
                     continue
                 default:
-                    throw CohereTranscribe2LoadError.resourceUnavailable(
-                        "Unable to load Cohere Transcribe 2 model (\(message))."
-                    )
+                    throw Self.loadError(for: status)
                 }
             }
 
@@ -1375,7 +1431,7 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
             if abortFlag.isAborted || AppTerminationGate.isTerminating {
                 throw CancellationError()
             }
-            let slice = Array(samples[range])
+            let slice = (range.lowerBound == 0 && range.upperBound == samples.count) ? samples : Array(samples[range])
 
             let chunkDuration = Double(slice.count) / 16_000.0
             let effectiveChunkHint: String? = {
@@ -1735,6 +1791,25 @@ final class CohereTranscribe2Handle: @unchecked Sendable {
             return caps.max_audio_ms
         }
         return 0
+    }
+
+    static func loadError(for status: transcribe_status) -> CohereTranscribe2LoadError {
+        let message = statusDescription(status)
+        switch status {
+        case TRANSCRIBE_ERR_GGUF,
+             TRANSCRIBE_ERR_FILE_NOT_FOUND:
+            return .corruptOrMissingFile(
+                "Cohere Transcribe 2 model file is invalid or missing (\(message))."
+            )
+        case TRANSCRIBE_ERR_BACKEND, TRANSCRIBE_ERR_OOM:
+            return .resourceUnavailable(
+                "Cohere Transcribe 2 compute backend unavailable (\(message))."
+            )
+        default:
+            return .resourceUnavailable(
+                "Unable to load Cohere Transcribe 2 model (\(message))."
+            )
+        }
     }
 
     private static func statusDescription(_ status: transcribe_status) -> String {

@@ -4,7 +4,6 @@ import { describe, expect, it } from "vitest";
 import { FILTER_SETTINGS, Row } from "../App";
 import { commandBot, resolveCommandTarget } from "../commands";
 import { hotkeyInfo, shortKey } from "../hotkeys";
-import { dictationStatusCopy, displayLevel, normalizeNativeLevel } from "../components/DictationStatus";
 import { ringLevel } from "../components/Mark";
 import { COMMANDS_HIDDEN, dictationShortcutRows, isSettingsPage, SETTINGS_PAGES, showsSpacebarLockToggle, sidebarPageFor } from "../screens/Settings";
 import type { FeedItem, FullSettings } from "../bridge";
@@ -46,35 +45,12 @@ describe("hotkeyInfo", () => {
 });
 
 describe("listening rings", () => {
-  it("stays dark for room noise and lights up for conversational speech", () => {
-    expect(displayLevel(0.005)).toBe(0);
-    // Quiet speech already reaches the first ring.
-    expect(ringLevel(displayLevel(0.04), 1, 3)).toBeGreaterThan(0.3);
-    // Normal speech reaches the outer ring without clipping.
-    expect(ringLevel(displayLevel(0.15), 2, 3)).toBeGreaterThan(0.2);
-    expect(ringLevel(displayLevel(0.35), 2, 3)).toBe(1);
-  });
-
-  it("is monotonic and clamped", () => {
-    let prev = -1;
-    for (let x = 0; x <= 1.2; x += 0.05) {
-      const v = displayLevel(x);
-      expect(v).toBeGreaterThanOrEqual(prev);
-      expect(v).toBeLessThanOrEqual(1);
-      prev = v;
-    }
+  it("lights rings proportionally and clamps out-of-range levels", () => {
+    expect(ringLevel(0, 1, 3)).toBe(0);
+    expect(ringLevel(0.6, 1, 3)).toBe(1);
+    expect(ringLevel(0.45, 2, 3)).toBeGreaterThan(0.3);
     expect(ringLevel(2, 3, 4)).toBe(1);
     expect(ringLevel(-1, 1, 4)).toBe(0);
-  });
-
-  it("rescales native perceptual levels without saturating on quiet room noise", () => {
-    expect(normalizeNativeLevel(0)).toBe(0);
-    expect(normalizeNativeLevel(0.28)).toBe(0);
-    expect(normalizeNativeLevel(0.41)).toBeLessThan(0.2);
-    const speech = normalizeNativeLevel(0.76);
-    expect(speech).toBeGreaterThan(0.6);
-    expect(speech).toBeLessThan(0.8);
-    expect(normalizeNativeLevel(1.2)).toBe(1);
   });
 });
 
@@ -224,25 +200,6 @@ describe("Settings information architecture", () => {
     expect(info.commandEnabled).toBe(true);
     const infoDisabled = hotkeyInfo({ ...settings(), aiCommandsEnabled: false });
     expect(infoDisabled.commandEnabled).toBe(false);
-
-    const idleVisible = dictationStatusCopy({ hearing: false, activeSource: null, sourceLabel: null, micName: "Built-in Mic", hotkey: info });
-    expect(idleVisible.detail).toContain("voice command");
-    const idleDisabled = dictationStatusCopy({ hearing: false, activeSource: null, sourceLabel: null, micName: "Built-in Mic", hotkey: infoDisabled });
-    expect(idleDisabled.detail).toBeNull();
-    expect(idleDisabled.tipText).not.toContain("voice command");
-    const idleHidden = dictationStatusCopy({ hearing: false, activeSource: null, sourceLabel: null, micName: "Built-in Mic", hotkey: info, commandsHidden: true });
-    expect(idleHidden.detail).toBeNull();
-    expect(idleHidden.tipText).not.toContain("voice command");
-
-    const activeCommand = dictationStatusCopy({
-      hearing: true,
-      activeSource: "command",
-      sourceLabel: "Command",
-      micName: "Built-in Mic",
-      hotkey: info,
-    });
-    expect(activeCommand.headline).toBe("Listening for a command");
-    expect(activeCommand.detail).toBe("Let go to send it to your AI agent");
 
     const savedCommand: FeedItem = {
       id: "cmd-1",

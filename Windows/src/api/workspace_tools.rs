@@ -320,6 +320,17 @@ impl WorkspaceTools {
         archive_dir: Option<&Path>,
         hipaa_mode: bool,
     ) -> WorkspaceToolCallResult {
+        Self::handle_with_settings(tool, args, db_path, archive_dir, None, hipaa_mode)
+    }
+
+    pub fn handle_with_settings(
+        tool: &str,
+        args: &serde_json::Map<String, Value>,
+        db_path: &Path,
+        archive_dir: Option<&Path>,
+        settings_path: Option<&Path>,
+        hipaa_mode: bool,
+    ) -> WorkspaceToolCallResult {
         let err = |msg: String| WorkspaceToolCallResult {
             tool_name: tool.to_string(),
             is_error: true,
@@ -486,10 +497,14 @@ impl WorkspaceTools {
                 let model = arg_str(args, "model").unwrap_or_else(|| "MCP Client".to_string());
                 let aliases_val = args.get("speaker_aliases").cloned();
 
-                let Some(c) = conn else {
+                let Some(mut c) = conn else {
                     return err("Workspace database not initialized yet.".into());
                 };
-                let existing = get_meeting_by(&c, Some(&id), None);
+                let tx = match c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+                    Ok(tx) => tx,
+                    Err(e) => return err(format!("Failed to start refinement transaction: {e}")),
+                };
+                let existing = get_meeting_by(&tx, Some(&id), None);
                 let Some(meeting) = existing else {
                     return err(format!("Meeting {id} not found."));
                 };
@@ -511,16 +526,21 @@ impl WorkspaceTools {
                 let aliases_json = aliases_val
                     .map(|v| v.to_string())
                     .or(meeting.speaker_aliases_json);
-                let updated = c.execute(
+                let updated = tx.execute(
                     "UPDATE meetings SET refined_transcript_md = ?1, summary = COALESCE(?2, summary), speaker_aliases_json = ?3 WHERE LOWER(id) = LOWER(?4)",
                     params![refined, summary, aliases_json, meeting.id],
                 );
                 match updated {
-                    Ok(rows) if rows > 0 => ok(json!({
-                        "id": meeting.id,
-                        "status": "saved",
-                        "model": model
-                    })),
+                    Ok(rows) if rows > 0 => {
+                        if let Err(e) = tx.commit() {
+                            return err(format!("Failed to commit meeting refinement: {e}"));
+                        }
+                        ok(json!({
+                            "id": meeting.id,
+                            "status": "saved",
+                            "model": model
+                        }))
+                    }
                     Ok(_) => err("Meeting update matched 0 rows.".into()),
                     Err(e) => err(format!("Failed to save meeting refinement: {e}")),
                 }
@@ -697,6 +717,72 @@ impl WorkspaceTools {
                     return err("Personalization memory access is disabled while HIPAA Mode is enabled.".into());
                 }
                 let limit = arg_usize(args, "limit", 50).clamp(1, 200);
+                let app_filter = arg_str(args, "app").map(|s| s.to_ascii_lowercase());
+                let surface_filter = arg_str(args, "surface").map(|s| s.to_ascii_lowercase());
+
+                let mut style_rules = Vec::new();
+                let include_style_rules = settings_path
+                    .is_some_and(|sp| settings_belong_to_store(sp, db_path));
+                if let Some(sp) = settings_path {
+                    // Fail closed if settings.json cannot be verified or reports HIPAA enabled.
+                    let Ok(raw) = std::fs::read_to_string(sp) else {
+                        return err(
+                            "Personalization memory access is disabled while HIPAA Mode cannot be verified."
+                                .into(),
+                        );
+                    };
+                    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                        return err(
+                            "Personalization memory access is disabled while HIPAA Mode cannot be verified."
+                                .into(),
+                        );
+                    };
+                    if val.get("hipaaMode").and_then(Value::as_bool).unwrap_or(true) {
+                        return err(
+                            "Personalization memory access is disabled while HIPAA Mode is enabled."
+                                .into(),
+                        );
+                    }
+                    if include_style_rules {
+                        if let Some(items) = val.get("writingStyleRules").and_then(Value::as_array)
+                        {
+                            let parsed =
+                                crate::text_processing::writing_style::parse_writing_style_rules_lenient(
+                                    items,
+                                );
+                            for rule in parsed {
+                                if !rule.enabled {
+                                    continue;
+                                }
+                                if let Some(ref sf) = surface_filter {
+                                    let scope_str = match rule.scope {
+                                        crate::text_processing::WritingStyleScope::Chat => "chat",
+                                        crate::text_processing::WritingStyleScope::Email => "email",
+                                        crate::text_processing::WritingStyleScope::Other => "other",
+                                        crate::text_processing::WritingStyleScope::App => "app",
+                                    };
+                                    if scope_str != sf {
+                                        continue;
+                                    }
+                                }
+                                if let Some(ref af) = app_filter {
+                                    let matches_app = rule
+                                        .app_match
+                                        .as_deref()
+                                        .is_some_and(|m| m.to_ascii_lowercase().contains(af))
+                                        || rule.label.to_ascii_lowercase().contains(af);
+                                    if !matches_app {
+                                        continue;
+                                    }
+                                }
+                                style_rules.push(rule);
+                                if style_rules.len() >= limit {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut vocab = Vec::new();
                 if let Some(c) = &conn {
                     if let Ok(mut stmt) = c.prepare("SELECT spoken, written FROM dictionary_words WHERE suppressed = 0 ORDER BY created_at DESC LIMIT ?1") {
@@ -711,7 +797,8 @@ impl WorkspaceTools {
                 }
                 ok(json!({
                     "vocabulary": vocab,
-                    "styles": [],
+                    "styles": style_rules,
+                    "writingStyleRules": style_rules,
                     "formatPreferences": []
                 }))
             }
@@ -1243,6 +1330,44 @@ fn format_duration(secs: f64) -> String {
     format!("{m}m {s:02}s")
 }
 
+fn normalized_path_for_store_check(path: &Path) -> std::path::PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(file_name);
+        }
+        if let (Some(grandparent), Some(parent_name)) = (parent.parent(), parent.file_name()) {
+            if let Ok(canon_grandparent) = std::fs::canonicalize(grandparent) {
+                return canon_grandparent.join(parent_name).join(file_name);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Only export writingStyleRules when `db_path` resides in the default workspace DB
+/// location paired with `settings_path`. Overriding `RESONANT_STORE_PATH` keeps the
+/// default settings.json for global policy (like HIPAA) but points to another store.
+fn settings_belong_to_store(settings_path: &Path, db_path: &Path) -> bool {
+    let Some(data_root) = settings_path.parent() else {
+        return false;
+    };
+    let expected_db = data_root.join("db").join("resonant.db");
+    let lhs = normalized_path_for_store_check(&expected_db);
+    let rhs = normalized_path_for_store_check(db_path);
+    #[cfg(windows)]
+    {
+        lhs.to_string_lossy()
+            .eq_ignore_ascii_case(&rhs.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        lhs == rhs
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1261,6 +1386,145 @@ mod tests {
         let res = WorkspaceTools::handle("get_personalization_memory", &args, Path::new("nonexistent.db"), None, true);
         assert!(res.is_error);
         assert!(res.error_message.unwrap().contains("HIPAA"));
+    }
+
+    #[test]
+    fn get_personalization_memory_returns_active_writing_style_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = crate::paths::AppPaths::from_root(tmp.path());
+        paths.ensure_dirs().unwrap();
+        let _store = crate::db::DataStore::open(paths.db_path.clone()).unwrap();
+        let mgr = crate::settings::SettingsManager::load(paths.clone()).unwrap();
+        mgr.apply_settings_patch(&json!({
+            "writingStyleRules": [
+                {
+                    "id": "surface-chat",
+                    "scope": "chat",
+                    "label": "Messages",
+                    "openingCase": "lowercase",
+                    "trailingPeriod": "omit",
+                    "autoBullets": "off",
+                    "instruction": "Keep it brief",
+                    "enabled": true
+                },
+                {
+                    "id": "slack-off",
+                    "scope": "app",
+                    "appMatch": "Slack",
+                    "label": "Slack",
+                    "openingCase": "default",
+                    "trailingPeriod": "default",
+                    "autoBullets": "default",
+                    "instruction": "Disabled rule",
+                    "enabled": false
+                }
+            ]
+        }))
+        .unwrap();
+
+        let args = serde_json::Map::new();
+        // Passing settings_path = None must NOT infer settings.json from db_path/archive_dir
+        // (prevents exposing another workspace's AI notes when RESONANT_STORE_PATH is overridden).
+        let no_settings_res = WorkspaceTools::handle(
+            "get_personalization_memory",
+            &args,
+            &paths.db_path,
+            Some(&paths.archive_dir),
+            false,
+        );
+        assert!(!no_settings_res.is_error);
+        assert_eq!(
+            no_settings_res.payload["writingStyleRules"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let settings_path = paths.settings_file();
+        let res = WorkspaceTools::handle_with_settings(
+            "get_personalization_memory",
+            &args,
+            &paths.db_path,
+            Some(&paths.archive_dir),
+            Some(&settings_path),
+            false,
+        );
+        assert!(!res.is_error);
+        let rules = res.payload["writingStyleRules"].as_array().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0]["id"], "surface-chat");
+        assert_eq!(rules[0]["instruction"], "Keep it brief");
+
+        // Turning HIPAA mode on in the authoritative settings file must deny access even if caller
+        // passes hipaa_mode = false.
+        mgr.apply_settings_patch(&json!({ "hipaaMode": true })).unwrap();
+        let denied = WorkspaceTools::handle_with_settings(
+            "get_personalization_memory",
+            &args,
+            &paths.db_path,
+            Some(&paths.archive_dir),
+            Some(&settings_path),
+            false,
+        );
+        assert!(denied.is_error);
+        assert!(denied.error_message.unwrap().contains("HIPAA"));
+    }
+
+    #[test]
+    fn get_personalization_memory_does_not_leak_default_settings_rules_for_overridden_store() {
+        let default_dir = tempfile::tempdir().unwrap();
+        let override_dir = tempfile::tempdir().unwrap();
+        let default_paths = crate::paths::AppPaths::from_root(default_dir.path());
+        default_paths.ensure_dirs().unwrap();
+        let override_db = override_dir.path().join("custom.db");
+        let _store = crate::db::DataStore::open(override_db.clone()).unwrap();
+        let mgr = crate::settings::SettingsManager::load(default_paths.clone()).unwrap();
+        mgr.apply_settings_patch(&json!({
+            "hipaaMode": false,
+            "writingStyleRules": [
+                {
+                    "id": "default-secret-note",
+                    "scope": "chat",
+                    "label": "Messages",
+                    "openingCase": "lowercase",
+                    "trailingPeriod": "omit",
+                    "autoBullets": "off",
+                    "instruction": "Secret default workspace note",
+                    "enabled": true
+                }
+            ]
+        }))
+        .unwrap();
+
+        let args = serde_json::Map::new();
+        let settings_path = default_paths.settings_file();
+        let res = WorkspaceTools::handle_with_settings(
+            "get_personalization_memory",
+            &args,
+            &override_db,
+            Some(&default_paths.archive_dir),
+            Some(&settings_path),
+            false,
+        );
+        assert!(!res.is_error);
+        assert!(res.payload["writingStyleRules"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        // Independent HIPAA enforcement must still read default settings.json even on overridden DB.
+        mgr.apply_settings_patch(&json!({ "hipaaMode": true })).unwrap();
+        let denied = WorkspaceTools::handle_with_settings(
+            "get_personalization_memory",
+            &args,
+            &override_db,
+            Some(&default_paths.archive_dir),
+            Some(&settings_path),
+            false,
+        );
+        assert!(denied.is_error);
+        assert!(denied.error_message.unwrap().contains("HIPAA"));
     }
 
     #[test]

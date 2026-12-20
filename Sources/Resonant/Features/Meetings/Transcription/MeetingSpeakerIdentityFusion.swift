@@ -188,7 +188,8 @@ enum MeetingSpeakerIdentityFusion {
             additionalLocalNames: additionalLocalNames
         )
 
-        let storedVoiceprints = vault.loadAllVoiceprints()
+        let voiceprintSnapshot = vault.loadVoiceprintSnapshot()
+        let storedVoiceprints = voiceprintSnapshot.allVoiceprints
 
         // 1:1 calendar alias shortcut (online calls only, never in Room Mode or when
         // contradicting an existing voiceprint in the local vault). Calendar invites
@@ -203,7 +204,7 @@ enum MeetingSpeakerIdentityFusion {
                 embedding: clusterEmbeddings[onlyCluster],
                 for: onlyPerson,
                 in: storedVoiceprints,
-                vault: vault
+                voiceprintSnapshot: voiceprintSnapshot
             )
             if !contradiction {
                 return FusionResult(
@@ -322,7 +323,7 @@ enum MeetingSpeakerIdentityFusion {
             }
         }
 
-        let voiceprintScores = vault.similarityMatrix(
+        let voiceprintScores = voiceprintSnapshot.similarityMatrix(
             clusterEmbeddings: clusterEmbeddings,
             candidates: allCandidates
         )
@@ -400,7 +401,7 @@ enum MeetingSpeakerIdentityFusion {
                 embedding: clusterEmbeddings[cluster],
                 for: candidate,
                 in: storedVoiceprints,
-                vault: vault
+                voiceprintSnapshot: voiceprintSnapshot
             )
             // Block any alias assignment when acoustic evidence directly contradicts
             // a stored voiceprint for that candidate or strongly matches someone else.
@@ -438,13 +439,13 @@ enum MeetingSpeakerIdentityFusion {
         embedding rawEmbedding: [Float]?,
         for candidate: MeetingVoiceprintVault.CandidatePerson,
         in storedVoiceprints: [MeetingVoiceprintVault.SpeakerVoiceprint],
-        vault: MeetingVoiceprintVault
+        voiceprintSnapshot: MeetingVoiceprintVault.VoiceprintSnapshot
     ) -> Bool {
         guard let rawEmbedding,
               let normalized = MeetingVoiceprintVault.l2Normalize(rawEmbedding) else {
             return false
         }
-        if let existingForCandidate = vault.voiceprint(for: candidate) {
+        if let existingForCandidate = voiceprintSnapshot.voiceprint(for: candidate) {
             if MeetingVoiceprintVault.similarity(embedding: normalized, to: existingForCandidate)
                 < MeetingVoiceprintVault.minimumUpdateCentroidSimilarity {
                 return true

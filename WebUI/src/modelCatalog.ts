@@ -27,6 +27,7 @@ const RELEASED: Record<string, string> = {
   qwen3: "2026-01-30",
   cohere: "2026-04-03",
   cohere2Nano: "2026-12-07",
+  cohere2NanoANE: "2026-12-08",
   cohere2: "2026-12-07",
 };
 
@@ -62,6 +63,7 @@ const SHARED_WEIGHTS: Record<string, string> = {
   qwen3: "qwen3-asr-0.6b",
   cohere: "cohere-transcribe-q8",
   cohere2Nano: "cohere-transcribe-2-nano-q8",
+  cohere2NanoANE: "cohere-transcribe-2-nano-ane",
   cohere2: "cohere-transcribe-2-q8",
 };
 
@@ -91,6 +93,7 @@ const SPEECH_BACKENDS: Record<string, SpeechBackend> = {
   qwen3: "qwen3",
   cohere: "cohere",
   cohere2Nano: "cohere",
+  cohere2NanoANE: "cohere",
   cohere2: "cohere",
 };
 

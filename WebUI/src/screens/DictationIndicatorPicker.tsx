@@ -1,4 +1,5 @@
 import { useRef, type KeyboardEvent } from "react";
+import { Switch } from "@base-ui/react/switch";
 import type { BottomPillLayout, DictationIndicatorStyle, FullSettings, GlassOrbSize, GlassOrbTint } from "../bridge";
 import { byPlatform } from "../platform";
 
@@ -254,39 +255,172 @@ export type OptionsPatch = Partial<
   >
 >;
 
-/** The Bottom Pill's layout choice. The museum's stage draws the pill itself. */
-export function BottomPillOptions({
-  layout,
+/* ── the Glass Circle ───────────────────────────────────────────────────── */
+
+/** Copy for the circle's own settings, shared by the Glass shape section and the Bottom Pill exhibit. */
+export const GLASS_CIRCLE_COPY = {
+  hide: { title: "Hide when idle", description: "Show the circle only while you dictate or record a meeting." },
+  pin: { title: "Pin position", description: "Lock the circle where you dropped it so accidental drags don’t move it." },
+} as const;
+
+/** A one-off action rather than a stored setting, so it isn't part of FullSettings. */
+export const RESET_CIRCLE_POSITION: Partial<FullSettings> & { resetGlassCirclePosition: true } = {
+  resetGlassCirclePosition: true,
+};
+
+/** The two glass shapes in miniature, in the text colour. */
+export function GlassShapeIcon({ shape }: { shape: "capsule" | "circle" }) {
+  const width = shape === "capsule" ? 22 : 12;
+  return (
+    <svg className="mu-shape-ico" viewBox={`0 0 ${width} 12`} width={width} height="12" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+      {shape === "capsule" ? <rect x="1" y="2" width="20" height="8" rx="4" /> : <circle cx="6" cy="6" r="4.75" />}
+    </svg>
+  );
+}
+
+interface CircleControlProps {
+  glassCircle: boolean;
+  hideWhenIdle: boolean;
+  positionPinned: boolean;
+  isAtHome: boolean;
+  willEnableLabsTelemetry?: boolean;
+  disabled?: boolean;
+  onCircleChange: (patch: Partial<FullSettings>) => void;
+}
+
+function GlassCircleControls({
+  hideWhenIdle,
+  positionPinned,
+  isAtHome,
   disabled,
-  onChange,
-}: {
+  onCircleChange,
+}: Omit<CircleControlProps, "glassCircle" | "willEnableLabsTelemetry">) {
+  return (
+    <>
+      <div className="di-opt-row">
+        <span className="di-opt-label">{GLASS_CIRCLE_COPY.hide.title}</span>
+        <Switch.Root className="sw" checked={hideWhenIdle} disabled={disabled} onCheckedChange={(v) => onCircleChange({ glassCircleHideWhenIdle: v })} aria-label={GLASS_CIRCLE_COPY.hide.title}>
+          <Switch.Thumb className="sw-th" />
+        </Switch.Root>
+      </div>
+      <div className="di-opt-row">
+        <span className="di-opt-label">{GLASS_CIRCLE_COPY.pin.title}</span>
+        <Switch.Root className="sw" checked={positionPinned} disabled={disabled} onCheckedChange={(v) => onCircleChange({ glassCirclePositionPinned: v })} aria-label={GLASS_CIRCLE_COPY.pin.title}>
+          <Switch.Thumb className="sw-th" />
+        </Switch.Root>
+      </div>
+      <div className="di-opt-row">
+        <span className="di-opt-label">Position</span>
+        <button type="button" className="btn s sm" disabled={disabled || isAtHome} onClick={() => onCircleChange(RESET_CIRCLE_POSITION)}>
+          {isAtHome ? "At default spot" : "Reset position"}
+        </button>
+      </div>
+    </>
+  );
+}
+
+function GlassPillShapeControls({
+  glassCircle,
+  hideWhenIdle,
+  positionPinned,
+  isAtHome,
+  willEnableLabsTelemetry,
+  disabled,
+  onCircleChange,
+}: CircleControlProps) {
+  return (
+    <>
+      <div className="di-opt-row">
+        <span className="di-opt-label" id="di-pill-shape">Shape</span>
+        <div className="set-seg mu-shape" role="group" aria-labelledby="di-pill-shape">
+          <button type="button" className="set-seg-btn" aria-pressed={!glassCircle} disabled={disabled} onClick={() => glassCircle && onCircleChange({ glassCircleEnabled: false })}>
+            <GlassShapeIcon shape="capsule" />
+            Capsule
+          </button>
+          <button
+            type="button"
+            className="set-seg-btn"
+            aria-pressed={glassCircle}
+            disabled={disabled}
+            onClick={() => !glassCircle && onCircleChange({ ...indicatorStylePatch("bottomPill"), bottomPillLayout: "glass", glassCircleEnabled: true })}
+          >
+            <GlassShapeIcon shape="circle" />
+            Circle
+            <span className="mdl-tag beta">Beta</span>
+          </button>
+        </div>
+      </div>
+      {!glassCircle && willEnableLabsTelemetry && (
+        <p className="di-caption">Glass Circle is in Beta. Turning it on turns on Labs telemetry: anonymous flag usage, never your words or audio.</p>
+      )}
+      {glassCircle && (
+        <GlassCircleControls hideWhenIdle={hideWhenIdle} positionPinned={positionPinned} isAtHome={isAtHome} disabled={disabled} onCircleChange={onCircleChange} />
+      )}
+    </>
+  );
+}
+
+function pickBottomPillLayout(
+  nextLayout: BottomPillLayout,
+  currentLayout: BottomPillLayout,
+  glassCircle: boolean,
+  onChange: (patch: OptionsPatch) => void,
+  onCircleChange?: (patch: Partial<FullSettings>) => void,
+) {
+  if (nextLayout === currentLayout) return;
+  if (nextLayout !== "glass" && glassCircle && onCircleChange) {
+    onCircleChange({ bottomPillLayout: nextLayout, glassCircleEnabled: false });
+    return;
+  }
+  onChange({ bottomPillLayout: nextLayout });
+}
+
+interface BottomPillOptionsProps {
   layout: BottomPillLayout;
   disabled?: boolean;
   onChange: (patch: OptionsPatch) => void;
-}) {
+  glassCircle?: boolean;
+  hideWhenIdle?: boolean;
+  positionPinned?: boolean;
+  isAtHome?: boolean;
+  willEnableLabsTelemetry?: boolean;
+  /** Offers the Glass layout's shape. Left out, only the layout shows. */
+  onCircleChange?: (patch: Partial<FullSettings>) => void;
+}
+
+/** The Bottom Pill's layout choice and, on Glass, its shape. The museum's stage draws the pill itself. */
+export function BottomPillOptions(props: BottomPillOptionsProps) {
+  const { layout, disabled, onChange, onCircleChange } = props;
+  const glassCircle = Boolean(props.glassCircle);
   const active = BOTTOM_PILL_LAYOUTS.find((o) => o.id === layout) ?? BOTTOM_PILL_LAYOUTS[0];
+  const showCircle = layout === "glass" && onCircleChange;
+  const caption = showCircle && glassCircle
+    ? "One circle you can drag anywhere. Point at it for your words, the model and the mic."
+    : active.caption;
   return (
     <div className="di-opts" aria-label="Bottom Pill options" role="group">
       <div className="di-opt-row">
-        <span className="di-opt-label" id="di-pill-layout">
-          Layout
-        </span>
+        <span className="di-opt-label" id="di-pill-layout">Layout</span>
         <div className="set-seg" role="group" aria-labelledby="di-pill-layout">
           {BOTTOM_PILL_LAYOUTS.map((o) => (
-            <button
-              key={o.id}
-              type="button"
-              className="set-seg-btn"
-              aria-pressed={o.id === layout}
-              disabled={disabled}
-              onClick={() => o.id !== layout && onChange({ bottomPillLayout: o.id })}
-            >
+            <button key={o.id} type="button" className="set-seg-btn" aria-pressed={o.id === layout} disabled={disabled} onClick={() => pickBottomPillLayout(o.id, layout, glassCircle, onChange, onCircleChange)}>
               {o.label}
             </button>
           ))}
         </div>
       </div>
-      <p className="di-caption">{active.caption}</p>
+      {showCircle && (
+        <GlassPillShapeControls
+          glassCircle={glassCircle}
+          hideWhenIdle={Boolean(props.hideWhenIdle)}
+          positionPinned={Boolean(props.positionPinned)}
+          isAtHome={props.isAtHome !== false}
+          willEnableLabsTelemetry={props.willEnableLabsTelemetry}
+          disabled={disabled}
+          onCircleChange={onCircleChange}
+        />
+      )}
+      <p className="di-caption">{caption}</p>
     </div>
   );
 }

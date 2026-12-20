@@ -547,17 +547,33 @@ describe("End-to-end company-to-project drag, confirmation dialog, Undo, and att
       await flush();
     });
 
-    // 4. Unlink Sequoia from Project header chip, move nested Accel from VCs -> Portfolio, then drag Accel back to Companies
+    // 4. Project header links to the filing rules and has no company chips; unlink Sequoia in the sidebar, move nested Accel from VCs -> Portfolio, then drag Accel back to Companies
     await act(async () => {
       const vcBtn = container.querySelector<HTMLButtonElement>('.nav-folder[data-folder-id="f-vc"] > button')!;
       vcBtn.click();
       await flush();
     });
-    const chipRemoveBtns = container.querySelectorAll<HTMLButtonElement>(".proj-co-x");
-    expect(chipRemoveBtns.length).toBeGreaterThanOrEqual(1);
-    const removeSeqBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Remove Sequoia from VCs"]')!;
+    expect(container.querySelector(".proj-companies, .ent-stats, [aria-label^='Ask about']")).toBeNull();
+    const rulesLink = container.querySelector<HTMLButtonElement>(".proj-rules-link")!;
+    expect(rulesLink.textContent).toMatch(/^auto-files .*Sequoia/);
     await act(async () => {
-      removeSeqBtn.click();
+      rulesLink.click();
+      await flush();
+    });
+    const rulesDialog = document.querySelector<HTMLElement>("[role='dialog']")!;
+    expect(rulesDialog.textContent).toContain("VCs");
+    await act(async () => {
+      rulesDialog.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await flush();
+    });
+    expect(document.querySelector("[role='dialog']")).toBeNull();
+    await act(async () => {
+      const nestedSequoia = container.querySelector<HTMLElement>('ul[data-folder-companies="f-vc"] .nav-company[data-company-id="co_dom_sequoia.com"]')!;
+      const companies = container.querySelector<HTMLElement>('.nav-sec[data-ctx-id="companies"]')!;
+      const unlinkDt = createDataTransfer({ [COMPANY_MIME]: "co_dom_sequoia.com" });
+      dispatchDrag(nestedSequoia, "dragstart", unlinkDt);
+      dispatchDrag(companies, "dragover", unlinkDt);
+      dispatchDrag(companies, "drop", unlinkDt);
       await flush();
     });
     expect(container.querySelector('.nav-sec[data-ctx-id="companies"] .nav-company[data-company-id="co_dom_sequoia.com"]')).not.toBeNull();
@@ -587,7 +603,7 @@ describe("End-to-end company-to-project drag, confirmation dialog, Undo, and att
     expect(container.querySelector('.nav-sec[data-ctx-id="companies"] .nav-company[data-company-id="co_dom_accel.com"]')).not.toBeNull();
     expect(backend.getRules().some((r) => r.kind === "company" && r.value.includes("accel.com"))).toBe(false);
 
-    // 5. Open CompanyScreen and check project attribution chip ("Add to project"), plus + Add company in Project header
+    // 5. Open CompanyScreen and check project attribution chip ("Add to project")
     const seqBtn = container.querySelector<HTMLButtonElement>('.nav-company[data-company-id="co_dom_sequoia.com"] > button')!;
     await act(async () => {
       seqBtn.click();
@@ -595,16 +611,6 @@ describe("End-to-end company-to-project drag, confirmation dialog, Undo, and att
     });
     const entProjChip = container.querySelector<HTMLButtonElement>(".ent-proj-chip");
     expect(entProjChip?.textContent).toContain("Add to project");
-
-    // Reassign via Project header "+ Add company" -> opens Add company button and lists Sequoia
-    await act(async () => {
-      const portBtn = container.querySelector<HTMLButtonElement>('.nav-folder[data-folder-id="f-port"] > button')!;
-      portBtn.click();
-      await flush();
-    });
-    const projAddBtns = Array.from(container.querySelectorAll<HTMLButtonElement>(".proj-co-add"));
-    const addCoTrigger = projAddBtns.find((b) => b.textContent?.includes("Add company"));
-    expect(addCoTrigger).toBeDefined();
   });
 
   it("handles server confirmationRequired guard and stale/superseded Undo notice safely", async () => {
@@ -1053,11 +1059,13 @@ describe("End-to-end company-to-project drag, confirmation dialog, Undo, and att
     });
     zeroHost.remove();
 
-    // Verify CSS hides .nav-sec-tools by default, reveals on hover/focus-visible/popup-open, and hides .nav-sec-c in those states
+    // Verify CSS hides .nav-sec-tools by default, reveals on hover/focus-visible/popup-open, and keeps .nav-sec-c for assistive tech only
     const stylesCss = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../styles.css"), "utf8");
     expect(stylesCss).toMatch(/\.nav-sec-tools\s*\{[^}]*opacity:\s*0;[^}]*pointer-events:\s*none;/);
     expect(stylesCss).toMatch(/\.nav-sec-h:hover\s+\.nav-sec-tools,\s*\.nav-sec-h:has\(:focus-visible\)\s+\.nav-sec-tools,\s*\.nav-sec-h:has\(\[data-popup-open\]\)\s+\.nav-sec-tools\s*\{[^}]*opacity:\s*1;[^}]*pointer-events:\s*auto;/);
-    expect(stylesCss).toMatch(/\.nav-sec-h:hover\s+\.nav-sec-c,\s*\.nav-sec-h:has\(:focus-visible\)\s+\.nav-sec-c,\s*\.nav-sec-h:has\(\[data-popup-open\]\)\s+\.nav-sec-c\s*\{[^}]*opacity:\s*0;[^}]*visibility:\s*hidden;/);
+    expect(stylesCss).toMatch(/\.nav \.c,\s*\.nav-sec-c\s*\{[^}]*position:\s*absolute;[^}]*clip-path:\s*inset\(50%\);/);
+    expect(stylesCss).toMatch(/\.nav button\.nav-unfiled \.c\s*\{[^}]*clip-path:\s*none;[^}]*background:\s*var\(--badge\);/);
+    expect(stylesCss).toMatch(/\.nav-sec-row \.nav-sec-tools\s*\{[^}]*opacity:\s*1;/);
     expect(stylesCss).not.toMatch(/\.nav-sec\[data-collapsed\]\s+\.nav-sec-chev\s*\{[^}]*opacity:\s*1/);
   });
 

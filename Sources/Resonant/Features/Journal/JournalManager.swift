@@ -623,16 +623,50 @@ final class JournalManager {
         var summarized = blocks
         var usedCloudFeatures = false
 
-        for index in summarized.indices {
-            guard summarized[index].isMeeting != true else { continue }
-            guard summarized[index].wordCount >= 20 else { continue }
-            guard let summary = await convexClient.summarizeJournalBlock(
-                summarized[index],
-                allowFreeUsage: allowFreeUsage,
-                expectedSessionID: expectedSessionID
-            ) else { continue }
-            summarized[index].summary = summary
-            usedCloudFeatures = true
+        let eligibleIndices = summarized.indices.filter { index in
+            summarized[index].isMeeting != true && summarized[index].wordCount >= 20
+        }
+        guard !eligibleIndices.isEmpty else {
+            return (summarized, false)
+        }
+
+        let maxConcurrency = 4
+        await withTaskGroup(of: (Int, String?).self) { group in
+            var nextPos = 0
+            let initialCount = min(maxConcurrency, eligibleIndices.count)
+            while nextPos < initialCount {
+                let blockIndex = eligibleIndices[nextPos]
+                let block = summarized[blockIndex]
+                nextPos += 1
+                group.addTask {
+                    let summary = await convexClient.summarizeJournalBlock(
+                        block,
+                        allowFreeUsage: allowFreeUsage,
+                        expectedSessionID: expectedSessionID
+                    )
+                    return (blockIndex, summary)
+                }
+            }
+
+            while let (index, summary) = await group.next() {
+                if let summary {
+                    summarized[index].summary = summary
+                    usedCloudFeatures = true
+                }
+                if nextPos < eligibleIndices.count {
+                    let blockIndex = eligibleIndices[nextPos]
+                    let block = summarized[blockIndex]
+                    nextPos += 1
+                    group.addTask {
+                        let summary = await convexClient.summarizeJournalBlock(
+                            block,
+                            allowFreeUsage: allowFreeUsage,
+                            expectedSessionID: expectedSessionID
+                        )
+                        return (blockIndex, summary)
+                    }
+                }
+            }
         }
 
         return (summarized, usedCloudFeatures)

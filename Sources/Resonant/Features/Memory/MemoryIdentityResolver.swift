@@ -64,7 +64,7 @@ enum MemoryIdentityResolver {
         overrides: MemoryOverrides,
         selfEmail: String? = nil
     ) throws {
-        let mentions: [MentionInput] = try db.query(
+        let mentionsWithExisting: [(mention: MentionInput, existingEntityID: String?)] = try db.query(
             """
             SELECT
                 m.mention_id,
@@ -77,14 +77,15 @@ enum MemoryIdentityResolver {
                 m.email,
                 m.domain,
                 m.role,
-                COALESCE(s.started_at, s.source_updated_at) AS seen_at
+                COALESCE(s.started_at, s.source_updated_at) AS seen_at,
+                m.resolved_entity_id
             FROM source_mentions m
             JOIN sources s ON s.source_type = m.source_type AND s.source_id = m.source_id
             ORDER BY m.mention_id ASC;
             """
         ) { stmt in
             let rawType = MemorySQLiteDatabase.columnText(stmt, 1) ?? "meeting"
-            return MentionInput(
+            let mention = MentionInput(
                 mentionID: MemorySQLiteDatabase.columnInt64(stmt, 0) ?? 0,
                 sourceType: MemorySourceType(rawValue: rawType) ?? .meeting,
                 sourceID: MemorySQLiteDatabase.columnText(stmt, 2) ?? "",
@@ -97,9 +98,16 @@ enum MemoryIdentityResolver {
                 role: MemorySQLiteDatabase.columnText(stmt, 9) ?? "mention",
                 seenAt: MemorySQLiteDatabase.columnDouble(stmt, 10).map(Date.init(timeIntervalSince1970:))
             )
+            let existingEntityID = MemorySQLiteDatabase.columnText(stmt, 11)
+            return (mention, existingEntityID)
         }
+        let mentions = mentionsWithExisting.map(\.mention)
+        let existingMentionEntityIDByID: [Int64: String?] = Dictionary(
+            mentionsWithExisting.map { ($0.mention.mentionID, $0.existingEntityID) },
+            uniquingKeysWith: { first, _ in first }
+        )
 
-        let claims: [ClaimInput] = try db.query(
+        let claimsWithExisting: [(claim: ClaimInput, existingOwnerEntityID: String?)] = try db.query(
             """
             SELECT
                 c.obs_id,
@@ -109,13 +117,14 @@ enum MemoryIdentityResolver {
                 c.owner_role,
                 c.counterparty_raw_key,
                 c.topic_raw_key,
-                c.observed_at
+                c.observed_at,
+                c.owner_entity_id
             FROM claim_observations c
             ORDER BY c.obs_id ASC;
             """
         ) { stmt in
             let rawType = MemorySQLiteDatabase.columnText(stmt, 1) ?? "meeting"
-            return ClaimInput(
+            let claim = ClaimInput(
                 obsID: MemorySQLiteDatabase.columnInt64(stmt, 0) ?? 0,
                 sourceType: MemorySourceType(rawValue: rawType) ?? .meeting,
                 sourceID: MemorySQLiteDatabase.columnText(stmt, 2) ?? "",
@@ -125,7 +134,14 @@ enum MemoryIdentityResolver {
                 topicRawKey: MemorySQLiteDatabase.columnText(stmt, 6),
                 observedAt: Date(timeIntervalSince1970: MemorySQLiteDatabase.columnDouble(stmt, 7) ?? 0)
             )
+            let existingOwnerEntityID = MemorySQLiteDatabase.columnText(stmt, 8)
+            return (claim, existingOwnerEntityID)
         }
+        let claims = claimsWithExisting.map(\.claim)
+        let existingClaimOwnerEntityIDByID: [Int64: String?] = Dictionary(
+            claimsWithExisting.map { ($0.claim.obsID, $0.existingOwnerEntityID) },
+            uniquingKeysWith: { first, _ in first }
+        )
 
         let hasLegacySources = try db.hasLegacyExtractorSources()
 
@@ -206,17 +222,21 @@ enum MemoryIdentityResolver {
         }
 
         for (mentionID, entityID) in output.mentionEntityIDByMentionID.sorted(by: { $0.key < $1.key }) {
-            try db.execute(
-                "UPDATE source_mentions SET resolved_entity_id = ? WHERE mention_id = ?;",
-                bindings: [.text(entityID), .int(mentionID)]
-            )
+            if existingMentionEntityIDByID[mentionID] != entityID {
+                try db.execute(
+                    "UPDATE source_mentions SET resolved_entity_id = ? WHERE mention_id = ?;",
+                    bindings: [.text(entityID), .int(mentionID)]
+                )
+            }
         }
 
         for (obsID, ownerEntityID) in output.claimOwnerEntityIDByObsID.sorted(by: { $0.key < $1.key }) {
-            try db.execute(
-                "UPDATE claim_observations SET owner_entity_id = ? WHERE obs_id = ?;",
-                bindings: [.text(ownerEntityID), .int(obsID)]
-            )
+            if existingClaimOwnerEntityIDByID[obsID] != ownerEntityID {
+                try db.execute(
+                    "UPDATE claim_observations SET owner_entity_id = ? WHERE obs_id = ?;",
+                    bindings: [.text(ownerEntityID), .int(obsID)]
+                )
+            }
         }
 
         try finalizeMaterializationMetaUnlocked(into: db, hasLegacySources: hasLegacySources)

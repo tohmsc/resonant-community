@@ -885,44 +885,132 @@ pub fn set_markdown_checklist_state(
     Some(owned_lines.join("\n"))
 }
 
+pub fn find_matching_action_item_index(
+    existing: &[crate::db::ActionItem],
+    id: Option<&str>,
+    text: &str,
+    owner: Option<&str>,
+) -> Option<usize> {
+    if let Some(in_id) = id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(exact_idx) = existing
+            .iter()
+            .position(|ex| ex.id.as_deref().map(str::trim) == Some(in_id))
+        {
+            return Some(exact_idx);
+        }
+    }
+    let item_norm = normalized_comparison_stem(text);
+    let item_owner = owner.map(str::trim).unwrap_or("").to_ascii_lowercase();
+    let stem_matches: Vec<(usize, String)> = existing
+        .iter()
+        .enumerate()
+        .filter(|(_, ex)| normalized_comparison_stem(&ex.text) == item_norm)
+        .map(|(idx, ex)| {
+            (
+                idx,
+                ex.owner
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_ascii_lowercase(),
+            )
+        })
+        .collect();
+    if item_owner.is_empty() {
+        return stem_matches
+            .iter()
+            .find(|(_, ex_owner)| ex_owner.is_empty())
+            .or_else(|| stem_matches.first())
+            .map(|(idx, _)| *idx);
+    }
+    stem_matches
+        .iter()
+        .find(|(_, ex_owner)| *ex_owner == item_owner)
+        .or_else(|| stem_matches.iter().find(|(_, ex_owner)| ex_owner.is_empty()))
+        .map(|(idx, _)| *idx)
+}
+
+pub fn find_matching_existing_action_item<'a>(
+    existing: &'a [crate::db::ActionItem],
+    id: Option<&str>,
+    text: &str,
+    owner: Option<&str>,
+) -> Option<&'a crate::db::ActionItem> {
+    find_matching_action_item_index(existing, id, text, owner).and_then(|idx| existing.get(idx))
+}
+
+fn sync_markdown_checklist_states<'a, I>(enhanced_notes: &str, items: I) -> Option<String>
+where
+    I: IntoIterator<Item = (&'a str, Option<&'a str>, bool)>,
+{
+    let mut synced = enhanced_notes.to_string();
+    let mut changed = false;
+    for (text, owner, done) in items {
+        if let Some(updated) = set_markdown_checklist_state(&synced, text, owner, done) {
+            if updated != synced {
+                synced = updated;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        Some(synced)
+    } else {
+        None
+    }
+}
+
+pub fn preserve_action_item_completions_on_records(
+    existing: &[crate::db::ActionItem],
+    incoming: &mut [crate::db::ActionItem],
+    enhanced_notes: Option<&str>,
+) -> Option<String> {
+    for item in incoming.iter_mut() {
+        if let Some(ex) = find_matching_existing_action_item(
+            existing,
+            item.id.as_deref(),
+            &item.text,
+            item.owner.as_deref(),
+        ) {
+            item.done = ex.done;
+        }
+    }
+    let notes = enhanced_notes?;
+    sync_markdown_checklist_states(
+        notes,
+        incoming
+            .iter()
+            .map(|item| (item.text.as_str(), item.owner.as_deref(), item.done)),
+    )
+}
+
 pub fn merge_action_items_preserving_completion(
     existing: &[crate::db::ActionItem],
     incoming: Vec<ExtractedActionItem>,
     enhanced_notes: &str,
 ) -> (Vec<ExtractedActionItem>, String) {
-    let mut merged: Vec<ExtractedActionItem> = incoming
+    let merged: Vec<ExtractedActionItem> = incoming
         .into_iter()
         .map(|mut item| {
-            let item_norm = normalized_comparison_stem(&item.text);
-            let item_owner = item.owner.as_deref().map(str::trim).unwrap_or("").to_ascii_lowercase();
-            let matched = existing.iter().find(|ex| {
-                let ex_id_match = ex.id.as_deref() == Some(item.id.as_str());
-                if ex_id_match {
-                    return true;
-                }
-                if normalized_comparison_stem(&ex.text) != item_norm {
-                    return false;
-                }
-                let ex_owner = ex.owner.as_deref().map(str::trim).unwrap_or("").to_ascii_lowercase();
-                item_owner.is_empty() || ex_owner.is_empty() || item_owner == ex_owner
-            });
-            if let Some(ex) = matched {
+            if let Some(ex) = find_matching_existing_action_item(
+                existing,
+                Some(item.id.as_str()),
+                &item.text,
+                item.owner.as_deref(),
+            ) {
                 item.done = ex.done;
             }
             item
         })
         .collect();
 
-    let mut synced_notes = enhanced_notes.to_string();
-    for item in &mut merged {
-        if item.done {
-            if let Some(updated) =
-                set_markdown_checklist_state(&synced_notes, &item.text, item.owner.as_deref(), true)
-            {
-                synced_notes = updated;
-            }
-        }
-    }
+    let synced_notes = sync_markdown_checklist_states(
+        enhanced_notes,
+        merged
+            .iter()
+            .map(|item| (item.text.as_str(), item.owner.as_deref(), item.done)),
+    )
+    .unwrap_or_else(|| enhanced_notes.to_string());
     (merged, synced_notes)
 }
 
@@ -1992,4 +2080,157 @@ pub fn format_action_item_bullet(item: &ExtractedActionItem) -> String {
         line.push_str(&format!(" [{}]", format_citation(sec)));
     }
     line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_id_match_beats_earlier_text_match_and_syncs_bidirectional_checkboxes() {
+        let existing = vec![
+            crate::db::ActionItem {
+                id: Some("earlier-text".to_string()),
+                text: "Send proposal".to_string(),
+                owner: Some("Alice".to_string()),
+                due: None,
+                done: true,
+                seconds: None,
+            },
+            crate::db::ActionItem {
+                id: Some("target-id".to_string()),
+                text: "Follow up on contract".to_string(),
+                owner: Some("Bob".to_string()),
+                due: None,
+                done: false,
+                seconds: None,
+            },
+        ];
+
+        // Exact ID `target-id` appears AFTER `earlier-text` which shares incoming text `"Send proposal"`;
+        // exact ID must still win over the earlier text-only candidate.
+        let matched = find_matching_existing_action_item(
+            &existing,
+            Some("target-id"),
+            "Send proposal",
+            Some("Alice"),
+        )
+        .unwrap();
+        assert_eq!(matched.id.as_deref(), Some("target-id"));
+        assert!(!matched.done);
+
+        let mut incoming_records = vec![
+            crate::db::ActionItem {
+                id: Some("target-id".to_string()),
+                text: "Send proposal".to_string(),
+                owner: Some("Alice".to_string()),
+                due: None,
+                done: true,
+                seconds: None,
+            },
+            crate::db::ActionItem {
+                id: Some("earlier-text".to_string()),
+                text: "Review budget".to_string(),
+                owner: Some("Carol".to_string()),
+                due: None,
+                done: false,
+                seconds: None,
+            },
+        ];
+        let generated_md = "- [x] Send proposal *(Alice)*\n- [ ] Review budget *(Carol)*";
+        let synced_record_md = preserve_action_item_completions_on_records(
+            &existing,
+            &mut incoming_records,
+            Some(generated_md),
+        )
+        .unwrap();
+        assert!(!incoming_records[0].done);
+        assert!(incoming_records[1].done);
+        assert!(synced_record_md.contains("- [ ] Send proposal *(Alice)*"));
+        assert!(synced_record_md.contains("- [x] Review budget *(Carol)*"));
+
+        let extracted = vec![
+            ExtractedActionItem {
+                id: "target-id".to_string(),
+                text: "Send proposal".to_string(),
+                owner: Some("Alice".to_string()),
+                due: None,
+                done: true,
+                seconds: None,
+            },
+            ExtractedActionItem {
+                id: "earlier-text".to_string(),
+                text: "Review budget".to_string(),
+                owner: Some("Carol".to_string()),
+                due: None,
+                done: false,
+                seconds: None,
+            },
+        ];
+        let (merged_extracted, synced_extracted_md) =
+            merge_action_items_preserving_completion(&existing, extracted, generated_md);
+        assert!(!merged_extracted[0].done);
+        assert!(merged_extracted[1].done);
+        assert!(synced_extracted_md.contains("- [ ] Send proposal *(Alice)*"));
+        assert!(synced_extracted_md.contains("- [x] Review budget *(Carol)*"));
+    }
+
+    #[test]
+    fn owner_aware_index_matching_distinguishes_duplicate_text_after_id_replacement() {
+        let items = vec![
+            crate::db::ActionItem {
+                id: Some("old-alice".to_string()),
+                text: "Send proposal".to_string(),
+                owner: Some("Alice".to_string()),
+                due: None,
+                done: false,
+                seconds: None,
+            },
+            crate::db::ActionItem {
+                id: Some("old-bob".to_string()),
+                text: "Send proposal".to_string(),
+                owner: Some("Bob".to_string()),
+                due: None,
+                done: false,
+                seconds: None,
+            },
+        ];
+
+        assert_eq!(
+            find_matching_action_item_index(&items, Some("new-bob"), "Send proposal", Some("Bob")),
+            Some(1)
+        );
+        assert_eq!(
+            find_matching_action_item_index(&items, Some("new-carol"), "Send proposal", Some("Carol")),
+            None
+        );
+
+        let with_unowned = vec![
+            crate::db::ActionItem {
+                id: Some("old-alice".to_string()),
+                text: "Send proposal".to_string(),
+                owner: Some("Alice".to_string()),
+                due: None,
+                done: false,
+                seconds: None,
+            },
+            crate::db::ActionItem {
+                id: Some("old-unowned".to_string()),
+                text: "Send proposal".to_string(),
+                owner: None,
+                due: None,
+                done: false,
+                seconds: None,
+            },
+        ];
+        assert_eq!(
+            find_matching_action_item_index(
+                &with_unowned,
+                Some("new-carol"),
+                "Send proposal",
+                Some("Carol"),
+            ),
+            Some(1)
+        );
+    }
 }

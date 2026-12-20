@@ -43,9 +43,7 @@ private final class GlassOrbInteractionView: NSView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let trackingArea {
-            removeTrackingArea(trackingArea)
-        }
+        if trackingArea != nil { return }
         let area = NSTrackingArea(
             rect: .zero,
             options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
@@ -83,6 +81,7 @@ final class MicroDictationIndicatorController {
     private struct OrbDrag {
         let startMouse: CGPoint
         let startOrigin: CGPoint
+        let startDisplayID: CGDirectDisplayID?
         var moved = false
     }
 
@@ -95,6 +94,7 @@ final class MicroDictationIndicatorController {
     /// Live words (Glass Orb) and errors come out of the indicator itself.
     private let callout = MicroIndicatorCalloutController()
     private let spaceObserver = IndicatorSpaceTransitionObserver()
+    private var isObservingSpace = false
 
     private var panel: NonActivatingPillPanel?
     private var containerView: NSView?
@@ -277,6 +277,7 @@ final class MicroDictationIndicatorController {
         externallyActiveForSelection = true
         externallyProvidedModelTransfer = nil
         spaceObserver.stop()
+        isObservingSpace = false
         orderOutTask?.cancel()
         orderOutTask = nil
         hoverDebounceTask?.cancel()
@@ -327,16 +328,33 @@ final class MicroDictationIndicatorController {
         guard isActive, let panel, panel.isVisible || presentation.isPresented else { return }
         let style = activeStyle
         guard style.usesFloatingMicroPanel else { return }
+        let targetLevel = Self.panelLevel(for: style)
         if orbDrag == nil {
             repositionPanel(panel, style: style)
         }
-        IndicatorOverlayWindowSupport.presentFloatingPanel(panel, level: Self.panelLevel(for: style))
+        IndicatorOverlayWindowSupport.ensureVisiblePanelOnActiveSpace(
+            panel,
+            level: targetLevel,
+            observer: spaceObserver,
+            recreatePanel: nil,
+            retryAction: { [weak self] in self?.repositionForDisplayChange() }
+        )
         if MicroIndicatorPhase.from(presentation.renderedState).isVoiceReactive, orbDrag?.moved != true {
             syncMicTooltip(style: style, panelFrame: panel.frame)
         }
         if orbDrag?.moved != true {
             syncCallout(style: style, panelFrame: panel.frame)
         }
+    }
+
+    func handleActivationPolicyChange() {
+        guard isActive, let panel, panel.isVisible || presentation.isPresented else { return }
+        let style = activeStyle
+        guard style.usesFloatingMicroPanel else { return }
+        IndicatorOverlayWindowSupport.reassertPanelAfterActivationPolicyChange(
+            panel,
+            level: Self.panelLevel(for: style)
+        )
     }
 
     @MainActor
@@ -380,6 +398,10 @@ final class MicroDictationIndicatorController {
                 _ = appState.modelRegistry.active?.id
                 _ = appState.modelRegistry.active?.displayName
                 _ = appState.modelRegistry.activePreparationSource
+                _ = appState.modelRegistry.stagedDownloadModelID
+                _ = appState.modelRegistry.stagedDownloadProgress
+                _ = appState.modelRegistry.stagedDownloadPhase
+                _ = appState.modelRegistry.stagedDownloadIsLoading
                 _ = appState.meetingBackendDownloader.activeKind
                 _ = appState.meetingBackendDownloader.progress
                 if panel?.isVisible == true || presentation.isPresented {
@@ -438,7 +460,8 @@ final class MicroDictationIndicatorController {
                 screenSnapshotsCache.startObserving()
                 isObservingScreenCache = true
             }
-            if !isExternallyDriven {
+            if !isExternallyDriven && !isObservingSpace {
+                isObservingSpace = true
                 spaceObserver.start(
                     onTransition: { [weak self] in
                         self?.repositionForDisplayChange()
@@ -511,8 +534,18 @@ final class MicroDictationIndicatorController {
                 resetHover()
             }
 
-            if !panel.isVisible || !panel.isOnActiveSpace {
+            if !panel.isVisible {
                 IndicatorOverlayWindowSupport.presentFloatingPanel(panel, level: targetLevel)
+            } else if !panel.isOnActiveSpace {
+                IndicatorOverlayWindowSupport.ensureVisiblePanelOnActiveSpace(
+                    panel,
+                    level: targetLevel,
+                    observer: spaceObserver,
+                    recreatePanel: nil,
+                    retryAction: { [weak self] in self?.repositionForDisplayChange() }
+                )
+            } else {
+                spaceObserver.resetRehomeBudget()
             }
 
             if style.tracksDynamicAnchor {
@@ -558,6 +591,7 @@ final class MicroDictationIndicatorController {
                 presentation.isPresented = false
             }
             spaceObserver.stop()
+            isObservingSpace = false
             stopDynamicAnchorTracking()
             staleOrbDragRecoveryTask?.cancel()
             staleOrbDragRecoveryTask = nil
@@ -822,8 +856,9 @@ final class MicroDictationIndicatorController {
 
     private func micTooltipEdge(for style: DictationIndicatorStyle, indicator: CGRect) -> FloatingTooltipEdge {
         let center = CGPoint(x: indicator.midX, y: indicator.midY)
-        let screen = NSScreen.screens.first { $0.frame.contains(center) } ?? NSScreen.main
-        return MicroMicDisplayPolicy.tooltipEdge(for: style, indicator: indicator, visibleFrame: screen?.visibleFrame)
+        let snapshots = screenSnapshotsCache.value(for: true)
+        let visibleFrame = (snapshots.first { $0.frame.contains(center) } ?? snapshots.first)?.visibleFrame
+        return MicroMicDisplayPolicy.tooltipEdge(for: style, indicator: indicator, visibleFrame: visibleFrame)
     }
 
     // MARK: - Pointer: sliver hover, orb hover
@@ -1218,7 +1253,12 @@ final class MicroDictationIndicatorController {
         let startMouse = event.map {
             IndicatorOverlayWindowSupport.eventScreenLocation($0, in: panel)
         } ?? pointerLocationProvider()
-        orbDrag = OrbDrag(startMouse: startMouse, startOrigin: panel.frame.origin)
+        let startScreen = MicroIndicatorAnchorResolver.resolveTargetScreen(
+            pinnedDisplayId: nil,
+            screens: screenSnapshotsCache.value(for: true),
+            mouseLocation: CGPoint(x: panel.frame.midX, y: panel.frame.midY)
+        )
+        orbDrag = OrbDrag(startMouse: startMouse, startOrigin: panel.frame.origin, startDisplayID: startScreen?.displayID)
         startInteractiveWatchdogIfNeeded()
     }
 
@@ -1242,16 +1282,31 @@ final class MicroDictationIndicatorController {
         orbDrag = drag
 
         let screens = screenSnapshotsCache.value(for: true)
-        guard let visibleFrame = MicroIndicatorAnchorResolver.resolveTargetScreen(
-            pinnedDisplayId: settings.pinnedDisplayId,
-            screens: screens,
-            mouseLocation: mouse
-        )?.visibleFrame else { return }
-        let origin = GlassOrbGeometry.clampedDragOrigin(
-            CGPoint(x: drag.startOrigin.x + dx, y: drag.startOrigin.y + dy),
-            panelSize: panel.frame.size,
-            visibleFrame: visibleFrame
+        guard let dragScreen = MicroIndicatorAnchorResolver.resolveDropScreen(
+            rect: CGRect(origin: mouse, size: .zero),
+            screens: screens
+        ) else { return }
+        let halo = GlassOrbGeometry.halo
+        let rawPanelOrigin = CGPoint(x: drag.startOrigin.x + dx, y: drag.startOrigin.y + dy)
+        let rawOrbOrigin = CGPoint(x: rawPanelOrigin.x + halo, y: rawPanelOrigin.y + halo)
+        let orbSize = CGSize(
+            width: max(0, panel.frame.size.width - halo * 2),
+            height: max(0, panel.frame.size.height - halo * 2)
         )
+        let allBounds = screens.map {
+            BottomPillGeometry.DragScreenBounds(frame: $0.frame, visibleFrame: $0.visibleFrame)
+        }
+        let clampedOrbOrigin = BottomPillGeometry.clampedDragOrigin(
+            rawOrbOrigin,
+            size: orbSize,
+            edgeInset: GlassOrbGeometry.edgeInset,
+            screen: BottomPillGeometry.DragScreenBounds(
+                frame: dragScreen.frame,
+                visibleFrame: dragScreen.visibleFrame
+            ),
+            allScreens: allBounds
+        )
+        let origin = CGPoint(x: clampedOrbOrigin.x - halo, y: clampedOrbOrigin.y - halo)
         panel.setFrameOrigin(origin)
     }
 
@@ -1267,12 +1322,27 @@ final class MicroDictationIndicatorController {
         presentation.isDragging = false
 
         let screens = screenSnapshotsCache.value(for: true)
-        let center = CGPoint(x: panel.frame.midX, y: panel.frame.midY)
-        guard let visibleFrame = MicroIndicatorAnchorResolver.resolveTargetScreen(
+        let halo = GlassOrbGeometry.halo
+        let visualOrbRect = panel.frame.insetBy(dx: halo, dy: halo)
+        guard let dropScreen = MicroIndicatorAnchorResolver.resolveDropScreen(
+            rect: visualOrbRect,
+            screens: screens
+        ) else { return }
+        let visibleFrame = dropScreen.visibleFrame
+        let crossedDisplay = drag.startDisplayID.map { dropScreen.displayID != $0 } ?? false
+        let wasPinnedToConnectedDisplay = MicroIndicatorAnchorResolver.resolvePinnedScreen(
             pinnedDisplayId: settings.pinnedDisplayId,
-            screens: screens,
-            mouseLocation: center
-        )?.visibleFrame else { return }
+            screens: screens
+        ) != nil
+        var repinnedDisplay = false
+        if crossedDisplay && wasPinnedToConnectedDisplay {
+            let targetPinnedID = Int(dropScreen.displayID)
+            lastPinnedDisplayId = targetPinnedID
+            if settings.pinnedDisplayId != targetPinnedID {
+                settings.pinnedDisplayId = targetPinnedID
+                repinnedDisplay = true
+            }
+        }
         let size = panel.frame.size
         let travel = GlassOrbGeometry.travelRect(panelSize: size, visibleFrame: visibleFrame)
         let snapped = GlassOrbGeometry.snapped(
@@ -1285,6 +1355,12 @@ final class MicroDictationIndicatorController {
         // orb mid-settle.
         lastGlassOrbLayout = GlassOrbLayout(size: settings.glassOrbSize, position: snapped)
         settings.glassOrbPosition = snapped
+        if crossedDisplay {
+            IndicatorOverlayWindowSupport.presentFloatingPanel(panel, level: Self.panelLevel(for: activeStyle))
+        }
+        if repinnedDisplay {
+            appState.repositionCompanionSurfacesForDisplayChange()
+        }
 
         syncCallout(style: .glassOrb, panelFrame: CGRect(origin: target, size: size))
         if !GlassOrbGeometry.contains(pointerLocationProvider(), panelFrame: CGRect(origin: target, size: size)) {

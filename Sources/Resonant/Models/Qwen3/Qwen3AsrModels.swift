@@ -41,34 +41,34 @@ struct Qwen3AsrModels: Sendable {
         from directory: URL,
         computeUnits: MLComputeUnits = defaultComputeUnits()
     ) async throws -> Qwen3AsrModels {
-        let modelConfig = MLModelConfiguration()
-        modelConfig.computeUnits = computeUnits
-
         logger.info("Loading Qwen3-ASR models (2-model pipeline) from \(directory.path)")
         let start = CFAbsoluteTimeGetCurrent()
 
-        // Load audio encoder
-        let audioEncoder = try await loadModel(
+        // Load CoreML models (preserving ANE -> CPU fallback), embedding weights, and vocabulary concurrently.
+        async let audioEncoderTask = loadModel(
             named: "qwen3_asr_audio_encoder_v2",
             from: directory,
-            configuration: modelConfig
+            computeUnits: computeUnits
         )
-
-        // Load stateful decoder (with fused lmHead)
-        let decoderStateful = try await loadModel(
+        async let decoderStatefulTask = loadModel(
             named: "qwen3_asr_decoder_stateful",
             from: directory,
-            configuration: modelConfig
+            computeUnits: computeUnits
         )
+        async let embeddingWeightsTask = Task.detached(priority: .userInitiated) {
+            try loadEmbeddingWeights(from: directory)
+        }.value
+        async let vocabularyTask = Task.detached(priority: .userInitiated) {
+            try loadVocabulary(from: directory)
+        }.value
 
-        // Load embedding weights for Swift-side lookup
-        let embeddingWeights = try loadEmbeddingWeights(from: directory)
+        let audioEncoder = try await audioEncoderTask
+        let decoderStateful = try await decoderStatefulTask
+        let embeddingWeights = try await embeddingWeightsTask
+        let vocabulary = try await vocabularyTask
 
         let elapsed = CFAbsoluteTimeGetCurrent() - start
         logger.info("Loaded Qwen3-ASR models (2-model) in \(String(format: "%.2f", elapsed))s")
-
-        // Load vocabulary from tokenizer
-        let vocabulary = try loadVocabulary(from: directory)
 
         return Qwen3AsrModels(
             audioEncoder: audioEncoder,
@@ -86,6 +86,74 @@ struct Qwen3AsrModels: Sendable {
         operatingSystemVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
     ) -> MLComputeUnits {
         operatingSystemVersion.majorVersion >= 27 ? .cpuAndNeuralEngine : .all
+    }
+
+    /// Ordered compute-unit attempts for loading a Qwen3 CoreML component.
+    ///
+    /// On macOS 27+, GPU compute units are stripped at the loading boundary so
+    /// no caller can reintroduce the Metal SDPA abort (`APPLE-IOS-J6`). On
+    /// macOS 27.0.1 (Build 26A434), CoreML/Espresso can reject the stateful
+    /// decoder's ANE execution plan under `.cpuAndNeuralEngine` with error code
+    /// `-14`, so we fall back to `.cpuOnly`.
+    static func computeUnitsFallbackChain(
+        startingWith primary: MLComputeUnits,
+        operatingSystemVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
+    ) -> [MLComputeUnits] {
+        let safePrimary: MLComputeUnits
+        if operatingSystemVersion.majorVersion >= 27, primary == .all || primary == .cpuAndGPU {
+            safePrimary = .cpuAndNeuralEngine
+        } else {
+            safePrimary = primary
+        }
+        return safePrimary == .cpuOnly ? [.cpuOnly] : [safePrimary, .cpuOnly]
+    }
+
+    static func loadWithComputeUnitsFallback<Model>(
+        named name: String,
+        primaryComputeUnits: MLComputeUnits,
+        operatingSystemVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
+        loader: (MLModelConfiguration) async throws -> Model
+    ) async throws -> Model {
+        let attempts = computeUnitsFallbackChain(
+            startingWith: primaryComputeUnits,
+            operatingSystemVersion: operatingSystemVersion
+        )
+        var lastError: Error?
+
+        for (index, units) in attempts.enumerated() {
+            try Task.checkCancellation()
+            let configuration = MLModelConfiguration()
+            configuration.computeUnits = units
+            let start = CFAbsoluteTimeGetCurrent()
+            do {
+                let model = try await loader(configuration)
+                try Task.checkCancellation()
+                let elapsed = CFAbsoluteTimeGetCurrent() - start
+                if index > 0 {
+                    logger.notice(
+                        "  \(name, privacy: .public): loaded on CPU-only fallback (computeUnits=\(units.rawValue)) in \(String(format: "%.2f", elapsed))s"
+                    )
+                } else {
+                    logger.debug("  \(name, privacy: .public): loaded in \(String(format: "%.2f", elapsed))s")
+                }
+                return model
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if Task.isCancelled {
+                    throw CancellationError()
+                }
+                lastError = error
+                if index + 1 < attempts.count {
+                    let nextUnits = attempts[index + 1]
+                    logger.warning(
+                        "  \(name, privacy: .public): CoreML load failed with computeUnits=\(units.rawValue) (\(error.localizedDescription, privacy: .public)); retrying with computeUnits=\(nextUnits.rawValue)"
+                    )
+                }
+            }
+        }
+
+        throw lastError ?? Qwen3AsrError.modelNotFound(name)
     }
 
     /// File names inside the model directory.
@@ -114,7 +182,7 @@ struct Qwen3AsrModels: Sendable {
     private static func loadModel(
         named name: String,
         from directory: URL,
-        configuration: MLModelConfiguration
+        computeUnits: MLComputeUnits
     ) async throws -> MLModel {
         // Try .mlmodelc first (pre-compiled), then compile .mlpackage on the fly
         let compiledPath = directory.appendingPathComponent("\(name).mlmodelc")
@@ -142,11 +210,12 @@ struct Qwen3AsrModels: Sendable {
             throw Qwen3AsrError.modelNotFound(name)
         }
 
-        let start = CFAbsoluteTimeGetCurrent()
-        let model = try await MLModel.load(contentsOf: modelURL, configuration: configuration)
-        let elapsed = CFAbsoluteTimeGetCurrent() - start
-        logger.debug("  \(name): loaded in \(String(format: "%.2f", elapsed))s")
-        return model
+        return try await loadWithComputeUnitsFallback(
+            named: name,
+            primaryComputeUnits: computeUnits
+        ) { configuration in
+            try await MLModel.load(contentsOf: modelURL, configuration: configuration)
+        }
     }
 
     private static func loadEmbeddingWeights(from directory: URL) throws -> EmbeddingWeights {
@@ -243,38 +312,48 @@ final class EmbeddingWeights: Sendable {
     /// Returns float32 array of length hiddenSize.
     func embedding(for tokenId: Int) -> [Float] {
         guard hiddenSize > 0 else { return [] }
+        return [Float](unsafeUninitializedCapacity: hiddenSize) { buffer, initializedCount in
+            if let base = buffer.baseAddress {
+                copyEmbedding(for: tokenId, into: base)
+            }
+            initializedCount = hiddenSize
+        }
+    }
+
+    /// Copies the float32 embedding for `tokenId` directly into `destination` without
+    /// allocating an intermediate array.
+    func copyEmbedding(for tokenId: Int, into destination: UnsafeMutablePointer<Float>) {
+        guard hiddenSize > 0 else { return }
         guard tokenId >= 0, tokenId < vocabSize else {
-            return [Float](repeating: 0, count: hiddenSize)
+            destination.initialize(repeating: 0, count: hiddenSize)
+            return
         }
 
         let offset = 8 + tokenId * hiddenSize * 2  // header + token offset (float16)
 
         #if arch(arm64)
-        return [Float](unsafeUninitializedCapacity: hiddenSize) { buffer, initializedCount in
-            data.withUnsafeBytes { (ptr: UnsafeRawBufferPointer) in
-                guard let baseAddress = ptr.baseAddress else {
-                    buffer.initialize(repeating: 0)
-                    return
+        data.withUnsafeBytes { (ptr: UnsafeRawBufferPointer) in
+            guard let baseAddress = ptr.baseAddress else {
+                destination.initialize(repeating: 0, count: hiddenSize)
+                return
+            }
+            let rowPointer = baseAddress.advanced(by: offset)
+            if Int(bitPattern: rowPointer).isMultiple(of: MemoryLayout<Float16>.alignment) {
+                let f16Ptr = rowPointer.assumingMemoryBound(to: Float16.self)
+                for i in 0..<hiddenSize {
+                    destination[i] = Float(f16Ptr[i])
                 }
-                let rowPointer = baseAddress.advanced(by: offset)
-                if Int(bitPattern: rowPointer).isMultiple(of: MemoryLayout<Float16>.alignment) {
-                    let f16Ptr = rowPointer.assumingMemoryBound(to: Float16.self)
-                    for i in 0..<hiddenSize {
-                        buffer[i] = Float(f16Ptr[i])
-                    }
-                } else {
-                    for i in 0..<hiddenSize {
-                        let bits = UInt16(
-                            littleEndian: ptr.loadUnaligned(
-                                fromByteOffset: offset + (i * 2),
-                                as: UInt16.self
-                            )
+            } else {
+                for i in 0..<hiddenSize {
+                    let bits = UInt16(
+                        littleEndian: ptr.loadUnaligned(
+                            fromByteOffset: offset + (i * 2),
+                            as: UInt16.self
                         )
-                        buffer[i] = Float(Float16(bitPattern: bits))
-                    }
+                    )
+                    destination[i] = Float(Float16(bitPattern: bits))
                 }
             }
-            initializedCount = hiddenSize
         }
         #else
         // Float16 is only available on Apple Silicon

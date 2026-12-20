@@ -21,6 +21,7 @@ from typing import Iterable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import complexity_ratchet  # noqa: E402
+import mirror_models  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -1027,6 +1028,91 @@ def _indicator_clipsource():
     return clipsource
 
 
+def check_model_manifest_and_mirror_invariants(root: Path) -> list[str]:
+    """Validate pinned model manifests, mirror routing, and cross-platform Cohere 2 parity."""
+    violations: list[str] = []
+    models_dir = root / "Sources/Resonant/Models"
+    manifests: dict[str, tuple[str, str, list[tuple[str, int, str]]]] = {}
+
+    if models_dir.is_dir():
+        for manifest_path in sorted(models_dir.glob("*Manifest.swift")):
+            rel = manifest_path.relative_to(root).as_posix()
+            text = manifest_path.read_text(encoding="utf-8", errors="replace")
+            try:
+                parsed_files = mirror_models.parse_manifest_text(text, rel)
+            except ValueError as error:
+                violations.append(str(error))
+                continue
+            repo, rev = parsed_files[0].repo, parsed_files[0].revision
+            entries: list[tuple[str, int, str]] = []
+            for model_file in parsed_files:
+                file_path, size, digest = model_file.path, model_file.size, model_file.sha256
+                if not file_path or file_path.startswith("/") or ".." in Path(file_path).parts:
+                    violations.append(f"{rel}: unsafe manifest file path {file_path!r}")
+                if size <= 0:
+                    violations.append(f"{rel}: file {file_path!r} must have positive byte size")
+                entries.append((file_path, size, digest))
+            manifests[manifest_path.name] = (repo, rev, entries)
+
+    for adapter_name in ("CohereTranscribeAdapter.swift", "CohereTranscribe2Adapter.swift"):
+        adapter_path = models_dir / adapter_name
+        if adapter_path.is_file():
+            adapter_text = adapter_path.read_text(encoding="utf-8", errors="replace")
+            if re.search(r'\bbaseURLs\s*=', adapter_text):
+                violations.append(
+                    f"Sources/Resonant/Models/{adapter_name}: "
+                    "must use ResumableModelDownloader default [mirrorBaseURL, huggingFaceBaseURL] instead of overriding baseURLs"
+                )
+
+    shared_store_path = root / "Sources/Resonant/Features/Meetings/Transcription/MeetingSharedModelStore.swift"
+    if shared_store_path.is_file():
+        store_text = shared_store_path.read_text(encoding="utf-8", errors="replace")
+        store_code = "\n".join(line for line in store_text.splitlines() if not line.lstrip().startswith("//"))
+        if "loadFromCache(" in store_code:
+            violations.append(
+                "Sources/Resonant/Features/Meetings/Transcription/MeetingSharedModelStore.swift: "
+                "use AsrModels.loadLocal instead of AsrModels.loadFromCache"
+            )
+
+    catalog_rs = root / "Windows/src/models/catalog.rs"
+    ios_engine = root / "iOS/ResonantMobile/ResonantMobile/Services/CohereTranscribe2NanoMobileEngine.swift"
+    cohere_specs = (
+        ("CohereTranscribe2NanoManifest.swift", "cohere-transcribe-2-nano-q8"),
+        ("CohereTranscribe2LargeManifest.swift", "cohere-transcribe-2-q8"),
+    )
+    if catalog_rs.is_file():
+        catalog_text = catalog_rs.read_text(encoding="utf-8", errors="replace")
+        catalog_no_underscores = re.sub(r"(?<=\d)_(?=\d)", "", catalog_text)
+        for manifest_name, windows_id in cohere_specs:
+            parsed = manifests.get(manifest_name)
+            if parsed is None or f'"{windows_id}"' not in catalog_text:
+                continue
+            repo, rev, entries = parsed
+            rel_path, size, digest = entries[0]
+            expected_url = f"https://huggingface.co/{repo}/resolve/{rev}/{rel_path}"
+            if expected_url not in catalog_text:
+                violations.append(f"Windows/src/models/catalog.rs ({windows_id}): URL drifted from {manifest_name} ({expected_url})")
+            if str(size) not in catalog_no_underscores:
+                violations.append(f"Windows/src/models/catalog.rs ({windows_id}): size {size} missing vs {manifest_name}")
+            if digest not in catalog_text:
+                violations.append(f"Windows/src/models/catalog.rs ({windows_id}): sha256 {digest} missing vs {manifest_name}")
+
+    if ios_engine.is_file() and "CohereTranscribe2NanoManifest.swift" in manifests:
+        ios_text = ios_engine.read_text(encoding="utf-8", errors="replace")
+        ios_no_underscores = re.sub(r"(?<=\d)_(?=\d)", "", ios_text)
+        repo, rev, entries = manifests["CohereTranscribe2NanoManifest.swift"]
+        rel_path, size, digest = entries[0]
+        expected_url = f"https://huggingface.co/{repo}/resolve/{rev}/{rel_path}"
+        if expected_url not in ios_text:
+            violations.append(f"iOS CohereTranscribe2NanoMobileEngine.swift: URL drifted from CohereTranscribe2NanoManifest.swift ({expected_url})")
+        if str(size) not in ios_no_underscores:
+            violations.append(f"iOS CohereTranscribe2NanoMobileEngine.swift: size {size} missing vs CohereTranscribe2NanoManifest.swift")
+        if digest not in ios_text:
+            violations.append(f"iOS CohereTranscribe2NanoMobileEngine.swift: sha256 {digest} missing vs CohereTranscribe2NanoManifest.swift")
+
+    return violations
+
+
 def check_repo(root: Path = REPO_ROOT) -> list[str]:
     violations: list[str] = []
     violations.extend(check_no_sparkle_or_star_icons(root))
@@ -1042,6 +1128,7 @@ def check_repo(root: Path = REPO_ROOT) -> list[str]:
     violations.extend(check_no_broken_doc_references(root))
     violations.extend(check_posthog_queries_no_raw_text_fields(root))
     violations.extend(check_indicator_clips(root))
+    violations.extend(check_model_manifest_and_mirror_invariants(root))
     violations.extend(check_complexity_ratchet(root))
     return violations
 
@@ -1094,7 +1181,7 @@ def main(argv: list[str] | None = None, root: Path = REPO_ROOT) -> int:
                 file=sys.stderr,
             )
         return 1
-    print("Repository invariant check passed (14 rule groups, 0 violations).")
+    print("Repository invariant check passed (15 rule groups, 0 violations).")
     measured = complexity_ratchet.measure_repo(root)
     print("Complexity totals:")
     for line in complexity_ratchet.summary_lines(measured):

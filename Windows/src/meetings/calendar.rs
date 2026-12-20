@@ -64,10 +64,21 @@ impl CalendarProvider {
     }
 
     pub fn load_state(&self, use_calendar_hints: bool) -> CalendarState {
-        let events = if use_calendar_hints {
+        self.load_state_excluding(use_calendar_hints, &[])
+    }
+
+    pub fn load_state_excluding(
+        &self,
+        use_calendar_hints: bool,
+        hidden_event_ids: &[String],
+    ) -> CalendarState {
+        let events_today = if use_calendar_hints {
             self.todays_events()
+                .into_iter()
+                .filter(|ev| !hidden_event_ids.iter().any(|id| id == &ev.id))
+                .count()
         } else {
-            vec![]
+            0
         };
         let accounts = self.discover_accounts();
         CalendarState {
@@ -77,7 +88,7 @@ impl CalendarProvider {
                 "notDetermined".to_string()
             },
             accounts,
-            events_today: events.len(),
+            events_today,
         }
     }
 

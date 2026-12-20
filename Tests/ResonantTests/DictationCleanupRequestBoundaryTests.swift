@@ -189,6 +189,73 @@ final class DictationCleanupRequestBoundaryTests: XCTestCase {
         XCTAssertFalse(settings.cloudPersonalizationExamplesEnabled)
     }
 
+    func testFallbackRevalidatesLiveEditExemplarsAgainstSuppressionBeforeDispatch() async throws {
+        let settings = SettingsManager.shared
+        let saved = savePrivacySettings(settings)
+        defer { restorePrivacySettings(saved, to: settings) }
+        settings.cloudProcessingEnabled = true
+        settings.hipaaMode = false
+        settings.cloudPersonalizationExamplesEnabled = true
+
+        let dictionaryStore = DictionaryStore()
+        let memoryStore = PersonalizationMemoryStore()
+        memoryStore.exemplarReviewMode = { .off }
+        memoryStore.dictionarySuppressionUnverifiedProvider = { false }
+        memoryStore.dictionaryPairSuppressionProvider = { spoken, written in
+            dictionaryStore.hasSuppressedMapping(spoken: spoken, written: written)
+        }
+
+        let slackContext = CorrectionObservationContext(
+            appName: "Slack",
+            bundleId: "com.tinyspeck.slackmacgap",
+            windowTitle: "General",
+            browserURL: nil,
+            contextPacket: nil
+        )
+        let slackSurface = slackContext.surface
+        let recordedOrNil = await memoryStore.recordCorrectionEventReturningExemplar(
+            pastedText: "Hey team, we will google the details tomorrow.",
+            editedText: "Hey team, we'll Google the details tomorrow.",
+            rawTranscript: nil,
+            corrections: [],
+            context: slackContext,
+            wasEdited: true,
+            capabilities: .correctionDerivedMutations
+        )
+        let recorded = try XCTUnwrap(recordedOrNil)
+
+        let client = makeClient()
+        var attempts: [CloudTextAttempt] = []
+        _ = await client.processDictationCleanupDetailed(
+            transcript: transcript,
+            windowTitle: "General",
+            appName: "Slack",
+            bundleId: "com.tinyspeck.slackmacgap",
+            browserURL: nil,
+            dictionaryTerms: [],
+            recentTexts: [],
+            cleanupProfileOverride: .message,
+            editExemplars: [recorded.exemplar],
+            editExemplarsProvider: {
+                memoryStore.filterActiveEditExemplars([recorded.exemplar], for: slackSurface)
+            },
+            attemptRunner: { _, attempt in
+                attempts.append(attempt)
+                if attempts.count == 1 {
+                    dictionaryStore.declineSuggestion(spoken: "google", written: "Google")
+                    throw self.missingPrimaryEndpointError()
+                }
+                return ConvexClient.CloudTextResponse(text: self.transcript, durationMs: 1)
+            }
+        )
+
+        XCTAssertEqual(attempts.count, 2)
+        XCTAssertTrue(instruction(in: attempts.first).contains("Personal style examples"))
+        XCTAssertTrue(instruction(in: attempts.first).contains("Google the details"))
+        XCTAssertFalse(instruction(in: attempts.last).contains("Personal style examples"))
+        XCTAssertFalse(instruction(in: attempts.last).contains("Google the details"))
+    }
+
     func testDisclosurePromisesOnlyLimitedRedactionAndLocalDefault() {
         let copy = [
             PersonalizationDisclosureCopy.localMemory,

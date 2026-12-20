@@ -248,6 +248,66 @@ final class AppResourcesTests: XCTestCase {
             ]
         )
     }
+
+    func testResourceURLResolvesSiblingBundleFromContainingTestBundle() throws {
+        let fixture = try BundleFixture(packagedApp: false)
+        defer { fixture.remove() }
+
+        let soundsDir = fixture.bundleURL.appendingPathComponent("Sounds", isDirectory: true)
+        try FileManager.default.createDirectory(at: soundsDir, withIntermediateDirectories: true)
+        let cueURL = soundsDir.appendingPathComponent("cue_start.wav")
+        try Data([0x52, 0x49, 0x46, 0x46]).write(to: cueURL)
+
+        let testBundleURL = fixture.workspaceURL.appendingPathComponent("ResonantPackageTests.xctest", isDirectory: true)
+        let unrelatedDir = fixture.workspaceURL.appendingPathComponent("xcode-runner", isDirectory: true)
+        try FileManager.default.createDirectory(at: unrelatedDir, withIntermediateDirectories: true)
+        let unrelatedMainURL = unrelatedDir.appendingPathComponent("xctest", isDirectory: false)
+
+        // Without the containing .xctest bundle, the unrelated xctest runner path does not find the sibling bundle.
+        XCTAssertNil(
+            AppResources.resourceURL(
+                forResource: "cue_start",
+                withExtension: "wav",
+                subdirectory: "Sounds",
+                inBundleNamed: AppResources.appBundleName,
+                mainBundleResourceURL: nil,
+                mainBundleURL: unrelatedMainURL,
+                executableURL: unrelatedMainURL,
+                containingBundleURL: nil
+            )
+        )
+
+        // A non-.xctest containing bundle (such as a packaged .app) must not fall back to sibling bundles outside the app.
+        let packagedAppURL = fixture.workspaceURL.appendingPathComponent("Other.app", isDirectory: true)
+        XCTAssertNil(
+            AppResources.resourceURL(
+                forResource: "cue_start",
+                withExtension: "wav",
+                subdirectory: "Sounds",
+                inBundleNamed: AppResources.appBundleName,
+                mainBundleResourceURL: nil,
+                mainBundleURL: unrelatedMainURL,
+                executableURL: unrelatedMainURL,
+                containingBundleURL: packagedAppURL
+            )
+        )
+
+        let resolved = AppResources.resourceURL(
+            forResource: "cue_start",
+            withExtension: "wav",
+            subdirectory: "Sounds",
+            inBundleNamed: AppResources.appBundleName,
+            mainBundleResourceURL: nil,
+            mainBundleURL: unrelatedMainURL,
+            executableURL: unrelatedMainURL,
+            containingBundleURL: testBundleURL
+        )
+
+        XCTAssertEqual(
+            resolved?.standardizedFileURL.resolvingSymlinksInPath(),
+            cueURL.standardizedFileURL.resolvingSymlinksInPath()
+        )
+    }
 }
 
 private struct BundleFixture {

@@ -1459,6 +1459,7 @@ impl AnalyticsSanitizer {
             "meetings.startRoom" => ("meetings", "start_room"),
             "meetings.joinAndRecord" => ("meetings", "join_and_record"),
             "meetings.record" => ("meetings", "record"),
+            "meetings.setEventHidden" => ("meetings", "hide_calendar_event"),
             "org.createFolder" => ("organization", "create_folder"),
             "org.addToFolder" => ("organization", "add_to_folder"),
             "org.setTags" => ("organization", "set_tags"),

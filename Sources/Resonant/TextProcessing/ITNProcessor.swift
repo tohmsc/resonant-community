@@ -13,54 +13,51 @@ struct ITNProcessor {
             return input
         }
 
+        let lower = input.lowercased()
+        let flags = Self.scanTriggers(in: lower)
+        if autoPunctuationEnabled,
+           !flags.hasDigit,
+           !flags.hasSpecialSymbol,
+           !flags.hasNonASCIISymbol,
+           !flags.hasInternalDot,
+           !flags.hasNumberOrOrdinalWord,
+           !flags.hasElectronicOrWhitelistTrigger {
+            return input
+        }
+
         var text = input
         var allReplacements: [String: String] = [:]
 
-        // 0. Assemble + protect spoken email addresses ("asa at growthfarm
-        //    dot com" -> "asa@growthfarm.com") before anything else touches the
-        //    "at"/"dot" tokens. NeMo's electronic grammar otherwise classifies
-        //    the whole surrounding clause as one email token and strips every
-        //    interior space, fusing "...welcome email to asa at growthfarm dot
-        //    com" into "...welcomeemailtoasa@growthfarm.com". Running first —
-        //    before spoken-punctuation protection (which would hide a standalone
-        //    "dot") and before NeMo — keeps the local part bounded to the spoken
-        //    handle and preserves the spacing of the surrounding prose.
-        let emailProtection = protectingSpokenEmailAddresses(in: text)
-        text = emailProtection.text
-        allReplacements.merge(emailProtection.replacements) { _, new in new }
-
-        // 0.1. Assemble spoken web addresses and file names ("boat dot dev"
-        //      -> "boat.dev", "node dot js" -> "node.js") from just the word
-        //      before the first "dot", then shield every other prose "dot".
-        //      NeMo's electronic grammar otherwise folds the words before a
-        //      spoken "dot" into the address ("use this T three plus boat dot
-        //      dev setup" -> "use this tthreeplusboat.dev setup") or drops the
-        //      word ("the red dot in the corner" -> "the red. in the corner").
-        //      Spoken decimals ("two dot five") and "dot dot dot" still reach
-        //      NeMo. Skipped when spoken punctuation is kept as words.
-        if autoPunctuationEnabled {
-            let addresses = protectingSpokenAddresses(in: text)
-            text = addresses.text
-            allReplacements.merge(addresses.replacements) { _, new in new }
-            let decimals = protectingSpokenDecimals(in: text)
-            text = decimals.text
-            allReplacements.merge(decimals.replacements) { _, new in new }
-            let dots = protectingProseDot(in: text)
-            text = dots.text
-            allReplacements.merge(dots.replacements) { _, new in new }
-            let periods = protectingProsePeriod(in: text)
-            text = periods.text
-            allReplacements.merge(periods.replacements) { _, new in new }
+        if lower.contains("at") && lower.contains("dot") {
+            let emailProtection = protectingSpokenEmailAddresses(in: text)
+            text = emailProtection.text
+            allReplacements.merge(emailProtection.replacements) { _, new in new }
         }
 
-        // 0.25. Shield any remaining bare "at" from NeMo. Real emails were just
-        //       extracted above, so every surviving "at" is prose — yet NeMo's
-        //       electronic grammar still converts it to "@" and fuses the
-        //       neighbours ("look at this" -> "look@this"). "at sign" is left
-        //       alone so it can still become "@".
-        let atProtection = protectingPrepositionalAt(in: text)
-        text = atProtection.text
-        allReplacements.merge(atProtection.replacements) { _, new in new }
+        if autoPunctuationEnabled {
+            if lower.contains("dot") {
+                let addresses = protectingSpokenAddresses(in: text)
+                text = addresses.text
+                allReplacements.merge(addresses.replacements) { _, new in new }
+                let decimals = protectingSpokenDecimals(in: text)
+                text = decimals.text
+                allReplacements.merge(decimals.replacements) { _, new in new }
+                let dots = protectingProseDot(in: text)
+                text = dots.text
+                allReplacements.merge(dots.replacements) { _, new in new }
+            }
+            if lower.contains("period") {
+                let periods = protectingProsePeriod(in: text)
+                text = periods.text
+                allReplacements.merge(periods.replacements) { _, new in new }
+            }
+        }
+
+        if lower.contains("at") {
+            let atProtection = protectingPrepositionalAt(in: text)
+            text = atProtection.text
+            allReplacements.merge(atProtection.replacements) { _, new in new }
+        }
 
         // 0.5. Protect spoken punctuation (when auto-punctuation is disabled)
         if !autoPunctuationEnabled {
@@ -69,120 +66,162 @@ struct ITNProcessor {
             allReplacements.merge(pp.replacements) { _, new in new }
         }
 
-        // 0.6. Unhyphenate compound cardinals ("twenty-five" → "twenty five")
-        //      and fold "per cent" into "percent" so NeMo and the connector
-        //      rule see whole numbers, then hide the "one to one" / "one by
-        //      one" idioms before the connector pass reads them as ranges.
-        text = normalizingHyphenatedCardinals(in: text)
-        let oneIdioms = protectingOneIdioms(in: text)
-        text = oneIdioms.text
-        allReplacements.merge(oneIdioms.replacements) { _, new in new }
+        if text.contains("-") || (lower.contains("per") && lower.contains("cent")) {
+            text = normalizingHyphenatedCardinals(in: text)
+        }
+        if lower.contains("one") {
+            let oneIdioms = protectingOneIdioms(in: text)
+            text = oneIdioms.text
+            allReplacements.merge(oneIdioms.replacements) { _, new in new }
+        }
 
         // 0.75. Rewrite enumerated number lists ("pages like number seven
         //       eleven seventeen nineteen twenty three") as comma-separated
         //       digits before the time/year protections below can pair
         //       adjacent items into "7:11" or "1719".
-        text = normalizingEnumeratedNumberLists(in: text)
+        if flags.hasNumberOrOrdinalWord {
+            text = normalizingEnumeratedNumberLists(in: text)
 
-        // 0.8. Claim whole spoken cardinals ("seven thousand five hundred",
-        //      "eight hundred and twenty six") before the passes below can
-        //      each grab a slice and split one number into "7,000 500".
-        let cardinals = protectingSpokenCardinals(in: text)
-        text = cardinals.text
-        allReplacements.merge(cardinals.replacements) { _, new in new }
+            // 0.8. Claim whole spoken cardinals ("seven thousand five hundred",
+            //      "eight hundred and twenty six") before the passes below can
+            //      each grab a slice and split one number into "7,000 500".
+            let cardinals = protectingSpokenCardinals(in: text)
+            text = cardinals.text
+            allReplacements.merge(cardinals.replacements) { _, new in new }
+        }
 
         // 1. Protect time patterns from NeMo incorrectly adding adjacent numbers
         //    e.g. "ten fifteen" would become 25 (10+15) without this
-        let tp = protectingTimePatterns(in: text)
-        text = tp.text
-        allReplacements.merge(tp.replacements) { _, new in new }
+        if flags.hasNumberOrOrdinalWord || flags.hasDigit {
+            let tp = protectingTimePatterns(in: text)
+            text = tp.text
+            allReplacements.merge(tp.replacements) { _, new in new }
+        }
 
         // 2. Protect spoken year patterns from NeMo combining components
         //    e.g. "twenty twenty six" would become "40 six" (20+20, 6) without this
-        let yp = protectingYearPatterns(in: text)
-        text = yp.text
-        allReplacements.merge(yp.replacements) { _, new in new }
+        if flags.hasNumberOrOrdinalWord {
+            let yp = protectingYearPatterns(in: text)
+            text = yp.text
+            allReplacements.merge(yp.replacements) { _, new in new }
+        }
+
+        // 2.5. Convert spoken date ordinals into shielded numeral placeholders
+        //      before connector or ordinal passes can split them
+        //      (e.g. "fifth of january" → "5th of january",
+        //      "January twenty eighth" → "January 28th").
+        if flags.hasDateOrTimeWord && flags.hasNumberOrOrdinalWord {
+            let dateOrdinals = normalizingDateOrdinals(in: text)
+            text = dateOrdinals.text
+            allReplacements.merge(dateOrdinals.replacements) { _, new in new }
+        }
 
         // 3. Protect "X and/to Y" number connectors from being combined
         //    e.g. "ten and fifteen" would become 25, "ten to fifteen" → "14:50"
-        let nc = protectingNumberConnectors(in: text)
-        text = nc.text
-        allReplacements.merge(nc.replacements) { _, new in new }
+        if lower.contains("and") || lower.contains("to") {
+            let nc = protectingNumberConnectors(in: text)
+            text = nc.text
+            allReplacements.merge(nc.replacements) { _, new in new }
+        }
 
         // 4. Protect spoken "twenty four seven" from NeMo turning it into "20 47"
-        let tf = protectingTwentyFourSeven(in: text)
-        text = tf.text
-        allReplacements.merge(tf.replacements) { _, new in new }
+        if lower.contains("twenty") && lower.contains("seven") {
+            let tf = protectingTwentyFourSeven(in: text)
+            text = tf.text
+            allReplacements.merge(tf.replacements) { _, new in new }
+        }
 
         // 4.5. Protect vague quantities ("a couple hundred people") so NeMo
         //      doesn't digitize the magnitude word ("a couple 100 people").
-        let vq = protectingVagueQuantities(in: text)
-        text = vq.text
-        allReplacements.merge(vq.replacements) { _, new in new }
+        if lower.contains("couple") || lower.contains("few") || lower.contains("several") {
+            let vq = protectingVagueQuantities(in: text)
+            text = vq.text
+            allReplacements.merge(vq.replacements) { _, new in new }
+        }
 
         // 5. Normalize colloquial hundreds before NeMo can add the parts
         //    e.g. "three sixty five" would become 68 (3+60+5) without this
-        text = normalizingColloquialHundreds(in: text)
+        if lower.contains("sixty") || lower.contains("seventy") || lower.contains("eighty") || lower.contains("ninety") {
+            text = normalizingColloquialHundreds(in: text)
+        }
 
         // 6. Normalize compact spoken hundreds after upstream STT has already
         //    digitized part of the phrase (e.g. "25 hundred" -> "2500").
-        text = normalizingDigitHundreds(in: text)
+        if lower.contains("hundred") {
+            text = normalizingDigitHundreds(in: text)
+        }
 
         // 6.5. Recombine a digit-form hundred with a word-form remainder that
         //      upstream STT left behind (e.g. "100 forty" -> "140",
         //      "200 fifty five" -> "255"). Runs before NeMo so the rejoined
         //      cardinal is treated as a single number.
-        text = normalizingDigitHundredsPlusWordNumber(in: text)
-
-        // 7. Repair unit-anchored numeric fragments from upstream STT chunks
-        //    (e.g. "120 5 dollars" -> "$125").
-        text = NumericFragmentRepair.repair(text)
-
-        // 7.3. Convert spoken date ordinals before ordinal protection hides
-        //      them (e.g. "fifth of january" → "5th of january").
-        text = normalizingDateOrdinals(in: text)
+        if Self.hasDecimalDigit(text) {
+            text = normalizingDigitHundredsPlusWordNumber(in: text)
+            text = NumericFragmentRepair.repair(text)
+        }
 
         // 7.5. Convert spoken fractions and "N and a half" before NeMo can
         //      mangle the word forms (e.g. "two thirds" → "2/3",
         //      "two and a half hours" → "2.5 hours").
-        let spokenFractions = normalizingSpokenFractions(in: text)
-        text = spokenFractions.text
-        allReplacements.merge(spokenFractions.replacements) { _, new in new }
-        text = normalizingAndAHalf(in: text)
-        text = normalizingHalfAPercent(in: text)
+        if flags.hasNumberOrOrdinalWord {
+            let spokenFractions = normalizingSpokenFractions(in: text)
+            text = spokenFractions.text
+            allReplacements.merge(spokenFractions.replacements) { _, new in new }
+        }
+        if lower.contains("half") {
+            text = normalizingAndAHalf(in: text)
+            text = normalizingHalfAPercent(in: text)
+        }
 
         // 8. Protect spoken/digit magnitude phrases before NeMo splits them
         //    (e.g. "75 thousand people" → "75,000 people").
-        let mp = protectingMagnitudePhrases(in: text)
-        text = mp.text
-        allReplacements.merge(mp.replacements) { _, new in new }
+        if lower.contains("thousand") || lower.contains("million") || lower.contains("billion") {
+            let mp = protectingMagnitudePhrases(in: text)
+            text = mp.text
+            allReplacements.merge(mp.replacements) { _, new in new }
+        }
 
         // 9. Protect ordinal adjectives from NeMo converting "first" → "1st"
-        let op = protectingOrdinalWords(in: text)
-        text = op.text
-        allReplacements.merge(op.replacements) { _, new in new }
+        if flags.hasNumberOrOrdinalWord {
+            let op = protectingOrdinalWords(in: text)
+            text = op.text
+            allReplacements.merge(op.replacements) { _, new in new }
 
-        // 10. Handle spoken digit sequences ("one two three" → "123")
-        text = preservingSpokenDigitSequences(in: text)
+            // 10. Handle spoken digit sequences ("one two three" → "123")
+            text = preservingSpokenDigitSequences(in: text)
+        }
 
         // 10.5. Shield prose NeMo would damage: "for example" (→ "e.g."),
         //       "and"/"a" next to a number (deleted), unit words ("hours" →
         //       "h"), pronoun "one" (→ "1"), and punctuation glued to a
         //       number's last word (which makes NeMo skip the number).
-        let forExample = protectingForExample(in: text)
-        text = forExample.text
-        allReplacements.merge(forExample.replacements) { _, new in new }
-        let connectives = protectingNumberConnectives(in: text, placeholders: allReplacements)
-        text = connectives.text
-        allReplacements.merge(connectives.replacements) { _, new in new }
-        let units = protectingUnitWords(in: text, placeholders: allReplacements)
-        text = units.text
-        allReplacements.merge(units.replacements) { _, new in new }
-        let proseOne = protectingProseOne(in: text, placeholders: allReplacements)
-        text = proseOne.text
-        allReplacements.merge(proseOne.replacements) { _, new in new }
-        let numberPunctuation = detachingNumberPunctuation(in: text)
-        text = numberPunctuation.text
+        if lower.contains("for") && lower.contains("example") {
+            let forExample = protectingForExample(in: text)
+            text = forExample.text
+            allReplacements.merge(forExample.replacements) { _, new in new }
+        }
+        let hasNumberOrPlaceholder = flags.hasNumberOrOrdinalWord || flags.hasDigit || !allReplacements.isEmpty
+        if flags.hasWordAndOrA && hasNumberOrPlaceholder {
+            let connectives = protectingNumberConnectives(in: text, placeholders: allReplacements)
+            text = connectives.text
+            allReplacements.merge(connectives.replacements) { _, new in new }
+        }
+        if hasNumberOrPlaceholder {
+            let units = protectingUnitWords(in: text, placeholders: allReplacements)
+            text = units.text
+            allReplacements.merge(units.replacements) { _, new in new }
+        }
+        if flags.hasWordOne {
+            let proseOne = protectingProseOne(in: text, placeholders: allReplacements)
+            text = proseOne.text
+            allReplacements.merge(proseOne.replacements) { _, new in new }
+        }
+        var numberPunctuationReplacements: [String: String] = [:]
+        if hasNumberOrPlaceholder {
+            let numberPunctuation = detachingNumberPunctuation(in: text)
+            text = numberPunctuation.text
+            numberPunctuationReplacements = numberPunctuation.replacements
+        }
 
         // 11. NeMo normalization. Its electronic grammar can fold prose words
         //     into one token wherever a trigger it recognises survives the
@@ -193,52 +232,197 @@ struct ITNProcessor {
         //     that joins two words is put back as NeMo's input had it.
         let nemoInput = text
         text = NemoTextProcessing.normalizeSentence(text)
-        text = WordBoundaryGuard.restore(before: nemoInput, after: text, policy: .nemo).text
-        text = reattachingNumberPunctuation(in: text, marks: numberPunctuation.replacements)
+        if text != nemoInput {
+            text = WordBoundaryGuard.restore(before: nemoInput, after: text, policy: .nemo).text
+        }
+        if !numberPunctuationReplacements.isEmpty {
+            text = reattachingNumberPunctuation(in: text, marks: numberPunctuationReplacements)
+        }
 
         // 12. Restore all protected text
-        text = restoringProtectedPunctuation(in: text, replacements: allReplacements)
+        if !allReplacements.isEmpty {
+            text = restoringProtectedPunctuation(in: text, replacements: allReplacements)
+        }
 
-        // 12.5. Recompose dictated phone numbers on the now-digitized text
-        //       (cue-gated grouping, country codes, extensions).
-        text = PhoneNumberRecomposer.recompose(text, style: phoneStyle)
-
-        // 12.7. Digitize mixed word/digit lists NeMo half-converted
-        //       ("seven, eleven, 23" → "7, 11, 23").
-        text = normalizingNumericListUniformity(in: text)
-
-        // 13. Normalize spoken area units after NeMo has produced numeric forms
-        text = normalizingAreaMeasurements(in: text)
-
-        // 14. Normalize dimension "by" to × symbol (e.g. "4 m by 2 m" → "4 m × 2 m")
-        text = normalizingDimensionBy(in: text)
-
-        // 15. Normalize hybrid STT output like "ninety-nine %" before spacing cleanup.
-        text = normalizingSpokenPercentSymbols(in: text)
-
-        // 16. Collapse space between digits and % (NeMo emits "99 %" but "99%" is standard)
-        text = collapsingPercentSpacing(in: text)
-
-        // 17. Collapse spoken decimals → "N.M" (e.g. "2 point 5" → "2.5", "3 .6" → "3.6")
-        text = collapsingDecimalPoint(in: text)
-
-        // 18. Collapse "X N.M" → "XN.M" for version-style letter-digit (e.g. "K 2.5" → "K2.5")
-        text = collapsingVersionSpacing(in: text)
-
-        // 19. Normalize compact suffix spacing NeMo can leave behind
-        //     (e.g. "75 k" → "75k").
-        text = normalizingDigitMagnitudes(in: text)
-
-        // 20. Currency phrases over NeMo's digit output
-        //     ("5 grand" → "$5k", "50 euros" → "€50").
-        text = normalizingGrandAmounts(in: text)
-        text = normalizingEuroAmounts(in: text)
-
-        // 21. Converge all currency on one house style: "$N", comma-grouped,
-        //     cents merged ("5,000 dollars" → "$5,000", "€50 $0.20" → "€50.20").
-        text = CurrencyStyler.style(text)
+        // 12.5. Post-NeMo digit/symbol passes only apply when decimal digits or `%` survived.
+        if Self.hasDecimalDigit(text) {
+            text = PhoneNumberRecomposer.recompose(text, style: phoneStyle)
+            if text.contains(",") {
+                text = normalizingNumericListUniformity(in: text)
+            }
+            let postLower = text.lowercased()
+            if postLower.contains("square") || postLower.contains("squared") {
+                text = normalizingAreaMeasurements(in: text)
+            }
+            if postLower.contains("by") {
+                text = normalizingDimensionBy(in: text)
+            }
+            if text.contains("%") {
+                text = normalizingSpokenPercentSymbols(in: text)
+                text = collapsingPercentSpacing(in: text)
+            }
+            if text.contains(".") || postLower.contains("point") {
+                text = collapsingDecimalPoint(in: text)
+            }
+            if text.contains(".") {
+                text = collapsingVersionSpacing(in: text)
+            }
+            if postLower.contains("k") || postLower.contains("thousand") || postLower.contains("million") || postLower.contains("billion") {
+                text = normalizingDigitMagnitudes(in: text)
+            }
+            if postLower.contains("grand") {
+                text = normalizingGrandAmounts(in: text)
+            }
+            if postLower.contains("euro") {
+                text = normalizingEuroAmounts(in: text)
+            }
+            text = CurrencyStyler.style(text)
+        } else if text.contains("%") {
+            text = normalizingSpokenPercentSymbols(in: text)
+        }
 
         return text
+    }
+
+    private struct ITNScanFlags {
+        var hasDigit = false
+        var hasSpecialSymbol = false
+        var hasInternalDot = false
+        var hasNonASCIISymbol = false
+        var hasNumberOrOrdinalWord = false
+        var hasDateOrTimeWord = false
+        var hasElectronicOrWhitelistTrigger = false
+        var hasWordOne = false
+        var hasWordAndOrA = false
+    }
+
+    private static let scanNumberOrOrdinalWords: Set<String> = [
+        "zero", "oh", "o",
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+        "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+        "seventeen", "eighteen", "nineteen",
+        "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+        "hundred", "thousand", "million", "billion", "trillion", "quadrillion", "quintillion",
+        "dozen", "double", "triple", "half", "quarter", "halves", "quarters",
+        "third", "thirds", "fourth", "fourths", "fifth", "fifths",
+        "sixth", "sixths", "seventh", "sevenths", "eighth", "eighths",
+        "ninth", "ninths", "tenth", "tenths", "hundredth", "thousandth",
+        "first", "second", "eleventh", "twelfth", "thirteenth", "fourteenth",
+        "fifteenth", "sixteenth", "seventeenth", "eighteenth", "nineteenth",
+        "twentieth", "thirtieth", "fortieth", "fiftieth", "sixtieth",
+        "seventieth", "eightieth", "ninetieth", "millionth", "billionth"
+    ]
+
+    private static let scanDateOrTimeWords: Set<String> = [
+        "january", "february", "march", "april", "may", "june",
+        "july", "august", "september", "october", "november", "december",
+        "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+        "am", "pm", "oclock", "noon", "midnight"
+    ]
+
+    private static let scanElectronicOrWhitelistWords: Set<String> = [
+        "dot", "period", "slash", "backslash", "dash", "hyphen", "underscore", "hashtag", "hash",
+        "comma", "colon", "semicolon", "ellipsis", "question", "exclamation", "parenthesis",
+        "bracket", "brace", "quote", "ampersand", "asterisk", "plus", "minus", "equals",
+        "tilde", "pipe", "sign", "www", "http", "https",
+        "percent", "cent", "cents", "dollar", "dollars", "euro", "euros", "pound", "pounds",
+        "yen", "rupee", "rupees", "mister", "missus", "misses", "doctor", "saint",
+        "versus", "vs", "etc", "etcetera", "junior", "senior", "professor"
+    ]
+
+    private static let allowedNonASCIIProsePunctuation: Set<Character> = [
+        "’", "‘", "“", "”", "。", "、", "，", "！", "？", "；", "："
+    ]
+
+    private static func isASCIIAlnum(_ byte: UInt8) -> Bool {
+        (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90)
+    }
+
+    private static func isSpecialITNSymbol(_ byte: UInt8) -> Bool {
+        switch byte {
+        case 36, 37, 64, 47, 43, 45, 61, 35, 42, 38, 95, 126, 58: // $ % @ / + - = # * & _ ~ :
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func classifyScannedWord(_ token: String, flags: inout ITNScanFlags) {
+        if token == "one" {
+            flags.hasWordOne = true
+        } else if token == "and" || token == "a" {
+            flags.hasWordAndOrA = true
+        }
+        if scanNumberOrOrdinalWords.contains(token) {
+            flags.hasNumberOrOrdinalWord = true
+        }
+        if scanDateOrTimeWords.contains(token) {
+            flags.hasDateOrTimeWord = true
+        }
+        if scanElectronicOrWhitelistWords.contains(token) {
+            flags.hasElectronicOrWhitelistTrigger = true
+        }
+    }
+
+    private static func scanTriggers(in lower: String) -> ITNScanFlags {
+        var flags = ITNScanFlags()
+        var sawNonASCII = false
+        var copy = lower
+        copy.withUTF8 { bytes in
+            let count = bytes.count
+            var tokenStart = -1
+            for i in 0..<count {
+                let b = bytes[i]
+                let isASCIILetter = b >= 97 && b <= 122
+                if isASCIILetter {
+                    if tokenStart < 0 { tokenStart = i }
+                    continue
+                }
+                if tokenStart >= 0 {
+                    let len = i - tokenStart
+                    if len <= 13, let base = bytes.baseAddress {
+                        let token = String(decoding: UnsafeBufferPointer(start: base + tokenStart, count: len), as: UTF8.self)
+                        classifyScannedWord(token, flags: &flags)
+                    }
+                    tokenStart = -1
+                }
+                if b >= 0x80 {
+                    sawNonASCII = true
+                } else if b >= 48 && b <= 57 {
+                    flags.hasDigit = true
+                } else if isSpecialITNSymbol(b) {
+                    flags.hasSpecialSymbol = true
+                } else if b == 46, i > 0, i + 1 < count, isASCIIAlnum(bytes[i - 1]), isASCIIAlnum(bytes[i + 1]) {
+                    flags.hasInternalDot = true
+                }
+            }
+            if tokenStart >= 0 {
+                let len = count - tokenStart
+                if len <= 13, let base = bytes.baseAddress {
+                    let token = String(decoding: UnsafeBufferPointer(start: base + tokenStart, count: len), as: UTF8.self)
+                    classifyScannedWord(token, flags: &flags)
+                }
+            }
+        }
+        if sawNonASCII {
+            for ch in lower where !ch.isASCII {
+                if !ch.isLetter && !ch.isWhitespace && !allowedNonASCIIProsePunctuation.contains(ch) {
+                    flags.hasNonASCIISymbol = true
+                    break
+                }
+            }
+        }
+        return flags
+    }
+
+    static func hasDecimalDigit(_ text: String) -> Bool {
+        var sawNonASCII = false
+        for byte in text.utf8 {
+            if byte >= 48 && byte <= 57 { return true }
+            if byte >= 0x80 { sawNonASCII = true }
+        }
+        guard sawNonASCII else { return false }
+        return text.unicodeScalars.contains { $0.properties.numericType == .decimal }
     }
 
     // MARK: - Time pattern protection
@@ -268,7 +452,8 @@ struct ITNProcessor {
             let minuteWords = String(result[minuteRange]).lowercased()
 
             guard let hour = Self.hourWordValues[hourWord],
-                  let minute = spokenMinuteValue(minuteWords) else { continue }
+                  let minute = spokenMinuteValue(minuteWords),
+                  hasExplicitAmPm || !compoundOrdinalFollowsTens(endingWith: minuteWords, at: fullRange.upperBound, in: result) else { continue }
 
             // "two fifty dollars" / "paid two fifty" / "three fifty a month"
             // are amounts, not times. With a single-digit hour the colloquial
@@ -347,7 +532,8 @@ struct ITNProcessor {
             let yearPartWords = String(result[yearPartRange]).lowercased()
 
             guard let century = spokenCenturyValue(centuryWord),
-                  let yearPart = spokenYearPartValue(yearPartWords) else { continue }
+                  let yearPart = spokenYearPartValue(yearPartWords),
+                  !compoundOrdinalFollowsTens(endingWith: yearPartWords, at: fullRange.upperBound, in: result) else { continue }
 
             // The classic centuries ("nineteen ninety nine", "twenty fifteen")
             // convert unconditionally. The wider pairwise forms ("twenty six
@@ -443,6 +629,9 @@ struct ITNProcessor {
             let firstWord = String(result[firstRange])
             let connector = String(result[connRange])
             let secondWord = String(result[secondRange])
+            if compoundOrdinalFollowsTens(endingWith: secondWord, at: fullRange.upperBound, in: result) {
+                continue
+            }
             let firstIsDigits = Self.digitOnlyPattern.firstMatch(
                 in: firstWord,
                 range: NSRange(firstWord.startIndex..., in: firstWord)
@@ -541,43 +730,15 @@ struct ITNProcessor {
         return ProtectedPunctuation(text: result, replacements: replacements)
     }
 
-    // MARK: - Ordinal word protection
-
-    /// Prevents NeMo from converting spoken ordinals like "first" → "1st".
-    /// In dictated prose ordinals are almost always adjective modifiers
-    /// ("privacy first", "the first thing") rather than numeric labels.
-    /// Skips ordinals that follow a month name (date context: "january fifth" → "january 5").
-    private func protectingOrdinalWords(in text: String) -> ProtectedPunctuation {
-        var result = text
-        var replacements: [String: String] = [:]
-        let matches = Self.ordinalWordPattern.matches(
-            in: result, range: NSRange(result.startIndex..., in: result)
-        ).reversed()
-
-        for (index, match) in matches.enumerated() {
-            guard let range = Range(match.range, in: result) else { continue }
-
-            // Don't protect ordinals in date context ("january fifth")
-            let before = result[result.startIndex..<range.lowerBound]
-                .trimmingCharacters(in: .whitespaces)
-                .lowercased()
-            if Self.monthNames.contains(where: { before.hasSuffix($0) }) {
-                continue
-            }
-
-            let original = String(result[range])
-            let placeholder = "__resonantord\(index)__"
-            replacements[placeholder] = original
-            result.replaceSubrange(range, with: placeholder)
-        }
-
-        return ProtectedPunctuation(text: result, replacements: replacements)
-    }
-
     // MARK: - Spoken digit sequences
 
+    private static let spokenDigitSequenceRegex = try? NSRegularExpression(
+        pattern: ITNProcessor.spokenDigitSequencePattern,
+        options: [.caseInsensitive]
+    )
+
     private func preservingSpokenDigitSequences(in text: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: Self.spokenDigitSequencePattern, options: [.caseInsensitive]) else {
+        guard let regex = Self.spokenDigitSequenceRegex else {
             return text
         }
 
@@ -660,7 +821,9 @@ struct ITNProcessor {
             let tensWord = String(result[tensRange]).lowercased()
 
             guard let hundreds = Self.onesWordValues[hundredsWord],
-                  let tens = Self.colloquialHundredsTensValues[tensWord] else { continue }
+                  let tens = Self.colloquialHundredsTensValues[tensWord],
+                  match.range(at: 3).location != NSNotFound
+                    || !compoundOrdinalFollowsTens(endingWith: tensWord, at: fullRange.upperBound, in: result) else { continue }
 
             let ones: Int
             if match.range(at: 3).location != NSNotFound,
@@ -1513,11 +1676,13 @@ struct ITNProcessor {
 
     // MARK: - Spoken punctuation protection
 
+    private static let spokenPunctuationRegex = try? NSRegularExpression(
+        pattern: ITNProcessor.spokenPunctuationPattern,
+        options: [.caseInsensitive]
+    )
+
     private func protectingSpokenPunctuation(in text: String) -> ProtectedPunctuation {
-        guard let regex = try? NSRegularExpression(
-            pattern: Self.spokenPunctuationPattern,
-            options: [.caseInsensitive]
-        ) else {
+        guard let regex = Self.spokenPunctuationRegex else {
             return ProtectedPunctuation(text: text, replacements: [:])
         }
 
@@ -1812,16 +1977,6 @@ struct ITNProcessor {
     private static let digitOnlyPattern = try! NSRegularExpression(
         pattern: #"^\d[\d,]*$"#,
         options: []
-    )
-
-    private static let monthNames: Set<String> = [
-        "january", "february", "march", "april", "may", "june",
-        "july", "august", "september", "october", "november", "december",
-    ]
-
-    private static let ordinalWordPattern = try! NSRegularExpression(
-        pattern: #"\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth)\b"#,
-        options: [.caseInsensitive]
     )
 
     /// A spoken-digit run element is a bare digit word, optionally prefixed by

@@ -68,9 +68,10 @@ enum GlassPillMenuProvider {
                 offersMeetingRetry: canRetry,
                 showsDismiss: true,
                 download: nil,
-                mics: meetingMicOptions(appState: appState, includeAuto: false)
+                mics: meetingMicOptions(appState: appState, includeAuto: false),
+                isRecordingActive: false
             )
-        case .recording(_, _, let healthWarning?, let healthSubtype):
+        case .recording(_, let isPaused, let healthWarning?, let healthSubtype):
             return GlassPillIssue.make(
                 message: healthWarning,
                 subtype: healthSubtype,
@@ -78,14 +79,19 @@ enum GlassPillMenuProvider {
                 offersMeetingRetry: false,
                 showsDismiss: true,
                 download: nil,
-                mics: meetingMicOptions(appState: appState, includeAuto: false)
+                mics: meetingMicOptions(appState: appState, includeAuto: false),
+                isRecordingActive: !isPaused
             )
         case .starting, .recording(_, _, nil, _), .saving, .saved:
             return nil
         }
     }
 
-    static func modelOptionStatus(for status: ModelAvailabilityStatus) -> GlassPillModelOption.Status {
+    static func modelOptionStatus(
+        for status: ModelAvailabilityStatus,
+        isDownloaded: Bool = false,
+        downloadSizeBytes: Int64 = 0
+    ) -> GlassPillModelOption.Status {
         switch status {
         case .ready: .ready
         case .downloaded: .downloaded
@@ -94,7 +100,9 @@ enum GlassPillMenuProvider {
         case .needsDownload(let bytes):
             .needsDownload(sizeLabel: ModelSwitchPolicy.formattedSize(bytes: bytes))
         case .failed:
-            .downloaded
+            isDownloaded
+                ? .downloaded
+                : .needsDownload(sizeLabel: ModelSwitchPolicy.formattedSize(bytes: downloadSizeBytes))
         }
     }
 
@@ -106,7 +114,11 @@ enum GlassPillMenuProvider {
                 (
                     id: model.id,
                     name: model.displayName,
-                    status: modelOptionStatus(for: registry.availabilityStatus(for: model))
+                    status: modelOptionStatus(
+                        for: registry.availabilityStatus(for: model),
+                        isDownloaded: model.isDownloaded,
+                        downloadSizeBytes: model.downloadSizeBytes
+                    )
                 )
             },
             activeID: activeID,

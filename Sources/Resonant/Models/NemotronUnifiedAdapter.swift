@@ -222,8 +222,8 @@ final class NemotronUnifiedAdapter: StreamingDictationTranscriber, VocabularyBoo
 }
 
 private actor NemotronUnifiedEngine {
-    private var manager: StreamingUnifiedAsrManager
-    private var loadedLanguage: NemotronUnifiedLanguage
+    private var manager: StreamingUnifiedAsrManager?
+    private var loadedLanguage: NemotronUnifiedLanguage?
     private let modelDirectory: URL
     private var configuredBoostFingerprint: [String]?
     private var owner: UUID?
@@ -261,9 +261,21 @@ private actor NemotronUnifiedEngine {
             }
         }
         guard !Task.isCancelled, owner == nil, generation == targetGeneration else { return }
-        let needsFreshManager = language != loadedLanguage
+        let needsFreshManager = manager == nil
+            || language != loadedLanguage
             || (boostAssets == nil && configuredBoostFingerprint != nil)
         if needsFreshManager {
+            // Free the previous manager before allocating the replacement so two
+            // 0.6B CoreML weight sets are never resident simultaneously (~1.3 GB).
+            if let previousManager = manager {
+                manager = nil
+                loadedLanguage = nil
+                configuredBoostFingerprint = nil
+                managerID = UUID()
+                await previousManager.cleanup()
+            }
+            guard !Task.isCancelled, owner == nil, generation == targetGeneration else { return }
+
             let nextConfig = UnifiedConfig(family: .nemotronMultilingual(language))
             let nextManager = StreamingUnifiedAsrManager(
                 config: nextConfig,
@@ -292,17 +304,14 @@ private actor NemotronUnifiedEngine {
                 await nextManager.cleanup()
                 return
             }
-            let previousManager = manager
             manager = nextManager
             managerID = UUID()
             loadedLanguage = language
             configuredBoostFingerprint = nextBoostFingerprint
-            await previousManager.cleanup()
             return
         }
         guard !Task.isCancelled, owner == nil, generation == targetGeneration else { return }
-        if let boostAssets, configuredBoostFingerprint != boostAssets.fingerprint {
-            let targetManager = manager
+        if let boostAssets, configuredBoostFingerprint != boostAssets.fingerprint, let targetManager = manager {
             let targetManagerID = managerID
             let boostTask = Task {
                 if (try? await targetManager.configureVocabularyBoosting(
@@ -341,26 +350,42 @@ private actor NemotronUnifiedEngine {
                     inFlightBoostConfiguration = nil
                 }
             }
-            let needsFreshManager = language != loadedLanguage
+            let needsFreshManager = manager == nil
+                || language != loadedLanguage
                 || (boostAssets == nil && configuredBoostFingerprint != nil)
+            let activeManager: StreamingUnifiedAsrManager
             if needsFreshManager {
+                if let previousManager = manager {
+                    manager = nil
+                    loadedLanguage = nil
+                    configuredBoostFingerprint = nil
+                    managerID = UUID()
+                    await previousManager.cleanup()
+                }
                 let nextManager = StreamingUnifiedAsrManager(
                     config: UnifiedConfig(family: .nemotronMultilingual(language)),
                     encoderPrecision: .int8
                 )
-                try await nextManager.loadModels(from: modelDirectory)
-                let previousManager = manager
+                do {
+                    try await nextManager.loadModels(from: modelDirectory)
+                } catch {
+                    await nextManager.cleanup()
+                    throw error
+                }
                 manager = nextManager
                 managerID = UUID()
                 loadedLanguage = language
                 configuredBoostFingerprint = nil
-                await previousManager.cleanup()
+                activeManager = nextManager
+            } else if let existingManager = manager {
+                try await existingManager.reset()
+                activeManager = existingManager
             } else {
-                try await manager.reset()
+                throw TranscriberError.notLoaded
             }
             if let boostAssets, configuredBoostFingerprint != boostAssets.fingerprint {
                 do {
-                    try await manager.configureVocabularyBoosting(
+                    try await activeManager.configureVocabularyBoosting(
                         vocabulary: boostAssets.vocabulary,
                         ctcModels: boostAssets.ctcModels
                     )
@@ -370,7 +395,7 @@ private actor NemotronUnifiedEngine {
                 }
             }
             return NemotronUnifiedDecoder(
-                manager: manager,
+                manager: activeManager,
                 engine: self,
                 id: id,
                 boostEngine: boostEngine,
@@ -412,26 +437,32 @@ private actor NemotronUnifiedDecoder: DictationStreamingDecoder {
         self.boostAssets = boostAssets
     }
 
-    func append(_ samples: [Float]) async throws -> String {
+    private var reusablePCMBuffer: AVAudioPCMBuffer?
+
+    private func enqueueSamples(_ samples: [Float]) async throws {
         guard !finished else { throw CancellationError() }
         try Task.checkCancellation()
-        guard !samples.isEmpty else { return await manager.getPartialTranscript() }
-        guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
-              let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
-              let channel = pcm.floatChannelData?[0]
-        else {
-            throw TranscriberError.transcriptionFailed("Cannot prepare audio")
-        }
-        pcm.frameLength = AVAudioFrameCount(samples.count)
-        samples.withUnsafeBufferPointer { channel.update(from: $0.baseAddress!, count: samples.count) }
-        try await manager.appendAudio(pcm)
+        guard !samples.isEmpty else { return }
+        let buffer = try TranscriberAudioSupport.copyIntoReusableMonoPCMBuffer(samples, cache: &reusablePCMBuffer)
+        try await manager.appendAudio(buffer)
         try await manager.processBufferedAudio()
         drainTimings(await manager.consumeTokenTimings())
         if boostAssets != nil {
             accumulatedReplacements.append(contentsOf: await manager.consumeVocabularyReplacements())
         }
         sampleCount += samples.count
+    }
+
+    func append(_ samples: [Float]) async throws -> String {
+        guard !finished else { throw CancellationError() }
+        try Task.checkCancellation()
+        try await enqueueSamples(samples)
         return await manager.getPartialTranscript()
+    }
+
+    func finish(remainingSamples: [Float]) async throws -> DetailedTranscription {
+        try await enqueueSamples(remainingSamples)
+        return try await finish()
     }
 
     func finish() async throws -> DetailedTranscription {

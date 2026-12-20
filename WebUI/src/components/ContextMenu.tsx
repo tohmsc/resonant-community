@@ -29,7 +29,7 @@ export type MenuEntry =
       id?: string;
       label?: string;
       value: string;
-      options: { value: string; label: string; hint?: string; disabled?: boolean }[];
+      options: { value: string; label: string; icon?: ReactNode; hint?: string; disabled?: boolean }[];
       onValueChange: (value: string) => void;
     }
   | {
@@ -128,6 +128,7 @@ export function MenuSpecItems({ entries, prefix = "m" }: { entries: MenuEntry[];
                       <span className="mi-check" aria-hidden="true">
                         {entry.value === opt.value && <Icons.check />}
                       </span>
+                      {opt.icon}
                       <span>{opt.label}</span>
                       {opt.hint && <small>{opt.hint}</small>}
                     </Menu.RadioItem>
@@ -261,7 +262,10 @@ export function findContextTarget(target: EventTarget | null): {
 }
 
 interface OpenMenuState {
+  kind: string;
+  id: string;
   spec: MenuSpec;
+  refreshKey: unknown;
   target: HTMLElement;
   anchor: { getBoundingClientRect: () => DOMRect };
 }
@@ -272,29 +276,58 @@ function pointAnchor(x: number, y: number): { getBoundingClientRect: () => DOMRe
   };
 }
 
+function resolveOpenMenuSpec(
+  openMenu: OpenMenuState | null,
+  refreshKey: unknown,
+  resolveMenu: ResolveContextMenu,
+): MenuSpec | null {
+  if (!openMenu) return null;
+  if (!openMenu.target.isConnected) return null;
+  if (Object.is(openMenu.refreshKey, refreshKey)) return openMenu.spec;
+  const currentId = openMenu.target.getAttribute("data-ctx-id") ?? openMenu.id;
+  const spec = resolveMenu(openMenu.kind, currentId, openMenu.target);
+  return spec && spec.entries.length > 0 ? spec : null;
+}
+
 /** App-wide right-click and Shift-F10 host. Uses Base UI ContextMenu while
  *  preserving native menus for editable fields & selections and suppressing
  *  WKWebView's menu on blank app chrome. */
 export function AppContextMenuHost({
   resolveMenu,
+  refreshKey,
   children,
 }: {
   resolveMenu: ResolveContextMenu;
+  refreshKey?: unknown;
   children: ReactNode;
 }) {
   const [openMenu, setOpenMenu] = useState<OpenMenuState | null>(null);
+  const activeSpec = resolveOpenMenuSpec(openMenu, refreshKey, resolveMenu);
+  const activeMenu = openMenu && activeSpec ? openMenu : null;
 
   useEffect(() => {
-    const el = openMenu?.target;
+    if (!openMenu) return;
+    if (activeSpec && openMenu.target.isConnected) return;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) setOpenMenu(null);
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  useEffect(() => {
+    const el = activeMenu?.target;
     if (!el) return;
     el.setAttribute("data-ctx-open", "");
     return () => {
       el.removeAttribute("data-ctx-open");
     };
-  }, [openMenu]);
+  }, [activeMenu]);
 
   useEffect(() => {
-    if (!openMenu) return;
+    if (!activeMenu) return;
     const onScroll = (e: Event) => {
       const target = e.target;
       if (target instanceof Element && target.closest(".menu")) return;
@@ -307,7 +340,7 @@ export function AppContextMenuHost({
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("blur", onBlur);
     };
-  }, [openMenu]);
+  }, [activeMenu]);
 
   const openForElement = (target: HTMLElement, x: number, y: number) => {
     const kind = target.getAttribute("data-ctx") ?? "";
@@ -318,7 +351,7 @@ export function AppContextMenuHost({
       setOpenMenu(null);
       return;
     }
-    setOpenMenu({ spec, target, anchor: pointAnchor(x, y) });
+    setOpenMenu({ kind, id, spec, refreshKey, target, anchor: pointAnchor(x, y) });
   };
 
   const handleContextMenuCapture = (e: React.MouseEvent) => {
@@ -360,10 +393,10 @@ export function AppContextMenuHost({
     >
       {children}
       <ContextMenu.Root
-        open={openMenu !== null}
+        open={activeMenu !== null}
         onOpenChange={(next, details) => {
           if (!next) {
-            const target = openMenu?.target;
+            const target = activeMenu?.target;
             setOpenMenu(null);
             if (details.reason === "escape-key" && target?.isConnected) {
               requestAnimationFrame(() => {
@@ -378,14 +411,15 @@ export function AppContextMenuHost({
       >
         <Menu.Portal>
           <ContextMenu.Positioner
-            anchor={openMenu?.anchor ?? null}
+            anchor={activeMenu?.anchor ?? null}
             side="bottom"
             align="start"
             sideOffset={2}
             collisionPadding={8}
+            style={{ zIndex: 80 }}
           >
             <ContextMenu.Popup className="menu">
-              {openMenu && <MenuSpecItems entries={openMenu.spec.entries} prefix="ctx" />}
+              {activeSpec && <MenuSpecItems entries={activeSpec.entries} prefix="ctx" />}
             </ContextMenu.Popup>
           </ContextMenu.Positioner>
         </Menu.Portal>

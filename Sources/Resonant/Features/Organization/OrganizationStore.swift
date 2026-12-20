@@ -213,11 +213,71 @@ final class OrganizationStore {
         return store
     }()
 
-    private(set) var state: State
+    private struct LookupIndex {
+        let personByVariant: [String: PersonRecord]
+        let hiddenPeopleLower: Set<String>
+        let companyByIDLower: [String: CompanyRecord]
+        let companyByDomain: [String: CompanyRecord]
+        let visibleCompanyByDomain: [String: CompanyRecord]
+        let excludedEmailsLower: Set<String>
+
+        init(state: State) {
+            var personMap: [String: PersonRecord] = [:]
+            for record in state.people {
+                for variant in OrganizationStore.personKeyVariants(for: record.id) where personMap[variant] == nil {
+                    personMap[variant] = record
+                }
+                if let email = record.primaryEmail {
+                    for variant in OrganizationStore.personKeyVariants(for: email) where personMap[variant] == nil {
+                        personMap[variant] = record
+                    }
+                }
+                for alias in record.aliasKeys {
+                    for variant in OrganizationStore.personKeyVariants(for: alias) where personMap[variant] == nil {
+                        personMap[variant] = record
+                    }
+                }
+            }
+            self.personByVariant = personMap
+            self.hiddenPeopleLower = Set(state.hiddenPeople.map { $0.lowercased() })
+
+            var byID: [String: CompanyRecord] = [:]
+            var byDomain: [String: CompanyRecord] = [:]
+            var visibleByDomain: [String: CompanyRecord] = [:]
+            var excluded: Set<String> = []
+            for company in state.companies {
+                let idLower = company.id.lowercased()
+                if byID[idLower] == nil { byID[idLower] = company }
+                for domain in company.domains {
+                    if byDomain[domain] == nil { byDomain[domain] = company }
+                    if !company.hidden && visibleByDomain[domain] == nil { visibleByDomain[domain] = company }
+                }
+                for email in company.excluded {
+                    excluded.insert(email.lowercased())
+                }
+            }
+            self.companyByIDLower = byID
+            self.companyByDomain = byDomain
+            self.visibleCompanyByDomain = visibleByDomain
+            self.excludedEmailsLower = excluded
+        }
+    }
+
+    private(set) var state: State {
+        didSet { cachedLookupIndex = nil }
+    }
+    private var cachedLookupIndex: LookupIndex?
     private(set) var companyGraphRevision: Int = 0
     private let fileURL: URL?
     private var loadFailed = false
     var onChange: (() -> Void)?
+
+    private func lookupIndex() -> LookupIndex {
+        if let cachedLookupIndex { return cachedLookupIndex }
+        let built = LookupIndex(state: state)
+        cachedLookupIndex = built
+        return built
+    }
 
     /// `fileURL == nil` keeps state strictly in memory (tests).
     init(fileURL: URL?, onChange: (() -> Void)? = nil) {
@@ -358,7 +418,7 @@ final class OrganizationStore {
     }
 
     func excludedEmails() -> Set<String> {
-        Set(state.companies.flatMap(\.excluded).map { $0.lowercased() })
+        lookupIndex().excludedEmailsLower
     }
 
     func isSelf(_ person: MeetingPerson, selfEmails: Set<String>) -> Bool {
@@ -367,9 +427,11 @@ final class OrganizationStore {
     }
 
     func isHiddenPerson(key: String) -> Bool {
+        guard !state.hiddenPeople.isEmpty else { return false }
+        let hidden = lookupIndex().hiddenPeopleLower
         let keysToCheck = allPersonKeys(for: key)
         guard !keysToCheck.isEmpty else { return false }
-        return state.hiddenPeople.contains { keysToCheck.contains($0.lowercased()) }
+        return !keysToCheck.isDisjoint(with: hidden)
     }
 
     nonisolated static func normalizedPersonKey(_ raw: String) -> String {
@@ -403,15 +465,12 @@ final class OrganizationStore {
     }
 
     func personRecord(for rawKeyOrEmail: String) -> PersonRecord? {
-        let variants = Set(Self.personKeyVariants(for: rawKeyOrEmail))
+        guard !state.people.isEmpty else { return nil }
+        let variants = Self.personKeyVariants(for: rawKeyOrEmail)
         guard !variants.isEmpty else { return nil }
-        for record in state.people {
-            if !variants.isDisjoint(with: Self.personKeyVariants(for: record.id)) { return record }
-            if let email = record.primaryEmail,
-               !variants.isDisjoint(with: Self.personKeyVariants(for: email)) { return record }
-            if record.aliasKeys.contains(where: { !variants.isDisjoint(with: Self.personKeyVariants(for: $0)) }) {
-                return record
-            }
+        let index = lookupIndex().personByVariant
+        for variant in variants {
+            if let record = index[variant] { return record }
         }
         return nil
     }
@@ -503,7 +562,16 @@ final class OrganizationStore {
     }
 
     func companyRecord(forIDOrDomain idOrDomain: String) -> CompanyRecord? {
-        Self.companyRecord(in: state, forIDOrDomain: idOrDomain)
+        guard !state.companies.isEmpty else { return nil }
+        let key = idOrDomain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return nil }
+        let index = lookupIndex()
+        if let exact = index.companyByIDLower[key] { return exact }
+        if let directDomain = index.companyByDomain[key] { return directDomain }
+        if let extracted = Self.extractedDomain(fromKey: key) {
+            return index.visibleCompanyByDomain[extracted] ?? index.companyByDomain[extracted]
+        }
+        return nil
     }
 
     private static func extractedDomain(fromKey key: String) -> String? {

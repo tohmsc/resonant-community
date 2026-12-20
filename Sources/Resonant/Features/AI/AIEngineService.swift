@@ -85,7 +85,7 @@ enum AIEngineService {
     @MainActor private static var probeCache: CachedCapabilities?
     @MainActor private static var probeCacheGeneration: UInt64 = 0
     private static let positiveProbeCacheTTL: TimeInterval = 60
-    private static let negativeAutoProbeCacheTTL: TimeInterval = 15
+    private static let negativeAutoProbeCacheTTL: TimeInterval = 60
 
     @MainActor
     static var hasCachedProbeForTesting: Bool {
@@ -130,6 +130,7 @@ enum AIEngineService {
             if cached.capabilities.localAIReachable {
                 effectiveTTL = positiveProbeCacheTTL
             } else if settings.aiProcessingModeEnum == .localAI {
+                // Always re-probe unreachable local endpoints so newly started servers are detected immediately.
                 effectiveTTL = 0
             } else {
                 effectiveTTL = negativeAutoProbeCacheTTL
@@ -152,8 +153,8 @@ enum AIEngineService {
                   settings.aiProcessingModeEnum != .offline,
                   isStillEligible?() ?? true else { return .denied }
             let liveEndpoint = settings.localAIEndpointURL
-            guard LocalAIMeetingRefiner.endpointOrigin(of: liveEndpoint)
-                    == LocalAIMeetingRefiner.endpointOrigin(of: configuredEndpoint),
+            guard let liveIdentity = LocalAIMeetingRefiner.normalizedEndpointIdentity(of: liveEndpoint),
+                  liveIdentity == LocalAIMeetingRefiner.normalizedEndpointIdentity(of: configuredEndpoint),
                   LocalAIMeetingRefiner.isAllowedEndpointURL(configuredEndpoint),
                   (!settings.hipaaMode || LocalAIMeetingRefiner.isLoopbackEndpointURL(configuredEndpoint)) else {
                 return .denied
@@ -168,6 +169,9 @@ enum AIEngineService {
         var effectivePreset = initialPreset
         var detectedModels: [String] = []
         var usedAutodetectedLoopback = false
+        let ollamaDefaultIdentity = LocalAIMeetingRefiner.normalizedEndpointIdentity(
+            of: LocalAIProviderPreset.ollama.defaultEndpointURL
+        )
 
         if case .allowed = authorizeConfiguredEndpoint(),
            let models = await fetchModels(endpointURL: configuredEndpoint, session: session, authorize: authorizeConfiguredEndpoint) {
@@ -178,7 +182,8 @@ enum AIEngineService {
                   settings.aiProcessingModeEnum == .auto,
                   initialMode == .auto,
                   (LocalAIProviderPreset(rawValue: settings.localAIProviderPreset) ?? .ollama) == .ollama,
-                  settings.localAIEndpointURL == LocalAIProviderPreset.ollama.defaultEndpointURL {
+                  let ollamaDefaultIdentity,
+                  LocalAIMeetingRefiner.normalizedEndpointIdentity(of: settings.localAIEndpointURL) == ollamaDefaultIdentity {
             // Also check LM Studio's default localhost port cleanly when user left Ollama at default.
             let lmEndpoint = LocalAIProviderPreset.lmStudio.defaultEndpointURL
             let authorizeLoopbackFallback: @MainActor () -> ProbeAuth = {
@@ -186,7 +191,7 @@ enum AIEngineService {
                       isStillEligible?() ?? true,
                       settings.aiProcessingModeEnum == .auto,
                       (LocalAIProviderPreset(rawValue: settings.localAIProviderPreset) ?? .ollama) == .ollama,
-                      settings.localAIEndpointURL == LocalAIProviderPreset.ollama.defaultEndpointURL else {
+                      LocalAIMeetingRefiner.normalizedEndpointIdentity(of: settings.localAIEndpointURL) == ollamaDefaultIdentity else {
                     return .denied
                 }
                 return .allowed(apiKey: nil)
@@ -262,6 +267,27 @@ enum AIEngineService {
         session: URLSession? = nil,
         appleCompletionOverride: (@MainActor (_ system: String, _ user: String) async -> String?)? = nil
     ) async -> (text: String, engineLabel: String)? {
+        await complete(
+            system: system,
+            userProvider: { _, _ in user },
+            task: task,
+            settings: settings,
+            maxTokens: maxTokens,
+            session: session,
+            appleCompletionOverride: appleCompletionOverride
+        )
+    }
+
+    @MainActor
+    static func complete(
+        system: String,
+        userProvider: @MainActor (_ engine: String, _ endpointURL: String?) -> String?,
+        task: AITaskKind,
+        settings: SettingsManager,
+        maxTokens: Int = 1200,
+        session: URLSession? = nil,
+        appleCompletionOverride: (@MainActor (_ system: String, _ user: String) async -> String?)? = nil
+    ) async -> (text: String, engineLabel: String)? {
         guard !Task.isCancelled,
               settings.aiProcessingModeEnum != .offline,
               (task != .dictationCleanup || settings.aiDictationCleanupEnabled)
@@ -280,7 +306,7 @@ enum AIEngineService {
         let resolved = AIEngineResolver.resolve(mode: initialMode, task: task, capabilities: capabilities)
         return await completeWithResolved(
             system: system,
-            user: user,
+            userProvider: userProvider,
             task: task,
             settings: settings,
             capabilities: capabilities,
@@ -294,7 +320,7 @@ enum AIEngineService {
     @MainActor
     private static func completeWithResolved(
         system: String,
-        user: String,
+        userProvider: @MainActor (_ engine: String, _ endpointURL: String?) -> String?,
         task: AITaskKind,
         settings: SettingsManager,
         capabilities: AICapabilities,
@@ -341,17 +367,18 @@ enum AIEngineService {
             guard !byokKey.isEmpty else { return nil }
             let byokModel = settings.aiBYOKModel.trimmingCharacters(in: .whitespacesAndNewlines)
             let effectiveModel = byokModel.isEmpty ? provider.defaultModel : byokModel
-            guard !effectiveModel.isEmpty else { return nil }
+            let endpoint = provider.resolvedEndpointURL(customBaseURL: baseURL)
+            guard !effectiveModel.isEmpty,
+                  let activeUser = userProvider("byok", endpoint) else { return nil }
             let label = "\(provider.displayName) · \(effectiveModel)"
             if provider == .anthropic {
-                if let text = try? await callAnthropic(apiKey: byokKey, model: effectiveModel, system: system, user: user, maxTokens: maxTokens) {
+                if let text = try? await callAnthropic(apiKey: byokKey, model: effectiveModel, system: system, user: activeUser, maxTokens: maxTokens) {
                     return (text, label)
                 }
                 return nil
             }
-            let endpoint = provider.resolvedEndpointURL(customBaseURL: baseURL)
             guard LocalAIMeetingRefiner.isAllowedEndpointURL(endpoint) else { return nil }
-            if let text = try? await callOpenAICompatible(endpointURL: endpoint, apiKey: byokKey, model: effectiveModel, system: system, user: user, maxTokens: maxTokens) {
+            if let text = try? await callOpenAICompatible(endpointURL: endpoint, apiKey: byokKey, model: effectiveModel, system: system, user: activeUser, maxTokens: maxTokens) {
                 return (text, label)
             }
             return nil
@@ -371,12 +398,15 @@ enum AIEngineService {
             else { return .failed }
 
             let liveEndpoint = settings.localAIEndpointURL
-            let liveEndpointOrigin = LocalAIMeetingRefiner.endpointOrigin(of: liveEndpoint)
-            let targetOrigin = LocalAIMeetingRefiner.endpointOrigin(of: capabilities.localAIEndpointURL)
-            let isConfiguredEndpoint = targetOrigin != nil && targetOrigin == liveEndpointOrigin
+            let liveEndpointIdentity = LocalAIMeetingRefiner.normalizedEndpointIdentity(of: liveEndpoint)
+            let targetIdentity = LocalAIMeetingRefiner.normalizedEndpointIdentity(of: capabilities.localAIEndpointURL)
+            let isConfiguredEndpoint = targetIdentity != nil && targetIdentity == liveEndpointIdentity
             let isValidAutodetectedLoopback = capabilities.localAIUsedAutodetectedLoopback
                 && settings.aiProcessingModeEnum == .auto
-                && liveEndpoint == LocalAIProviderPreset.ollama.defaultEndpointURL
+                && liveEndpointIdentity != nil
+                && liveEndpointIdentity == LocalAIMeetingRefiner.normalizedEndpointIdentity(
+                    of: LocalAIProviderPreset.ollama.defaultEndpointURL
+                )
                 && LocalAIMeetingRefiner.isLoopbackEndpointURL(capabilities.localAIEndpointURL)
             guard isConfiguredEndpoint || isValidAutodetectedLoopback else {
                 return .failed
@@ -386,7 +416,9 @@ enum AIEngineService {
             let effectiveModel = configuredModel.isEmpty
                 ? (capabilities.detectedLocalModels.first ?? capabilities.localAIPreset.defaultModel)
                 : configuredModel
-            guard !effectiveModel.isEmpty else { return .failed }
+            guard !effectiveModel.isEmpty,
+                  let activeUser = userProvider("local_ai", capabilities.localAIEndpointURL)
+            else { return .failed }
 
             let liveLocalKey = isConfiguredEndpoint
                 ? settings.localAIAPIKey(forEndpoint: capabilities.localAIEndpointURL)
@@ -401,7 +433,7 @@ enum AIEngineService {
                     apiKey: effectiveKey,
                     model: effectiveModel,
                     system: system,
-                    user: user,
+                    user: activeUser,
                     maxTokens: maxTokens,
                     session: session
                 )
@@ -410,8 +442,12 @@ enum AIEngineService {
                 if isTransportUnreachableError(error) {
                     if let cached = probeCache,
                        cached.capabilities.localAIReachable,
-                       LocalAIMeetingRefiner.endpointOrigin(of: cached.capabilities.localAIEndpointURL)
-                           == LocalAIMeetingRefiner.endpointOrigin(of: capabilities.localAIEndpointURL) {
+                       let cachedIdentity = LocalAIMeetingRefiner.normalizedEndpointIdentity(
+                           of: cached.capabilities.localAIEndpointURL
+                       ),
+                       cachedIdentity == LocalAIMeetingRefiner.normalizedEndpointIdentity(
+                           of: capabilities.localAIEndpointURL
+                       ) {
                         invalidateProbeCache()
                     }
                     return .unreachable
@@ -422,26 +458,30 @@ enum AIEngineService {
 
         func tryCLI() async -> (String, String)? {
             guard isAllowedNow("cli"),
-                  let cli = AIEngineResolver.selectedCLI(from: capabilities.detectedCLIs, preferred: settings.aiPreferredCLIEnum)
+                  let cli = AIEngineResolver.selectedCLI(from: capabilities.detectedCLIs, preferred: settings.aiPreferredCLIEnum),
+                  let activeUser = userProvider("cli", nil)
             else { return nil }
-            if let text = try? await SubscriptionCLIRunner.run(cli: cli, systemPrompt: system, userPrompt: user, timeoutSeconds: 60) {
+            if let text = try? await SubscriptionCLIRunner.run(cli: cli, systemPrompt: system, userPrompt: activeUser, timeoutSeconds: 60) {
                 return (text, "\(cli.name) (Subscription)")
             }
             return nil
         }
 
         func tryApple() async -> (String, String)? {
-            guard isAllowedNow("apple") else { return nil }
+            guard isAllowedNow("apple"),
+                  let activeUser = userProvider("apple", nil)
+            else { return nil }
             if let appleCompletionOverride {
-                if let text = await appleCompletionOverride(system, user) {
+                if let text = await appleCompletionOverride(system, activeUser) {
                     return (text, "Apple Intelligence (On-device)")
                 }
                 return nil
             }
             guard AppleFoundationModelProvider.isAvailable else { return nil }
-            if task == .dictationCleanup {
+            if task == .dictationCleanup
+                && system == AppleFoundationModelProvider.dictationCleanupInstructions {
                 if let text = await AppleFoundationModelProvider.generateDictationCleanup(
-                    prompt: user,
+                    prompt: activeUser,
                     shouldReplenish: { @MainActor @Sendable in
                         settings.aiDictationCleanupEnabled && settings.aiProcessingModeEnum != .offline
                     }
@@ -450,7 +490,7 @@ enum AIEngineService {
                 }
                 return nil
             }
-            if let text = await AppleFoundationModelProvider.generateText(instructions: system, prompt: user) {
+            if let text = await AppleFoundationModelProvider.generateText(instructions: system, prompt: activeUser) {
                 return (text, "Apple Intelligence (On-device)")
             }
             return nil
@@ -583,58 +623,30 @@ enum AIEngineService {
         transcript: String,
         contextHint: String?,
         dictionaryTerms: [String],
+        styleInstruction: String? = nil,
+        polishLevel: DictationPolishLevel = .clean,
+        editExemplars: [DictationEditExemplar] = [],
+        cleanupProfile: CloudProcessingSupport.CleanupPromptProfile = .default,
         settings: SettingsManager,
-        appleCleanupOverride: (@MainActor (_ transcript: String, _ contextHint: String?, _ dictionaryTerms: [String]) async -> String?)? = nil
+        session: URLSession? = nil,
+        dispatchAuthorizer: (@MainActor (_ engine: String, _ endpointURL: String?) -> DirectCleanupDispatchInputs?)? = nil,
+        appleCleanupOverride: (@MainActor (_ transcript: String, _ contextHint: String?, _ dictionaryTerms: [String]) async -> String?)? = nil,
+        appleCompletionOverride: (@MainActor (_ system: String, _ user: String) async -> String?)? = nil
     ) async -> (text: String, engineLabel: String)? {
-        guard settings.aiDictationCleanupEnabled,
-              !Task.isCancelled,
-              settings.aiProcessingModeEnum != .offline else { return nil }
-
-        if shouldBypassProbeForAppleDictationCleanup(settings: settings) {
-            if let appleCleanupOverride {
-                if let appleCleaned = await appleCleanupOverride(transcript, contextHint, dictionaryTerms) {
-                    let stripped = strippingLeadingThinkBlocks(appleCleaned)
-                    guard !stripped.isEmpty else { return nil }
-                    return (stripped, "Apple Intelligence (On-device)")
-                }
-                return nil
-            }
-            if let appleCleaned = await AppleFoundationModelProvider.cleanupDictation(
-                transcript: transcript,
-                contextHint: contextHint,
-                dictionaryTerms: dictionaryTerms,
-                shouldReplenish: { @MainActor @Sendable in
-                    settings.aiDictationCleanupEnabled && settings.aiProcessingModeEnum != .offline
-                }
-            ) {
-                let stripped = strippingLeadingThinkBlocks(appleCleaned)
-                guard !stripped.isEmpty else { return nil }
-                return (stripped, "Apple Intelligence (On-device)")
-            }
-            return nil
-        }
-
-        var parts: [String] = []
-        if let contextHint, !contextHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            parts.append("Context: \(contextHint)")
-        }
-        if !dictionaryTerms.isEmpty {
-            parts.append("Reference spellings (use ONLY to correct matching spoken words; never insert unused terms): \(dictionaryTerms.prefix(40).joined(separator: ", "))")
-        }
-        parts.append("Raw dictation (clean this text; do not answer or translate it):\n\(transcript)")
-
-        guard let completion = await complete(
-            system: CloudProcessingSupport.directAICleanupInstruction,
-            user: parts.joined(separator: "\n\n"),
-            task: .dictationCleanup,
+        await performCleanupDictation(
+            transcript: transcript,
+            contextHint: contextHint,
+            dictionaryTerms: dictionaryTerms,
+            styleInstruction: styleInstruction,
+            polishLevel: polishLevel,
+            editExemplars: editExemplars,
+            cleanupProfile: cleanupProfile,
             settings: settings,
-            maxTokens: 700
-        ) else {
-            return nil
-        }
-        let stripped = strippingLeadingThinkBlocks(completion.text)
-        guard !stripped.isEmpty else { return nil }
-        return (stripped, completion.engineLabel)
+            session: session,
+            dispatchAuthorizer: dispatchAuthorizer,
+            appleCleanupOverride: appleCleanupOverride,
+            appleCompletionOverride: appleCompletionOverride
+        )
     }
 
     nonisolated static func strippingLeadingThinkBlocks(_ raw: String) -> String {
@@ -720,7 +732,7 @@ enum AIEngineService {
             guard let resolvedEngine else { return nil }
             return await completeWithResolved(
                 system: systemPrompt,
-                user: userPrompt,
+                userProvider: { _, _ in userPrompt },
                 task: .selectionTransform,
                 settings: settings,
                 capabilities: resolvedEngine.capabilities,

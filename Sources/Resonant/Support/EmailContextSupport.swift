@@ -11,7 +11,7 @@ struct EmailFocusedFieldContext: Equatable {
 }
 
 enum EmailContextSupport {
-    private static let appContextPattern = #"\b(?:mail|gmail|outlook|superhuman|spark|airmail|fastmail|hey|proton\s*mail|tuta(?:nota)?|yahoo\s+mail|icloud\s+mail|zoho\s+mail|aol\s+mail|gmx|thunderbird|canary\s+mail|mailmate|postbox|em\s*client|missive|mimestream|polymail|shortwave)\b"#
+    private static let appContextPattern = #"\b(?:mail|gmail|outlook|olk|superhuman|spark|airmail|fastmail|hey|proton\s*mail|tuta(?:nota)?|yahoo\s+mail|icloud\s+mail|zoho\s+mail|aol\s+mail|gmx|thunderbird|canary\s+mail|mailmate|postbox|em\s*client|missive|mimestream|polymail|shortwave|mailspring|mailbird|smartemail)\b"#
     // Browser tab titles are split on spaced separators (" - ", " | ", " — ",
     // " – ", " · ", " :: ") and trailing browser/status suffixes are stripped
     // before checking the last page segment, so search/wiki/video titles like
@@ -73,7 +73,7 @@ enum EmailContextSupport {
     private static let browserTitleSuffixPattern = #"^(?:google\s+chrome(?:\s+(?:beta|dev|canary))?|chrome(?:\s+(?:beta|dev|canary))?|chromium|brave(?:\s+browser)?(?:\s+(?:beta|nightly))?|safari(?:\s+technology\s+preview)?|(?:mozilla\s+)?firefox(?:\s+(?:developer\s+edition|nightly))?|microsoft\s+edge(?:\s+(?:beta|dev|canary))?|arc|dia|orion|opera(?:\s+(?:gx|beta|developer))?|vivaldi|duckduckgo|zen(?:\s+browser)?|comet|airc|sigmaos|wavebox|librewolf|mullvad\s+browser|waterfox|sidekick|shift|tor\s+browser)$"#
     // Dedicated webmail app hosts only (exclude marketing/pricing/help hosts
     // like proton.me/mail, www.hey.com/pricing, help.hey.com, www.shortwave.com).
-    private static let exactWebmailHosts: Set<String> = [
+    static let exactWebmailHosts: Set<String> = [
         "mail.google.com",
         "outlook.office.com",
         "outlook.office365.com",
@@ -151,6 +151,20 @@ enum EmailContextSupport {
         return matchesWebmailWindowTitle(windowTitle)
     }
 
+    static func isVerifiedWebmailURL(_ browserURL: String?) -> Bool {
+        guard let rawURL = browserURL?.trimmedNilIfEmpty,
+              !hasNonWebScheme(rawURL),
+              let url = parsedWebURL(rawURL),
+              let host = normalizedHost(from: url) else {
+            return false
+        }
+        let path = url.path.lowercased()
+        if isWebmailURL(host: host, path: path) {
+            return true
+        }
+        return isCustomWebmailHost(host) && isWebmailAppPath(path)
+    }
+
     static func isWebmailAccountWindowTitle(_ windowTitle: String?) -> Bool {
         windowTitle?.matchesPattern(webmailAccountTitlePattern) == true
     }
@@ -205,7 +219,7 @@ enum EmailContextSupport {
         return false
     }
 
-    private static func isBrowserApp(appName: String?, bundleId: String?) -> Bool {
+    static func isBrowserApp(appName: String?, bundleId: String?) -> Bool {
         if let bundle = bundleId?.trimmedNilIfEmpty?.lowercased() {
             if BrowserCatalog.isBrowser(bundle) {
                 return true
@@ -248,11 +262,18 @@ enum EmailContextSupport {
     }
 
     private static func normalizedHost(from url: URL) -> String? {
-        guard let rawHost = url.host?.trimmedNilIfEmpty?.lowercased() else {
+        guard var host = url.host?.trimmedNilIfEmpty?.lowercased() else {
             return nil
         }
-        let trimmed = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        return trimmed.isEmpty ? nil : trimmed
+        if host.hasSuffix(".") {
+            host.removeLast()
+        }
+        guard !host.isEmpty,
+              !host.hasPrefix("."),
+              !host.hasSuffix("."),
+              !host.contains("..")
+        else { return nil }
+        return host
     }
 
     private static func isWebmailURL(host: String, path: String) -> Bool {

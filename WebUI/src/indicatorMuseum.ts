@@ -115,11 +115,15 @@ const WING_ANCHORS: Record<string, Wing> = {
   "recording-indicator": "meetings",
 };
 
+/** The Glass Circle is a shape of the Bottom Pill, not an exhibit of its own. */
+const GLASS_CIRCLE_ANCHORS = new Set(["glassCircle", "glass-circle", "dictation-glassCircle"]);
+
 /** `#glassOrb`, `#meeting-notch`, `#dictation-notch`, `#screenEdge`… → the exhibit. */
 export function resolveMuseumAnchor(anchor: string | null | undefined): { wing: Wing; exhibit: string | null } | null {
   const a = anchor?.trim();
   if (!a) return null;
   if (WING_ANCHORS[a]) return { wing: WING_ANCHORS[a], exhibit: null };
+  if (GLASS_CIRCLE_ANCHORS.has(a)) return { wing: "dictation", exhibit: "bottomPill" };
   const prefixed = /^(dictation|meeting|meetings)-(.+)$/.exec(a);
   if (prefixed) {
     const wing: Wing = prefixed[1] === "dictation" ? "dictation" : "meetings";
@@ -300,8 +304,9 @@ export function meetingPlacard(id: MeetingIndicatorStyle, hasNotch: boolean): Pl
   }
 }
 
-/** While only the Glass pill is offered, each wing has one exhibit and these describe it. */
-export function glassOnlyPlacard(wing: Wing): Placard {
+/** While only the Glass pill is offered, each wing has one exhibit and these describe it,
+ *  in the shape it's in: the pill, or the floating Glass Circle. */
+export function glassOnlyPlacard(wing: Wing, opts?: { glassCircle?: boolean }): Placard {
   // On Windows a call has its own tab at the side; the pill is for dictation only.
   if (wing === "meetings" && isWindowsPlatform()) {
     return {
@@ -313,6 +318,26 @@ export function glassOnlyPlacard(wing: Wing): Placard {
       mic: "Pick another in the meeting controls.",
       note: "Hidden from screen sharing.",
     };
+  }
+  if (opts?.glassCircle) {
+    return wing === "dictation"
+      ? {
+          name: "Glass Circle",
+          line: `The Glass Pill, shrunk to a floating ${isWindowsPlatform() ? "60 px" : "34 pt"} circle you can drag anywhere on screen. Live words, models, and mics expand out of it.`,
+          size: isWindowsPlatform() ? "60×60 px, 66×66 px while recording" : "34×34 pt",
+          where: "Floating, wherever you leave it",
+          bestFor: "Minimal footprint without losing hover controls",
+          mic: "Point at the circle for the mic or model, or click to go hands-free.",
+        }
+      : {
+          name: "Glass Circle",
+          line: "The same floating circle for a call: a recording dot, a pulse for both voices, and Pause, Notes, and Stop when you point at it.",
+          size: "34×34 pt",
+          where: "Floating, wherever you leave it",
+          bestFor: "One minimal circle for both calls and dictation",
+          mic: "Point at the circle to switch mics, or pause and open notes.",
+          note: "Hidden from screen sharing.",
+        };
   }
   return wing === "dictation"
     ? {

@@ -436,6 +436,23 @@ impl CaptureSampleBuffer {
         let level = (rms * 4.5).clamp(0.0, 1.0);
         Some((slice, level))
     }
+
+    /// Reads newly captured 16 kHz mono samples starting at `read_offset` without blocking.
+    /// Returns `None` if the capture mutex is currently held or no new samples have arrived.
+    pub fn try_read_from_offset(&self, read_offset: &mut usize) -> Option<Vec<f32>> {
+        let buf = self.0.samples_16k.try_lock().ok()?;
+        if *read_offset >= buf.len() {
+            return None;
+        }
+        let slice = buf[*read_offset..].to_vec();
+        *read_offset = buf.len();
+        Some(slice)
+    }
+
+    /// Reads the latest perceptual mic level without blocking.
+    pub fn try_current_level(&self) -> f64 {
+        self.0.level.try_lock().ok().map(|l| l.level).unwrap_or(0.0)
+    }
 }
 
 /// Active WASAPI microphone capture handle.
@@ -536,6 +553,25 @@ impl AudioCaptureSession {
 
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub fn new_for_test(samples_16k: Vec<f32>, device_id: &str, device_name: &str) -> Self {
+        let shared = Arc::new(CaptureSharedState {
+            samples_16k: Mutex::new(samples_16k),
+            level: Mutex::new(CaptureLevelSnapshot::default()),
+            peak_db: Mutex::new(-30.0),
+            device_info: Mutex::new((device_id.to_string(), device_name.to_string())),
+            last_error: Mutex::new(None),
+        });
+        Self {
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            running: Arc::new(AtomicBool::new(true)),
+            shared,
+            save_wav_path: None,
+            started_at: Instant::now(),
+            worker: None,
+        }
     }
 
     pub fn current_level(&self) -> CaptureLevelSnapshot {
@@ -789,27 +825,13 @@ fn run_wasapi_capture_loop(
     let started_at = Instant::now();
     let mut last_level_push = Instant::now() - level_interval;
 
-    while !stop_flag.load(Ordering::SeqCst) {
-        if let Some(max_secs) = max_duration_secs {
-            if started_at.elapsed().as_secs_f64() >= max_secs {
-                break;
-            }
-        }
-
-        if let Some(ref handle) = event_handle {
-            // Short timeout ensures responsive stop even if the device stops firing events.
-            let _ = handle.wait_for_event(40);
-        } else {
-            thread::sleep(Duration::from_millis(10));
-        }
-
+    let mut drain_packets = |level_window: &mut Vec<f32>| -> Result<()> {
         // Drain all queued packets from WASAPI.
         loop {
             let next_frames = match capture_client.get_next_packet_size() {
                 Ok(Some(n)) => n,
                 Ok(None) => 0,
                 Err(err) => {
-                    let _ = audio_client.stop_stream();
                     return Err(anyhow!("WASAPI capture device lost: {err}"));
                 }
             };
@@ -819,7 +841,6 @@ fn run_wasapi_capture_loop(
 
             raw_deque.clear();
             if let Err(err) = capture_client.read_from_device_to_deque(&mut raw_deque) {
-                let _ = audio_client.stop_stream();
                 return Err(anyhow!("WASAPI read_from_device failed: {err}"));
             }
 
@@ -852,6 +873,27 @@ fn run_wasapi_capture_loop(
                 }
             }
         }
+        Ok(())
+    };
+
+    while !stop_flag.load(Ordering::SeqCst) {
+        if let Some(max_secs) = max_duration_secs {
+            if started_at.elapsed().as_secs_f64() >= max_secs {
+                break;
+            }
+        }
+
+        if let Some(ref handle) = event_handle {
+            // Short timeout ensures responsive stop even if the device stops firing events.
+            let _ = handle.wait_for_event(40);
+        } else {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        if let Err(err) = drain_packets(&mut level_window) {
+            let _ = audio_client.stop_stream();
+            return Err(err);
+        }
 
         if last_level_push.elapsed() >= level_interval {
             let (rms, db) = compute_rms_and_db(&level_window);
@@ -876,6 +918,12 @@ fn run_wasapi_capture_loop(
             }
             last_level_push = Instant::now();
         }
+    }
+
+    // Drain any buffered WASAPI packets once more before stopping so short early-released captures keep audio.
+    if let Err(err) = drain_packets(&mut level_window) {
+        let _ = audio_client.stop_stream();
+        return Err(err);
     }
 
     let _ = audio_client.stop_stream();
@@ -957,5 +1005,29 @@ mod tests {
         for (a, b) in original.iter().zip(loaded.iter()) {
             assert!((a - b).abs() < 0.001, "mismatch {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn try_read_from_offset_reads_incrementally_and_skips_when_locked() {
+        let sess = AudioCaptureSession::new_for_test(vec![0.1, 0.2, 0.3], "mic-1", "Mic");
+        let handle = sess.sample_buffer_handle();
+        let mut offset = 0;
+
+        let first = handle.try_read_from_offset(&mut offset).unwrap();
+        assert_eq!(first, vec![0.1, 0.2, 0.3]);
+        assert_eq!(offset, 3);
+        assert!(handle.try_read_from_offset(&mut offset).is_none());
+
+        {
+            let mut guard = sess.shared.samples_16k.lock().unwrap();
+            guard.extend_from_slice(&[0.4, 0.5]);
+            assert!(handle.try_read_from_offset(&mut offset).is_none());
+            assert_eq!(offset, 3);
+        }
+
+        let second = handle.try_read_from_offset(&mut offset).unwrap();
+        assert_eq!(second, vec![0.4, 0.5]);
+        assert_eq!(offset, 5);
+        assert!(handle.try_read_from_offset(&mut offset).is_none());
     }
 }

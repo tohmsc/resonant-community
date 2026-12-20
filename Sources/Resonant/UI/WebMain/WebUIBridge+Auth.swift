@@ -51,7 +51,10 @@ extension WebUIBridge {
         case "auth.state":
             return ["signedIn": auth.isLoggedIn]
         case "auth.openAccount":
-            NSWorkspace.shared.open(AppRuntime.appEnvironment.authBaseURL().appending(path: "account"))
+            guard let authBase = AppRuntime.appEnvironment.configuredAuthBaseURL() else {
+                throw BridgeError(errorDescription: "Hosted authentication service is not configured.")
+            }
+            NSWorkspace.shared.open(authBase.appending(path: "account"))
             return OK(ok: true)
         case "auth.close":
             appState.authWindowController.dismiss()

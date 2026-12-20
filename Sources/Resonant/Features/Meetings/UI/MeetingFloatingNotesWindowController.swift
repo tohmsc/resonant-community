@@ -722,6 +722,8 @@ final class MeetingFloatingNotesWindowController: NSObject, NSWindowDelegate {
     @ObservationIgnored private var panel: FloatingMeetingNotesPanel?
     @ObservationIgnored private var savedFrame: CGRect?
     @ObservationIgnored private var animationGeneration: UInt64 = 0
+    @ObservationIgnored private var framePersistTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingSavedFrame: CGRect?
 
     override init() {
         self.savedFrame = MeetingFloatingNotesWindowPolicy.decodeFrame(
@@ -780,7 +782,7 @@ final class MeetingFloatingNotesWindowController: NSObject, NSWindowDelegate {
             isWindowKey = false
             return
         }
-        persistSavedFrame(panel.frame)
+        persistSavedFrame(panel.frame, immediate: true)
         isVisible = false
 
         guard animated, panel.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
@@ -818,7 +820,7 @@ final class MeetingFloatingNotesWindowController: NSObject, NSWindowDelegate {
             isWindowKey = false
             return
         }
-        persistSavedFrame(panel.frame)
+        persistSavedFrame(panel.frame, immediate: true)
         isVisible = false
         isWindowKey = false
 
@@ -857,11 +859,11 @@ final class MeetingFloatingNotesWindowController: NSObject, NSWindowDelegate {
     func windowDidResize(_ notification: Notification) {
         if let panel, isVisible {
             persistSavedFrame(panel.frame)
-            panel.invalidateShadow()
         }
     }
 
     func windowWillClose(_ notification: Notification) {
+        flushSavedFrame()
         isVisible = false
         isWindowKey = false
     }
@@ -883,8 +885,27 @@ final class MeetingFloatingNotesWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func persistSavedFrame(_ frame: CGRect) {
+    private func persistSavedFrame(_ frame: CGRect, immediate: Bool = false) {
         savedFrame = frame
+        if immediate {
+            pendingSavedFrame = frame
+            flushSavedFrame()
+            return
+        }
+        pendingSavedFrame = frame
+        framePersistTask?.cancel()
+        framePersistTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self else { return }
+            self.flushSavedFrame()
+        }
+    }
+
+    private func flushSavedFrame() {
+        framePersistTask?.cancel()
+        framePersistTask = nil
+        guard let frame = pendingSavedFrame else { return }
+        pendingSavedFrame = nil
         UserDefaults.standard.set(
             MeetingFloatingNotesWindowPolicy.encodeFrame(frame),
             forKey: MeetingFloatingNotesWindowPolicy.savedFrameDefaultsKey
@@ -1455,8 +1476,15 @@ private struct FloatingNotesEditableTitleView: NSViewRepresentable {
 /// NSScrollView hosting a stationary `CAGradientLayer` mask so scrolled notes soften
 /// 8pt under the pinned title and fade from 36pt down to clear at 12pt over the flag.
 private final class FloatingNotesFadeScrollView: NSScrollView {
+    private struct MaskCacheKey: Equatable {
+        let size: CGSize
+        let isFlipped: Bool
+        let hasTopFade: Bool
+    }
+
     private let maskGradientLayer = CAGradientLayer()
     private var boundsObserver: NSObjectProtocol?
+    private var lastMaskKey: MaskCacheKey?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -1470,7 +1498,7 @@ private final class FloatingNotesFadeScrollView: NSScrollView {
             object: contentView,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 self?.updateMaskGradient()
             }
         }
@@ -1504,15 +1532,24 @@ private final class FloatingNotesFadeScrollView: NSScrollView {
         }
         let rect = bounds
         guard rect.height > 44, rect.width > 0 else {
+            let key = MaskCacheKey(size: rect.size, isFlipped: false, hasTopFade: false)
+            guard key != lastMaskKey else { return }
+            lastMaskKey = key
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             maskGradientLayer.frame = rect
             maskGradientLayer.colors = [NSColor.white.cgColor, NSColor.white.cgColor]
             maskGradientLayer.locations = [0, 1]
+            CATransaction.commit()
             return
         }
 
         let isFlippedLayer = layer?.isGeometryFlipped ?? true
         let scrollOffset = contentView.bounds.origin.y
         let topFadeHeight: CGFloat = scrollOffset > 0.5 ? 8.0 : 0.0
+        let key = MaskCacheKey(size: rect.size, isFlipped: isFlippedLayer, hasTopFade: topFadeHeight > 0)
+        guard key != lastMaskKey else { return }
+        lastMaskKey = key
         let bottomClearHeight: CGFloat = 12.0
         let bottomOpaqueDistance: CGFloat = 36.0
 
@@ -1584,6 +1621,11 @@ private final class FloatingNotesInnerTextView: NSTextView, NSLayoutManagerDeleg
     var onBulletStateChanged: (() -> Void)?
 
     private var isRestylingBullets = false
+    private var pendingRestyleRange: NSRange?
+    private var cachedMetricsKey: (font: NSFont, primary: NSColor)?
+    private var cachedSpaceWidth: CGFloat = 0
+    private var cachedBulletWidth: CGFloat = 0
+    private var cachedParagraphStyles: [CGFloat: NSParagraphStyle] = [:]
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -1594,7 +1636,12 @@ private final class FloatingNotesInnerTextView: NSTextView, NSLayoutManagerDeleg
 
     override func didChangeText() {
         super.didChangeText()
-        restyleAllParagraphs()
+        if let pending = pendingRestyleRange {
+            pendingRestyleRange = nil
+            restyleParagraphs(intersecting: pending)
+        } else {
+            restyleAllParagraphs()
+        }
         needsDisplay = true
         onBulletStateChanged?()
     }
@@ -1617,14 +1664,23 @@ private final class FloatingNotesInnerTextView: NSTextView, NSLayoutManagerDeleg
     }
 
     private func bodyParagraphStyle(headIndent: CGFloat) -> NSParagraphStyle {
+        if let cached = cachedParagraphStyles[headIndent] {
+            return cached
+        }
         let style = NSMutableParagraphStyle()
         style.lineSpacing = 2
         style.firstLineHeadIndent = 0
         style.headIndent = headIndent
+        cachedParagraphStyles[headIndent] = style
         return style
     }
 
     func restyleAllParagraphs() {
+        pendingRestyleRange = nil
+        restyleParagraphs(intersecting: nil)
+    }
+
+    private func restyleParagraphs(intersecting targetRange: NSRange?) {
         guard !isRestylingBullets, let storage = textStorage else { return }
         isRestylingBullets = true
         undoManager?.disableUndoRegistration()
@@ -1638,10 +1694,19 @@ private final class FloatingNotesInnerTextView: NSTextView, NSLayoutManagerDeleg
         let fullLength = nsText.length
         guard fullLength > 0 else { return }
 
+        let targetLineRange: NSRange
+        if let targetRange {
+            let loc = min(max(0, targetRange.location), fullLength)
+            let len = min(max(0, targetRange.length), fullLength - loc)
+            targetLineRange = nsText.lineRange(for: NSRange(location: loc, length: len))
+        } else {
+            targetLineRange = NSRange(location: 0, length: fullLength)
+        }
+        guard targetLineRange.length > 0 else { return }
+
         let savedSelection = selectedRanges
 
         storage.beginEditing()
-        let fullRange = NSRange(location: 0, length: fullLength)
         storage.setAttributes(
             [
                 .font: bodyFont,
@@ -1649,15 +1714,22 @@ private final class FloatingNotesInnerTextView: NSTextView, NSLayoutManagerDeleg
                 .paragraphStyle: bodyParagraphStyle(headIndent: 0),
                 .kern: 0 as NSNumber,
             ],
-            range: fullRange
+            range: targetLineRange
         )
 
-        let spaceWidth = (" " as NSString).size(withAttributes: [.font: bodyFont]).width
-        let bulletMeasureString = resolvedBulletGlyph() != 0 ? "•" : "-"
-        let bulletWidth = (bulletMeasureString as NSString).size(withAttributes: [.font: bodyFont]).width
+        if cachedMetricsKey?.font != bodyFont || cachedMetricsKey?.primary != primaryNSColor {
+            cachedMetricsKey = (bodyFont, primaryNSColor)
+            cachedSpaceWidth = (" " as NSString).size(withAttributes: [.font: bodyFont]).width
+            let bulletMeasureString = resolvedBulletGlyph() != 0 ? "•" : "-"
+            cachedBulletWidth = (bulletMeasureString as NSString).size(withAttributes: [.font: bodyFont]).width
+        }
+        let spaceWidth = cachedSpaceWidth
+        let bulletWidth = cachedBulletWidth
 
-        let lines = FloatingNotesBulletEditor.lineContentRanges(in: nsText)
-        for line in lines {
+        let scopedSlice = nsText.substring(with: targetLineRange) as NSString
+        let lines = FloatingNotesBulletEditor.lineContentRanges(in: scopedSlice)
+        for localLine in lines {
+            let line = NSRange(location: targetLineRange.location + localLine.location, length: localLine.length)
             guard let bullet = FloatingNotesBulletEditor.parseBulletLine(in: nsText, lineRange: line) else {
                 continue
             }
@@ -1766,8 +1838,15 @@ private final class FloatingNotesInnerTextView: NSTextView, NSLayoutManagerDeleg
         changeInLength delta: Int
     ) {
         guard !isRestylingBullets, editedMask.contains(.editedCharacters) else { return }
+        if let existing = pendingRestyleRange {
+            pendingRestyleRange = NSUnionRange(existing, editedRange)
+        } else {
+            pendingRestyleRange = editedRange
+        }
         DispatchQueue.main.async { [weak self] in
-            self?.restyleAllParagraphs()
+            guard let self, let pending = self.pendingRestyleRange else { return }
+            self.pendingRestyleRange = nil
+            self.restyleParagraphs(intersecting: pending)
         }
     }
 

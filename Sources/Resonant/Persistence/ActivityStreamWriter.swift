@@ -508,13 +508,16 @@ final class ActivityStreamWriter {
         let target = dayBucket(for: timestamp).ambient
         guard let jsonData = try? encoder.encode(event) else { return }
         // Recorded so workspace sync doesn't re-import our own line.
+        // Skip per-event fsync on high-frequency ambient switches; kernel writeback +
+        // size/inode checks handle normal durability without stalling APFS.
         _ = await Self.appendLine(
             jsonData,
             to: target.url,
             precomputedPath: target.path,
             precomputedCacheKey: target.cacheKey,
             eventID: event.id,
-            ledger: ambientWriteLedger
+            ledger: ambientWriteLedger,
+            requiresFsync: false
         )
     }
 
@@ -1203,7 +1206,8 @@ final class ActivityStreamWriter {
         filePath: String,
         line: Data,
         eventID: String?,
-        ledger: AmbientStreamWriteLedger?
+        ledger: AmbientStreamWriteLedger?,
+        requiresFsync: Bool
     ) -> (outcome: WarmAppendOutcome, keepFD: Bool) {
         dedupAccessSequence &+= 1
         cached.lastAccess = dedupAccessSequence
@@ -1225,7 +1229,7 @@ final class ActivityStreamWriter {
         }
 
         guard writeAllFD(fd, data: line),
-              fsyncFD(fd),
+              !requiresFsync || fsyncFD(fd),
               case .found(let postFP) = fstatFD(fd),
               postFP.sameFileIdentity(as: preFP),
               postFP.nlink > 0,
@@ -1352,7 +1356,8 @@ final class ActivityStreamWriter {
         precomputedPath: String? = nil,
         precomputedCacheKey: String? = nil,
         eventID: String? = nil,
-        ledger: AmbientStreamWriteLedger? = nil
+        ledger: AmbientStreamWriteLedger? = nil,
+        requiresFsync: Bool = true
     ) -> Bool {
         appendLock.lock()
         defer { appendLock.unlock() }
@@ -1401,7 +1406,8 @@ final class ActivityStreamWriter {
                     filePath: filePath,
                     line: line,
                     eventID: eventID,
-                    ledger: ledger
+                    ledger: ledger,
+                    requiresFsync: requiresFsync
                 )
                 keepFD = warm.keepFD
                 switch warm.outcome {
@@ -1478,7 +1484,8 @@ final class ActivityStreamWriter {
                     filePath: filePath,
                     line: line,
                     eventID: eventID,
-                    ledger: ledger
+                    ledger: ledger,
+                    requiresFsync: requiresFsync
                 )
                 switch warm.outcome {
                 case .succeeded:
@@ -1648,7 +1655,7 @@ final class ActivityStreamWriter {
                 }
 
                 guard writeAllFD(fd, data: line),
-                      fsyncFD(fd),
+                      !requiresFsync || fsyncFD(fd),
                       case .found(let postFP) = fstatFD(fd),
                       postFP.sameFileIdentity(as: preFP),
                       postFP.size == preFP.size + off_t(line.count) else {
@@ -1693,7 +1700,8 @@ final class ActivityStreamWriter {
         precomputedPath: String? = nil,
         precomputedCacheKey: String? = nil,
         eventID: String? = nil,
-        ledger: AmbientStreamWriteLedger? = nil
+        ledger: AmbientStreamWriteLedger? = nil,
+        requiresFsync: Bool = true
     ) async -> Bool {
         await Task.detached(priority: .userInitiated) {
             appendLineOffMain(
@@ -1702,7 +1710,8 @@ final class ActivityStreamWriter {
                 precomputedPath: precomputedPath,
                 precomputedCacheKey: precomputedCacheKey,
                 eventID: eventID,
-                ledger: ledger
+                ledger: ledger,
+                requiresFsync: requiresFsync
             )
         }.value
     }
@@ -1719,7 +1728,7 @@ final class ActivityStreamWriter {
         ledger: AmbientStreamWriteLedger
     ) {
         let fm = FileManager.default
-        let iso8601Formatter = makeISO8601Formatter()
+        let iso8601Formatter = Self.iso8601Formatter
         let dateFormatter = makeDayFormatter()
         let existingFiles = (try? fm.contentsOfDirectory(
             at: ambientDirectory,
@@ -2012,8 +2021,7 @@ final class ActivityStreamWriter {
     }
 
     private nonisolated static func formatTimestampStatic(_ iso: String) -> String {
-        let iso8601Formatter = makeISO8601Formatter()
-        guard let date = iso8601Formatter.date(from: iso) else {
+        guard let date = Self.iso8601Formatter.date(from: iso) else {
             return String(iso.prefix(5))
         }
         return makeTimeFormatter().string(from: date)

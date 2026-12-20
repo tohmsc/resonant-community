@@ -9,7 +9,7 @@ import { BotLogo, botPng } from "./BrandLogos";
 import { MCPRemoteSection } from "./MCPRemoteSection";
 import "../screens.css";
 import "./mcp-extra.css";
-import { thisDevice } from "../platform";
+import { byPlatform, thisDevice } from "../platform";
 
 const KNOWN_CLIENTS = ["Claude Code", "Claude Desktop", "Codex", "Cursor", "Windsurf"];
 
@@ -353,17 +353,17 @@ export function MCPSetupContent({ active = true, title }: { active?: boolean; ti
   );
 }
 
-/**
- * Rex (superlogical.com/rex) is a terminal that runs agents in its panes; it has no
- * MCP settings of its own. Resonant reaches it through the agent in the pane, so the
- * setup is that agent's own command, at user scope so it works in every folder.
- */
+/** Rex (superlogical.com/rex) is a terminal that runs agents in its panes and has no MCP settings of
+ *  its own, so the setup is the pane agent's own command, at user scope so it works in every folder. */
 type RexAgent = "claude" | "codex";
+/** Windows serves MCP from the app's own exe, and npm's PowerShell shims swallow a bare `--`. */
+export function rexCommand(agent: RexAgent, scriptPath: string | null): string {
+  const path = scriptPath?.includes(" ") ? `"${scriptPath}"` : scriptPath;
+  return path ? `${agent === "claude" ? "claude mcp add -s user" : "codex mcp add"} resonant ${byPlatform(`-- ${path}`, `"--" ${path} --mcp`)}` : "";
+}
 function RexHow({ scriptPath, copiedKey, copy }: { scriptPath: string | null; copiedKey: string | null; copy: (key: string, text: string) => void }) {
   const [agent, setAgent] = useState<RexAgent>("claude");
-  const path = scriptPath ? (scriptPath.includes(" ") ? `"${scriptPath}"` : scriptPath) : null;
-  const cmd = !path ? "" : agent === "claude" ? `claude mcp add -s user resonant -- ${path}` : `codex mcp add resonant -- ${path}`;
-  const key = `rex:${agent}`;
+  const [cmd, key] = [rexCommand(agent, scriptPath), `rex:${agent}`];
   return (
     <>
       <p>Agents in Rex use their own setup. Run this once in any Rex pane.</p>

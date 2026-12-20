@@ -123,6 +123,123 @@ final class CrashRegressionTests: XCTestCase {
         XCTAssertEqual(units(28), .cpuAndNeuralEngine)
     }
 
+    @available(macOS 15, *)
+    func testQwen3ComputeUnitsFallbackChainStaysOffGPUOnMacOS27() {
+        let macOS26 = OperatingSystemVersion(majorVersion: 26, minorVersion: 3, patchVersion: 1)
+        let macOS27 = OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 1)
+
+        XCTAssertEqual(
+            Qwen3AsrModels.computeUnitsFallbackChain(startingWith: .cpuAndNeuralEngine, operatingSystemVersion: macOS27),
+            [.cpuAndNeuralEngine, .cpuOnly]
+        )
+        XCTAssertEqual(
+            Qwen3AsrModels.computeUnitsFallbackChain(startingWith: .all, operatingSystemVersion: macOS27),
+            [.cpuAndNeuralEngine, .cpuOnly]
+        )
+        XCTAssertEqual(
+            Qwen3AsrModels.computeUnitsFallbackChain(startingWith: .cpuAndGPU, operatingSystemVersion: macOS27),
+            [.cpuAndNeuralEngine, .cpuOnly]
+        )
+        XCTAssertEqual(
+            Qwen3AsrModels.computeUnitsFallbackChain(startingWith: .all, operatingSystemVersion: macOS26),
+            [.all, .cpuOnly]
+        )
+        XCTAssertEqual(
+            Qwen3AsrModels.computeUnitsFallbackChain(startingWith: .cpuOnly, operatingSystemVersion: macOS27),
+            [.cpuOnly]
+        )
+    }
+
+    @available(macOS 15, *)
+    func testQwen3FallsBackToCPUOnlyWhenANEPlanFailsWithErrorMinus14() async throws {
+        var attemptedUnits: [MLComputeUnits] = []
+        let planError = NSError(
+            domain: "com.apple.CoreML",
+            code: 0,
+            userInfo: [
+                NSLocalizedDescriptionKey:
+                    "Failed to build the model execution plan using a model architecture file qwen3_asr_decoder_stateful.mlmodelc/model.mil with error code: -14."
+            ]
+        )
+
+        let loaded = try await Qwen3AsrModels.loadWithComputeUnitsFallback(
+            named: "qwen3_asr_decoder_stateful",
+            primaryComputeUnits: .cpuAndNeuralEngine
+        ) { config in
+            attemptedUnits.append(config.computeUnits)
+            if config.computeUnits == .cpuAndNeuralEngine {
+                throw planError
+            }
+            return "cpu-fallback-ok"
+        }
+
+        XCTAssertEqual(loaded, "cpu-fallback-ok")
+        XCTAssertEqual(attemptedUnits, [.cpuAndNeuralEngine, .cpuOnly])
+    }
+
+    @available(macOS 15, *)
+    func testQwen3DoesNotRetryOnCancellationError() async {
+        var attemptedUnits: [MLComputeUnits] = []
+
+        do {
+            let _: String = try await Qwen3AsrModels.loadWithComputeUnitsFallback(
+                named: "qwen3_asr_decoder_stateful",
+                primaryComputeUnits: .cpuAndNeuralEngine
+            ) { config in
+                attemptedUnits.append(config.computeUnits)
+                throw CancellationError()
+            }
+            XCTFail("Expected CancellationError to propagate")
+        } catch is CancellationError {
+            XCTAssertEqual(attemptedUnits, [.cpuAndNeuralEngine])
+        } catch {
+            XCTFail("Expected CancellationError, got \(error)")
+        }
+    }
+
+    @available(macOS 15, *)
+    func testQwen3RejectsResultWhenTaskCancelledDuringLoad() async {
+        let task = Task<String, Error> {
+            try await Qwen3AsrModels.loadWithComputeUnitsFallback(
+                named: "qwen3_asr_decoder_stateful",
+                primaryComputeUnits: .cpuAndNeuralEngine
+            ) { _ in
+                withUnsafeCurrentTask { $0?.cancel() }
+                return "ignored-cancellation-result"
+            }
+        }
+
+        do {
+            _ = try await task.value
+            XCTFail("Expected CancellationError when task is cancelled during loader")
+        } catch is CancellationError {
+            // Expected
+        } catch {
+            XCTFail("Expected CancellationError, got \(error)")
+        }
+    }
+
+    @available(macOS 15, *)
+    func testQwen3ThrowsFinalErrorWhenBothPrimaryAndCPUFallbackFail() async {
+        var attemptedUnits: [MLComputeUnits] = []
+        let primaryError = NSError(domain: "com.apple.CoreML", code: -14)
+        let cpuError = NSError(domain: "com.apple.CoreML", code: -1)
+
+        do {
+            let _: String = try await Qwen3AsrModels.loadWithComputeUnitsFallback(
+                named: "qwen3_asr_decoder_stateful",
+                primaryComputeUnits: .cpuAndNeuralEngine
+            ) { config in
+                attemptedUnits.append(config.computeUnits)
+                throw config.computeUnits == .cpuAndNeuralEngine ? primaryError : cpuError
+            }
+            XCTFail("Expected load error to propagate")
+        } catch let error as NSError {
+            XCTAssertEqual(attemptedUnits, [.cpuAndNeuralEngine, .cpuOnly])
+            XCTAssertEqual(error.code, -1)
+        }
+    }
+
     func testCoreAudioMeetingAudioSignalSourceLifecycleStressDoesNotDeadlockOrCrash() {
         for _ in 0..<10 {
             let source = CoreAudioMeetingAudioSignalSource()

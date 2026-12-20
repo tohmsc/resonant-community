@@ -126,6 +126,232 @@ final class DictationStreamingTests: XCTestCase {
         XCTAssertEqual(nextResult?.text, "Complete transcript")
         XCTAssertEqual(controller.lastOutcome, "reused_stream")
     }
+
+    func testFinishWakesEventDrivenWaiterImmediatelyOnSeal() async throws {
+        let decoder = RecordingStreamDecoder()
+        let buffer = DictationStreamingAudioBuffer()
+        let controller = DictationStreamingController()
+        let audio = (0..<24_000).map { Float($0 % 100) / 200 }
+        controller.begin(buffer: buffer, transcriber: StreamingTestTranscriber(decoder: decoder), language: "en")
+        buffer.append(Array(audio.prefix(16_000)), uptime: 1)
+        await decoder.waitForAppend()
+
+        let start = ContinuousClock.now
+        let result = await controller.finish(canonicalSamples: audio)
+        let elapsedMs = Double(start.duration(to: .now).components.attoseconds) / 1e15
+            + Double(start.duration(to: .now).components.seconds) * 1_000.0
+        XCTAssertEqual(result?.text, "Complete transcript")
+        XCTAssertEqual(controller.lastOutcome, "reused_stream")
+        XCTAssertLessThan(elapsedMs, 15.0)
+    }
+
+    func testWaitForReadableOrEndCancelledDoesNotHangOrDoubleResume() async throws {
+        let buffer = DictationStreamingAudioBuffer()
+        buffer.begin()
+        let task = Task {
+            await buffer.waitForReadableOrEnd(keepingTail: 8_000)
+        }
+        try await Task.sleep(for: .milliseconds(2))
+        task.cancel()
+        await task.value
+        buffer.seal()
+    }
+
+    func testNonFiniteOrOutOfRangeCanonicalSamplesRejectSpeculativeReuse() async {
+        for badSample in [Float.nan, Float.infinity, -Float.infinity, 2.5] {
+            let decoder = RecordingStreamDecoder()
+            let buffer = DictationStreamingAudioBuffer()
+            let controller = DictationStreamingController()
+            var audio = [Float](repeating: 0.1, count: 24_000)
+            controller.begin(buffer: buffer, transcriber: StreamingTestTranscriber(decoder: decoder), language: "en")
+            buffer.append(Array(audio.prefix(16_000)), uptime: 1)
+            await decoder.waitForAppend()
+            audio[20_000] = badSample
+            let result = await controller.finish(canonicalSamples: audio)
+            XCTAssertNil(result)
+            XCTAssertEqual(controller.lastOutcome, "fallback_audio_mismatch")
+        }
+    }
+
+    func testCancelDuringBlockedAppendWaitsForRetirementBeforeFinishReturnsNil() async throws {
+        let lease = ExclusiveLeaseTracker()
+        let decoder = RecordingStreamDecoder(blockAppend: true, exclusiveLease: lease)
+        let buffer = DictationStreamingAudioBuffer()
+        let controller = DictationStreamingController()
+        let audio = [Float](repeating: 0.1, count: 24_000)
+
+        controller.begin(buffer: buffer, transcriber: StreamingTestTranscriber(decoder: decoder), language: "en")
+        buffer.append(Array(audio.prefix(16_000)), uptime: 1)
+        await decoder.waitForAppend()
+        let busyBeforeCancel = await lease.isLocked
+        XCTAssertTrue(busyBeforeCancel)
+
+        // Language switch cancels streaming while append holds the exclusive decoder lease.
+        _ = controller.cancel()
+        XCTAssertFalse(controller.isActive)
+
+        let finishTask = Task { @MainActor in
+            await controller.finish(canonicalSamples: audio)
+        }
+        try await Task.sleep(for: .milliseconds(10))
+        let busyWhileWaiting = await lease.isLocked
+        XCTAssertTrue(busyWhileWaiting)
+
+        await decoder.unblock()
+        let finished = await finishTask.value
+        XCTAssertNil(finished)
+        let busyAfterFinish = await lease.isLocked
+        XCTAssertFalse(busyAfterFinish, "finish() must await retirement completion before batch decode reacquires the decoder")
+    }
+
+    func testStreamFailureClearsIsActiveAndNotifiesOnUnavailable() async {
+        let decoder = FailingStreamDecoder()
+        let buffer = DictationStreamingAudioBuffer()
+        let controller = DictationStreamingController()
+        let unavailableCalled = expectation(description: "onUnavailable fired")
+        controller.onUnavailable = {
+            unavailableCalled.fulfill()
+        }
+
+        controller.begin(
+            buffer: buffer,
+            transcriber: FailingStreamingTranscriber(decoder: decoder),
+            language: "en"
+        )
+        XCTAssertTrue(controller.isActive)
+        buffer.append([Float](repeating: 0.1, count: 16_000), uptime: 1)
+        await fulfillment(of: [unavailableCalled], timeout: 2.0)
+
+        XCTAssertFalse(controller.isActive)
+        XCTAssertEqual(controller.lastOutcome, "fallback_stream_error")
+    }
+
+    func testPreviewTranscriptWithInitialConfirmedPreservesPrefixOnResetWindow() {
+        var transcript = DictationPreviewTranscript(initialConfirmed: "Earlier words")
+        let tokens = [
+            TranscriptTokenTiming(token: "after", startTime: 0.1, endTime: 0.4),
+            TranscriptTokenTiming(token: " switch", startTime: 0.5, endTime: 0.8),
+        ]
+        XCTAssertEqual(transcript.update(tokens: tokens, windowStart: 0.0), "Earlier words after switch")
+    }
+
+    func testLivePreviewControllerPreservesDisplayedPrefixWhenStartingWithInitialConfirmed() async {
+        let controller = DictationLivePreviewController(
+            interval: .milliseconds(10),
+            initialInterval: .milliseconds(5),
+            minimumSamples: 100,
+            shouldRun: { true }
+        )
+        let buffer = DictationPreviewBuffer(capacity: 1_000)
+        var emitted: [String] = []
+        let firstPreviewReceived = expectation(description: "first preview emitted")
+        controller.onPreviewText = { text in
+            emitted.append(text)
+            if !text.isEmpty {
+                firstPreviewReceived.fulfill()
+            }
+        }
+
+        controller.begin(
+            buffer: buffer,
+            decode: { _ in
+                [
+                    TranscriptTokenTiming(token: "fresh", startTime: 0.05, endTime: 0.2),
+                    TranscriptTokenTiming(token: " audio", startTime: 0.25, endTime: 0.4),
+                ]
+            },
+            initialConfirmed: "Earlier words"
+        )
+        buffer.append([Float](repeating: 0.1, count: 200))
+        await fulfillment(of: [firstPreviewReceived], timeout: 2.0)
+
+        XCTAssertFalse(emitted.contains(""), "Handoff start must not clear existing displayed preview text")
+        XCTAssertEqual(emitted.last, "Earlier words fresh audio")
+        await controller.unload()
+    }
+
+    func testControllerFinishForwardsTrailingSamplesDirectlyToFinishRemainingSamples() async throws {
+        let decoder = DirectFinishStreamDecoder()
+        let transcriber = DirectFinishStreamingTranscriber(decoder: decoder)
+        let buffer = DictationStreamingAudioBuffer()
+        let controller = DictationStreamingController()
+
+        let prefix = [Float](repeating: 0.25, count: 24_000)
+        let tail = [Float](repeating: 0.5, count: 2_500)
+        controller.begin(buffer: buffer, transcriber: transcriber, language: "en")
+        buffer.append(prefix, uptime: 1)
+        await decoder.waitForAppend()
+
+        var fullRecording = prefix
+        fullRecording.append(contentsOf: tail)
+        let result = await controller.finish(canonicalSamples: fullRecording)
+        XCTAssertEqual(result?.text, "Direct tail complete")
+
+        let appended = await decoder.appendedCounts
+        let appendedSum = appended.reduce(0, +)
+        let rawRemaining = await decoder.finishedRemainingCount
+        let finishedRemaining = try XCTUnwrap(rawRemaining)
+        XCTAssertGreaterThan(appendedSum, 0)
+        XCTAssertEqual(appendedSum + finishedRemaining, fullRecording.count)
+        XCTAssertGreaterThanOrEqual(finishedRemaining, 8_000 + tail.count)
+        XCTAssertEqual(controller.lastOutcome, "reused_stream")
+    }
+}
+
+private actor DirectFinishStreamDecoder: DictationStreamingDecoder {
+    private(set) var appendedCounts: [Int] = []
+    private(set) var finishedRemainingCount: Int?
+    private var appendWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func waitForAppend() async {
+        if !appendedCounts.isEmpty { return }
+        await withCheckedContinuation { appendWaiters.append($0) }
+    }
+
+    func append(_ samples: [Float]) async throws -> String {
+        appendedCounts.append(samples.count)
+        appendWaiters.forEach { $0.resume() }
+        appendWaiters.removeAll()
+        return "Partial"
+    }
+
+    func finish() async throws -> DetailedTranscription {
+        .init(text: "Chunked fallback", tokenTimings: [])
+    }
+
+    func finish(remainingSamples: [Float]) async throws -> DetailedTranscription {
+        finishedRemainingCount = remainingSamples.count
+        return .init(text: "Direct tail complete", tokenTimings: [])
+    }
+
+    func cancel() async {}
+}
+
+private final class DirectFinishStreamingTranscriber: StreamingDictationTranscriber, Sendable {
+    let decoder: DirectFinishStreamDecoder
+    init(decoder: DirectFinishStreamDecoder) { self.decoder = decoder }
+    let id = "test-direct-finish-stream"
+    let displayName = "Test"
+    let description = "Test"
+    let isLoaded = true
+    let isDownloaded = true
+    let requiresDownload = false
+    let downloadSizeBytes: Int64 = 0
+    let modelURL: URL? = nil
+    let supportedLanguageCodes: Set<String> = ["en"]
+    let supportsAutoLanguageDetection = false
+    func download(onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws {}
+    func load() async throws {}
+    func unload() {}
+    func makeDictationStream(language: String?) async throws -> any DictationStreamingDecoder { decoder }
+    func transcribe(audioURL: URL, language: String?) async throws -> String { "Batch" }
+    func transcribe(audioSamples: [Float], language: String?) async throws -> String { "Batch" }
+}
+
+private actor ExclusiveLeaseTracker {
+    private(set) var isLocked = false
+    func acquire() { isLocked = true }
+    func release() { isLocked = false }
 }
 
 private actor RecordingStreamDecoder: DictationStreamingDecoder {
@@ -138,18 +364,22 @@ private actor RecordingStreamDecoder: DictationStreamingDecoder {
     private var finishStarted = false
     private let blockAppend: Bool
     private let blockFinish: Bool
-    init(blockAppend: Bool = false, blockFinish: Bool = false) {
+    private let exclusiveLease: ExclusiveLeaseTracker?
+    init(blockAppend: Bool = false, blockFinish: Bool = false, exclusiveLease: ExclusiveLeaseTracker? = nil) {
         self.blockAppend = blockAppend
         self.blockFinish = blockFinish
+        self.exclusiveLease = exclusiveLease
     }
     func waitForAppend() async {
         if !samples.isEmpty { return }
         await withCheckedContinuation { started.append($0) }
     }
     func append(_ samples: [Float]) async throws -> String {
+        await exclusiveLease?.acquire()
         self.samples += samples
         started.forEach { $0.resume() }; started = []
         if blockAppend { await withCheckedContinuation { blocked = $0 } }
+        await exclusiveLease?.release()
         return "Partial"
     }
     func unblock() { blocked?.resume(); blocked = nil }
@@ -165,6 +395,38 @@ private actor RecordingStreamDecoder: DictationStreamingDecoder {
         return .init(text: "Complete transcript", tokenTimings: [])
     }
     func cancel() async { cancelled = true }
+}
+
+private actor FailingStreamDecoder: DictationStreamingDecoder {
+    enum TestFailure: Error { case boom }
+    func append(_ samples: [Float]) async throws -> String {
+        throw TestFailure.boom
+    }
+    func finish() async throws -> DetailedTranscription {
+        throw TestFailure.boom
+    }
+    func cancel() async {}
+}
+
+private final class FailingStreamingTranscriber: StreamingDictationTranscriber, Sendable {
+    let decoder: FailingStreamDecoder
+    init(decoder: FailingStreamDecoder) { self.decoder = decoder }
+    let id = "test-failing-stream"
+    let displayName = "Test"
+    let description = "Test"
+    let isLoaded = true
+    let isDownloaded = true
+    let requiresDownload = false
+    let downloadSizeBytes: Int64 = 0
+    let modelURL: URL? = nil
+    let supportedLanguageCodes: Set<String> = ["en"]
+    let supportsAutoLanguageDetection = false
+    func download(onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws {}
+    func load() async throws {}
+    func unload() {}
+    func makeDictationStream(language: String?) async throws -> any DictationStreamingDecoder { decoder }
+    func transcribe(audioURL: URL, language: String?) async throws -> String { "Batch" }
+    func transcribe(audioSamples: [Float], language: String?) async throws -> String { "Batch" }
 }
 
 private final class StreamingTestTranscriber: StreamingDictationTranscriber, @unchecked Sendable {

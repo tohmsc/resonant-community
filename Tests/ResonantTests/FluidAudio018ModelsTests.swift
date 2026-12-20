@@ -1,5 +1,6 @@
 import AVFoundation
 import FluidAudio
+import os
 import XCTest
 @testable import Resonant
 
@@ -173,5 +174,325 @@ final class FluidAudio018ModelsTests: XCTestCase {
 
         let player = try AVAudioPlayer(data: wav)
         XCTAssertGreaterThan(player.duration, 0)
+    }
+
+    // MARK: - Pause-Committed Streaming Support
+
+    @MainActor
+    func testFluidAudioAdaptersAdvertiseSpeculativeStreamingAndPrerollEligibility() {
+        for variant in [FluidAudioAdapter.Variant.parakeetV3, .parakeetUltra] {
+            let adapter = FluidAudioAdapter(variant: variant)
+            XCTAssertTrue(adapter.supportsSpeculativeStreaming)
+            XCTAssertFalse(AppState.shouldPrepareSpeculativeStreamingCapture(for: adapter, isReady: false))
+            XCTAssertTrue(AppState.shouldPrepareSpeculativeStreamingCapture(for: adapter, isReady: true))
+        }
+        let bark = FluidAudioAdapter(variant: .bark3Clean)
+        XCTAssertFalse(bark.supportsSpeculativeStreaming)
+        XCTAssertFalse(AppState.shouldPrepareSpeculativeStreamingCapture(for: bark, isReady: true))
+        XCTAssertThrowsError(try bark.makeFluidAudioStream(language: "en", emitRollingPreview: false))
+    }
+
+    func testPauseCommittedDecoderMergesTimingsAndVocabularyBoostAuditsLosslessly() async throws {
+        let audit1 = VocabularyBoostAudit(decisions: [
+            VocabularyBoostAudit.Decision(
+                outcome: .applied,
+                term: "Anthropic",
+                originalText: "antropic",
+                guarded: false,
+                source: .manual,
+                originalWasRealWord: false,
+                originalScore: -3.2,
+                replacementScore: -0.4,
+                similarity: 0.9
+            )
+        ])
+        let audit2 = VocabularyBoostAudit(decisions: [
+            VocabularyBoostAudit.Decision(
+                outcome: .vetoed,
+                term: "Codex",
+                originalText: "model",
+                guarded: true,
+                source: .screen,
+                originalWasRealWord: true,
+                originalScore: -1.1,
+                replacementScore: -1.0,
+                similarity: 0.2
+            )
+        ])
+
+        let chunkIndex = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let decoder = PauseCommittedStreamingDecoder(
+            emitRollingPreview: false,
+            decodeSegment: { req in
+                let idx = chunkIndex.withLock { value -> Int in
+                    let cur = value
+                    value += 1
+                    return cur
+                }
+                if idx == 0 {
+                    return PauseCommittedStreamingDecoder.DecodeResult(
+                        text: "Hello Anthropic.",
+                        detectedLanguage: "en",
+                        tokenTimings: [
+                            TranscriptTokenTiming(token: "Hello", startTime: 0.2, endTime: 0.6),
+                            TranscriptTokenTiming(token: " Anthropic.", startTime: 0.7, endTime: 1.4),
+                        ],
+                        boostAudit: audit1
+                    )
+                }
+                XCTAssertEqual(req.phase, .tail)
+                return PauseCommittedStreamingDecoder.DecodeResult(
+                    text: "Check the model.",
+                    detectedLanguage: "en",
+                    tokenTimings: [
+                        TranscriptTokenTiming(token: "Check", startTime: 0.1, endTime: 0.4),
+                        TranscriptTokenTiming(token: " model.", startTime: 0.5, endTime: 0.9),
+                    ],
+                    boostAudit: audit2
+                )
+            },
+            isMeetingBusy: { false }
+        )
+
+        _ = try await decoder.append(Self.makeVoicedSpeech(seconds: 4.5))
+        _ = try await decoder.append(Self.makeSilence(seconds: 1.0))
+        let snap = await decoder.metricsSnapshot()
+        XCTAssertEqual(snap.committedChunks, 1)
+
+        let finished = try await decoder.finish(remainingSamples: Self.makeVoicedSpeech(seconds: 2.0))
+        XCTAssertEqual(finished.text, "Hello Anthropic. Check the model.")
+        XCTAssertEqual(finished.tokenTimings.map(\.token), ["Hello", " Anthropic.", " Check", " model."])
+        XCTAssertGreaterThan(finished.tokenTimings[2].startTime, finished.tokenTimings[1].endTime)
+        XCTAssertEqual(finished.boostAudit?.decisions.count, 2)
+        XCTAssertEqual(finished.boostAudit?.appliedTerms, ["Anthropic"])
+        XCTAssertEqual(finished.boostAudit?.vetoedTerms, ["Codex"])
+    }
+
+    func testPauseCommittedDecoderRejectsEmptyVoicedSegmentBusyCapAndKeepsRollingPreview() async throws {
+        // 1. Empty voiced segment must reject so batch recovery runs.
+        let emptyDecoder = PauseCommittedStreamingDecoder(
+            emitRollingPreview: false,
+            decodeSegment: { _ in
+                PauseCommittedStreamingDecoder.DecodeResult(text: "   ", detectedLanguage: "en", tokenTimings: [])
+            },
+            isMeetingBusy: { false }
+        )
+        _ = try await emptyDecoder.append(Self.makeVoicedSpeech(seconds: 4.5))
+        do {
+            _ = try await emptyDecoder.append(Self.makeSilence(seconds: 1.0))
+            XCTFail("Expected emptyVoicedSegment")
+        } catch let error as PauseCommittedStreamingRejection {
+            XCTAssertEqual(error, .emptyVoicedSegment)
+        }
+
+        // 2. Meeting busy at >=28s hard limit rejects and clears pending audio.
+        let busyDecoder = PauseCommittedStreamingDecoder(
+            emitRollingPreview: false,
+            decodeSegment: { _ in
+                XCTFail("Busy decoder should not run ASR")
+                return PauseCommittedStreamingDecoder.DecodeResult(text: "", detectedLanguage: nil, tokenTimings: [])
+            },
+            isMeetingBusy: { true }
+        )
+        _ = try await busyDecoder.append(Self.makeVoicedSpeech(seconds: 10.0))
+        do {
+            _ = try await busyDecoder.append(Self.makeVoicedSpeech(seconds: 19.0))
+            XCTFail("Expected pendingLimitExceededWhileBusy")
+        } catch let error as PauseCommittedStreamingRejection {
+            XCTAssertEqual(error, .pendingLimitExceededWhileBusy)
+        }
+        let busySnap = await busyDecoder.metricsSnapshot()
+        XCTAssertEqual(busySnap.pendingSamples, 0)
+
+        // 3. Rolling preview keeps earlier words beyond 6s and resets on commit.
+        let nowLock = OSAllocatedUnfairLock<TimeInterval>(initialState: 100.0)
+        let previewIdx = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let previewDecoder = PauseCommittedStreamingDecoder(
+            emitRollingPreview: true,
+            decodeSegment: { req in
+                if req.phase != .preview {
+                    return PauseCommittedStreamingDecoder.DecodeResult(
+                        text: "One two three four",
+                        detectedLanguage: "en",
+                        tokenTimings: [TranscriptTokenTiming(token: "One", startTime: 0.1, endTime: 0.3)]
+                    )
+                }
+                let step = previewIdx.withLock { cur -> Int in let v = cur; cur += 1; return v }
+                if step == 0 {
+                    return PauseCommittedStreamingDecoder.DecodeResult(
+                        text: "One two",
+                        detectedLanguage: "en",
+                        tokenTimings: [
+                            TranscriptTokenTiming(token: "One", startTime: 0.2, endTime: 0.5),
+                            TranscriptTokenTiming(token: " two", startTime: 0.6, endTime: 0.9),
+                        ]
+                    )
+                }
+                return PauseCommittedStreamingDecoder.DecodeResult(
+                    text: "three four",
+                    detectedLanguage: "en",
+                    tokenTimings: [
+                        TranscriptTokenTiming(token: "three", startTime: 2.0, endTime: 2.3),
+                        TranscriptTokenTiming(token: " four", startTime: 3.0, endTime: 3.3),
+                    ]
+                )
+            },
+            isMeetingBusy: { false },
+            isLivePreviewSystemAllowed: { true },
+            uptimeProvider: { nowLock.withLock { $0 } }
+        )
+        _ = try await previewDecoder.append(Self.makeVoicedSpeech(seconds: 0.5))
+        nowLock.withLock { $0 = 101.5 }
+        let p1 = try await previewDecoder.append(Self.makeVoicedSpeech(seconds: 2.0))
+        XCTAssertEqual(p1, "One two")
+        nowLock.withLock { $0 = 105.0 }
+        let p2 = try await previewDecoder.append(Self.makeVoicedSpeech(seconds: 5.5))
+        XCTAssertTrue(p2.hasPrefix("One two "))
+        XCTAssertTrue(p2.contains("three four"))
+    }
+
+    func testPauseCommittedSilentPreviewPreservesStreamAndDisplayedText() async throws {
+        XCTAssertNil(try FluidAudioAdapter.preparePreviewInput(Self.makeSilence(seconds: 2.0)))
+        XCTAssertNil(try FluidAudioAdapter.preparePreviewInput([]))
+        XCTAssertNotNil(try FluidAudioAdapter.preparePreviewInput(Self.makeVoicedSpeech(seconds: 2.0)))
+
+        let nowLock = OSAllocatedUnfairLock<TimeInterval>(initialState: 200.0)
+        let previewPhaseCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let decoder = PauseCommittedStreamingDecoder(
+            policy: PauseCommittedStreamingPolicy(firstCommitMinSamples: 10 * 16_000),
+            emitRollingPreview: true,
+            decodeSegment: { req in
+                if req.phase == .preview {
+                    let count = previewPhaseCount.withLock { c -> Int in let cur = c; c += 1; return cur }
+                    if count == 0 {
+                        return PauseCommittedStreamingDecoder.DecodeResult(
+                            text: "Keep visible",
+                            detectedLanguage: "en",
+                            tokenTimings: [
+                                TranscriptTokenTiming(token: "Keep", startTime: 0.2, endTime: 0.6),
+                                TranscriptTokenTiming(token: " visible", startTime: 0.7, endTime: 1.2),
+                            ]
+                        )
+                    }
+                    // Exercise FluidAudioAdapter's preview preparation on digital silence.
+                    guard (try FluidAudioAdapter.preparePreviewInput(req.samples)) != nil else {
+                        return PauseCommittedStreamingDecoder.DecodeResult(
+                            text: "",
+                            detectedLanguage: nil,
+                            tokenTimings: []
+                        )
+                    }
+                }
+                return PauseCommittedStreamingDecoder.DecodeResult(
+                    text: "Keep visible and finish cleanly.",
+                    detectedLanguage: "en",
+                    tokenTimings: [
+                        TranscriptTokenTiming(token: "Keep", startTime: 0.2, endTime: 0.6),
+                        TranscriptTokenTiming(token: " visible", startTime: 0.7, endTime: 1.2),
+                    ]
+                )
+            },
+            isMeetingBusy: { false },
+            isLivePreviewSystemAllowed: { true },
+            uptimeProvider: { nowLock.withLock { $0 } }
+        )
+
+        _ = try await decoder.append(Self.makeVoicedSpeech(seconds: 0.5))
+        nowLock.withLock { $0 = 201.5 }
+        let first = try await decoder.append(Self.makeVoicedSpeech(seconds: 2.0))
+        XCTAssertEqual(first, "Keep visible")
+
+        // Next rolling window contains digital silence; stream must stay valid and keep displayed text.
+        nowLock.withLock { $0 = 206.0 }
+        let afterSilence = try await decoder.append(Self.makeSilence(seconds: 6.5))
+        XCTAssertEqual(afterSilence, "Keep visible")
+
+        let snap = await decoder.metricsSnapshot()
+        XCTAssertEqual(snap.rollingPreviewEmissions, 1)
+
+        let finished = try await decoder.finish()
+        XCTAssertEqual(finished.text, "Keep visible and finish cleanly.")
+    }
+
+    func testPauseCommittedStreamingVocabularyReplacementAcrossCommittedPrefixAndTail() async throws {
+        let audit1 = VocabularyBoostAudit(decisions: [
+            VocabularyBoostAudit.Decision(
+                outcome: .applied,
+                term: "Rotato",
+                originalText: "rotato-like",
+                guarded: false,
+                source: .manual,
+                originalWasRealWord: false,
+                originalScore: -5.4,
+                replacementScore: 4.1,
+                similarity: 0.75
+            ),
+        ])
+        let audit2 = VocabularyBoostAudit(decisions: [
+            VocabularyBoostAudit.Decision(
+                outcome: .applied,
+                term: "Tice",
+                originalText: "ties",
+                guarded: false,
+                source: .manual,
+                originalWasRealWord: true,
+                originalScore: -3.2,
+                replacementScore: 4.8,
+                similarity: 0.75
+            ),
+        ])
+
+        let chunkIdx = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let decoder = PauseCommittedStreamingDecoder(
+            emitRollingPreview: false,
+            decodeSegment: { req in
+                let idx = chunkIdx.withLock { v -> Int in let cur = v; v += 1; return cur }
+                if idx == 0 {
+                    XCTAssertEqual(req.phase, .commitPrefix)
+                    return PauseCommittedStreamingDecoder.DecodeResult(
+                        text: "Use some Rotato elements",
+                        detectedLanguage: "en",
+                        tokenTimings: [
+                            TranscriptTokenTiming(token: "Use", startTime: 0.1, endTime: 0.3),
+                            TranscriptTokenTiming(token: " some", startTime: 0.35, endTime: 0.55),
+                            TranscriptTokenTiming(token: " Rotato", startTime: 0.6, endTime: 1.0),
+                            TranscriptTokenTiming(token: " elements", startTime: 1.05, endTime: 1.5),
+                        ],
+                        boostAudit: audit1
+                    )
+                }
+                XCTAssertEqual(req.phase, .tail)
+                return PauseCommittedStreamingDecoder.DecodeResult(
+                    text: "follow Tice notes.",
+                    detectedLanguage: "en",
+                    tokenTimings: [
+                        TranscriptTokenTiming(token: "follow", startTime: 0.1, endTime: 0.4),
+                        TranscriptTokenTiming(token: " Tice", startTime: 0.45, endTime: 0.75),
+                        TranscriptTokenTiming(token: " notes.", startTime: 0.8, endTime: 1.2),
+                    ],
+                    boostAudit: audit2
+                )
+            },
+            isMeetingBusy: { false }
+        )
+
+        _ = try await decoder.append(Self.makeVoicedSpeech(seconds: 4.5))
+        _ = try await decoder.append(Self.makeSilence(seconds: 1.0))
+        let snap = await decoder.metricsSnapshot()
+        XCTAssertEqual(snap.committedChunks, 1)
+
+        let finished = try await decoder.finish(remainingSamples: Self.makeVoicedSpeech(seconds: 2.0))
+        XCTAssertTrue(finished.text.contains("Rotato") && finished.text.contains("Tice"), "Missing replaced terms in \(finished.text)")
+        XCTAssertEqual(finished.boostAudit?.appliedTerms, ["Rotato", "Tice"])
+        XCTAssertEqual(finished.boostAudit?.decisions.count, 2)
+    }
+
+    private static func makeVoicedSpeech(seconds: Double) -> [Float] {
+        let count = Int(seconds * 16_000)
+        return (0..<count).map { Float(sin(2 * Double.pi * 220 * Double($0) / 16_000)) * 0.2 }
+    }
+
+    private static func makeSilence(seconds: Double) -> [Float] {
+        [Float](repeating: 0, count: Int(seconds * 16_000))
     }
 }

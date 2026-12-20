@@ -38,6 +38,10 @@ struct MeetingCalendarHint: Sendable, Equatable {
         self.searchableText = searchableText
     }
 
+    var occurrenceKey: String {
+        "\(id)#\(Int(startDate.timeIntervalSince1970))"
+    }
+
     func captureContext(origin: MeetingRecordingOrigin, titleOverride: String? = nil) -> MeetingCaptureContext {
         MeetingCaptureContext(
             calendarEventID: id,
@@ -90,6 +94,11 @@ struct MeetingCalendarEvent: Identifiable, Sendable, Equatable {
 
     var durationMinutes: Int {
         Int(endDate.timeIntervalSince(startDate) / 60)
+    }
+
+    /// Matches both legacy series-wide IDs and per-occurrence `occurrenceKey` entries.
+    func isHidden(in hiddenIDs: Set<String>) -> Bool {
+        hiddenIDs.contains(id) || hiddenIDs.contains(occurrenceKey)
     }
 
     var hint: MeetingCalendarHint {
@@ -299,6 +308,10 @@ final class EventKitMeetingCalendarHintSource: MeetingCalendarHintSource {
     )
     private var cachedCurrentUserEmails: Set<String> = []
     private var lastCurrentUserEmailFetch: Date?
+    private var cachedActiveHints: (referenceNow: Date, fetchedAt: ContinuousClock.Instant, hints: [MeetingCalendarHint])?
+    private var activeHintsGeneration: UInt64 = 0
+    nonisolated(unsafe) private var storeChangedObserver: NSObjectProtocol?
+    private nonisolated static let activeHintsCacheTTL: Duration = .seconds(30)
     private nonisolated static let diagnosticsLog = Logger(
         subsystem: "com.resonance.resonant",
         category: "meeting.calendar"
@@ -333,15 +346,51 @@ final class EventKitMeetingCalendarHintSource: MeetingCalendarHintSource {
                 return granted
             }
         )
+        storeChangedObserver = NotificationCenter.default.addObserver(
+            forName: .EKEventStoreChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.cachedActiveHints = nil
+                self?.activeHintsGeneration &+= 1
+            }
+        }
+    }
+
+    deinit {
+        if let storeChangedObserver {
+            NotificationCenter.default.removeObserver(storeChangedObserver)
+            self.storeChangedObserver = nil
+        }
     }
 
     func requestAuthorizationIfNeeded(userInitiated: Bool = false) async -> Bool {
-        await authorization.requestIfNeeded(userInitiated: userInitiated)
+        let granted = await authorization.requestIfNeeded(userInitiated: userInitiated)
+        if granted {
+            cachedActiveHints = nil
+            activeHintsGeneration &+= 1
+        }
+        return granted
     }
 
     func activeMeetingHints(now: Date = Date()) async -> [MeetingCalendarHint] {
-        guard authorizationStatus == .authorized else { return [] }
-        return await Self.fetchActiveMeetingHintsOffMain(now: now, using: serializedEventStore)
+        guard authorizationStatus == .authorized else {
+            cachedActiveHints = nil
+            return []
+        }
+        let clockNow = ContinuousClock.now
+        if let cached = cachedActiveHints,
+           abs(now.timeIntervalSince(cached.referenceNow)) < 30,
+           clockNow - cached.fetchedAt < Self.activeHintsCacheTTL {
+            return cached.hints
+        }
+        let generation = activeHintsGeneration
+        let hints = await Self.fetchActiveMeetingHintsOffMain(now: now, using: serializedEventStore)
+        if generation == activeHintsGeneration, authorizationStatus == .authorized {
+            cachedActiveHints = (now, ContinuousClock.now, hints)
+        }
+        return hints
     }
 
     func calendarEvents(from startDate: Date, to endDate: Date) async -> [MeetingCalendarEvent] {

@@ -1,9 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { call, onPush, type LearnedVoiceprintDTO, type VoiceMergeOverviewDTO, type VoiceProfileStatus } from "../../bridge";
+import { call, onPush, type LearnedVoiceprintDTO, type VoiceMergeOverviewDTO, type VoiceMergeSuggestionDTO, type VoiceProfileStatus } from "../../bridge";
 import { IdentityNoticeBanner, AliasPills } from "../../components/PersonIdentity";
 import { PersonFace } from "../../components/PersonFace";
-import { PersonMergeCard } from "../../components/PersonMergeCard";
-import { formatSpeech, personAliasIdentities, plural, subscribeIdentityChanges } from "../../personIdentity";
+import { cardNoticeMatches, MergeCardList, visibleMergeSuggestions } from "../../components/PersonMergeCard";
+import {
+  clearIdentityNotice,
+  currentSuggestionResolutionGen,
+  formatSpeech,
+  personAliasIdentities,
+  plural,
+  reconcileResolvedSuggestions,
+  subscribeIdentityChanges,
+  useIdentityNotice,
+  useResolvedSuggestionIds,
+} from "../../personIdentity";
 import { errorText } from "./useFullSettings";
 
 function LearnedProfileRow({ vp }: { vp: LearnedVoiceprintDTO }) {
@@ -21,7 +31,7 @@ function LearnedProfileRow({ vp }: { vp: LearnedVoiceprintDTO }) {
           <span className="pmc-name">{vp.displayName}</span>
           {vp.email && <span className="vm-vp-e">{vp.email}</span>}
         </div>
-        <AliasPills primaryKey={vp.personKey} name={vp.displayName} aliases={aliases} label="" />
+        <AliasPills primaryKey={vp.personKey} name={vp.displayName} aliases={aliases} label="" surface="settings" />
       </div>
       <div className="vm-vp-meta">
         <span>{plural(vp.sampleCount, "sample")}</span>
@@ -29,6 +39,30 @@ function LearnedProfileRow({ vp }: { vp: LearnedVoiceprintDTO }) {
         <span>{plural(vp.meetingCount, "meeting")}</span>
       </div>
     </li>
+  );
+}
+
+/** Suggestion cards under their heading. After the last one is answered the
+ *  heading goes, and its card stays to show the result until that closes. */
+function DuplicateProfiles({ suggestions }: { suggestions: VoiceMergeSuggestionDTO[] }) {
+  const notice = useIdentityNotice();
+  const resolved = useResolvedSuggestionIds();
+  const cardNotice = cardNoticeMatches(notice, { surface: "settings" }) ? notice : null;
+  const visible = visibleMergeSuggestions(suggestions, resolved, cardNotice);
+  const solo = visible.every((sg) => sg.id === cardNotice?.suggestionId);
+  if (visible.length === 0 && !cardNotice) return null;
+  return (
+    <div className={"vm-block" + (solo ? " solo" : "")} data-phase={cardNotice?.phase} id="sec-possible-duplicate-profiles">
+      {!solo && (
+        <div className="vm-h">
+          <b>Possible duplicate profiles</b>
+          <small>These look like one person under different names or emails. Merge them so meetings and voice samples stay together.</small>
+        </div>
+      )}
+      <div className="vm-cards">
+        <MergeCardList suggestions={visible} notice={cardNotice} surface="settings" />
+      </div>
+    </div>
   );
 }
 
@@ -47,9 +81,11 @@ export function VoiceMergeSettings({ voice }: { voice: VoiceProfileStatus | null
 
   const load = useCallback(() => {
     const mine = ++seq.current;
+    const sugGen = currentSuggestionResolutionGen();
     call("voice.mergeSuggestions").then(
       (next) => {
         if (mine !== seq.current) return;
+        reconcileResolvedSuggestions(next.suggestions.map((sg) => sg.id), sugGen, "settings");
         setOverview(next);
         setError(null);
       },
@@ -65,6 +101,7 @@ export function VoiceMergeSettings({ voice }: { voice: VoiceProfileStatus | null
     load();
   }, [load, voiceKey]);
   useEffect(() => subscribeIdentityChanges(() => load()), [load]);
+  useEffect(() => () => clearIdentityNotice({ surface: "settings" }), []);
   useEffect(
     () =>
       onPush((e) => {
@@ -80,7 +117,7 @@ export function VoiceMergeSettings({ voice }: { voice: VoiceProfileStatus | null
 
   return (
     <>
-      <IdentityNoticeBanner className="vm-notice" />
+      <IdentityNoticeBanner className="vm-notice" surface="settings" />
       {error && (
         <div className="vm-block">
           <p className="pmc-err" role="alert">
@@ -89,17 +126,7 @@ export function VoiceMergeSettings({ voice }: { voice: VoiceProfileStatus | null
           </p>
         </div>
       )}
-      {suggestions.length > 0 && (
-        <div className="vm-block" id="sec-possible-duplicate-profiles">
-          <div className="vm-h">
-            <b>Possible duplicate profiles</b>
-            <small>These look like one person under different names or emails. Merge them so meetings and voice samples stay together.</small>
-          </div>
-          <div className="vm-cards">
-            {suggestions.map((sg) => <PersonMergeCard key={sg.id} suggestion={sg} />)}
-          </div>
-        </div>
-      )}
+      <DuplicateProfiles suggestions={suggestions} />
       {overview && (
         <div className="vm-block">
           <div className="vm-h">

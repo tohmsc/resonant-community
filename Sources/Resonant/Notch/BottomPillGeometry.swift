@@ -12,6 +12,11 @@ enum BottomPillGeometry {
     static let menuScreenInset: CGFloat = 8
     static let defaultPositionTolerance: CGFloat = 0.001
 
+    struct DragScreenBounds: Equatable, Sendable {
+        let frame: CGRect
+        let visibleFrame: CGRect
+    }
+
     struct ResolvedPlacement: Equatable, Sendable {
         let panelOrigin: CGPoint
         let pillRect: CGRect
@@ -95,6 +100,75 @@ enum BottomPillGeometry {
         return CGPoint(
             x: round(min(max(pillOrigin.x, travel.minX), travel.maxX)),
             y: round(min(max(pillOrigin.y, travel.minY), travel.maxY))
+        )
+    }
+
+    /// Clamps `origin` for an indicator of `size` to `screen.visibleFrame`
+    /// inset by `edgeInset`, leaving edges that border another display's seam
+    /// within the dragged indicator's own span unclamped so drags glide across monitors.
+    nonisolated static func clampedDragOrigin(
+        _ origin: CGPoint,
+        size: CGSize,
+        edgeInset: CGFloat = BottomPillGeometry.edgeInset,
+        screen: DragScreenBounds,
+        allScreens: [DragScreenBounds],
+        roundCoordinates: Bool = true
+    ) -> CGPoint {
+        let minX = min(screen.visibleFrame.minX + edgeInset, screen.visibleFrame.midX - size.width / 2)
+        let maxX = max(screen.visibleFrame.maxX - edgeInset - size.width, screen.visibleFrame.midX - size.width / 2)
+        let minY = min(screen.visibleFrame.minY + edgeInset, screen.visibleFrame.midY - size.height / 2)
+        let maxY = max(screen.visibleFrame.maxY - edgeInset - size.height, screen.visibleFrame.midY - size.height / 2)
+        let desiredRect = CGRect(origin: origin, size: size)
+        let seamTolerance: CGFloat = 2
+        let others = allScreens.filter { $0.frame != screen.frame }
+        let hasLeftNeighbor = others.contains {
+            guard abs($0.frame.maxX - screen.frame.minX) <= seamTolerance else { return false }
+            let seamMinY = max($0.frame.minY, screen.frame.minY)
+            let seamMaxY = min($0.frame.maxY, screen.frame.maxY)
+            return seamMaxY > seamMinY && desiredRect.maxY > seamMinY && desiredRect.minY < seamMaxY
+        }
+        let hasRightNeighbor = others.contains {
+            guard abs($0.frame.minX - screen.frame.maxX) <= seamTolerance else { return false }
+            let seamMinY = max($0.frame.minY, screen.frame.minY)
+            let seamMaxY = min($0.frame.maxY, screen.frame.maxY)
+            return seamMaxY > seamMinY && desiredRect.maxY > seamMinY && desiredRect.minY < seamMaxY
+        }
+        let hasBottomNeighbor = others.contains {
+            guard abs($0.frame.maxY - screen.frame.minY) <= seamTolerance else { return false }
+            let seamMinX = max($0.frame.minX, screen.frame.minX)
+            let seamMaxX = min($0.frame.maxX, screen.frame.maxX)
+            return seamMaxX > seamMinX && desiredRect.maxX > seamMinX && desiredRect.minX < seamMaxX
+        }
+        let hasTopNeighbor = others.contains {
+            guard abs($0.frame.minY - screen.frame.maxY) <= seamTolerance else { return false }
+            let seamMinX = max($0.frame.minX, screen.frame.minX)
+            let seamMaxX = min($0.frame.maxX, screen.frame.maxX)
+            return seamMaxX > seamMinX && desiredRect.maxX > seamMinX && desiredRect.minX < seamMaxX
+        }
+        var x = origin.x
+        if !hasLeftNeighbor { x = max(x, minX) }
+        if !hasRightNeighbor { x = min(x, maxX) }
+        var y = origin.y
+        if !hasBottomNeighbor { y = max(y, minY) }
+        if !hasTopNeighbor { y = min(y, maxY) }
+        return roundCoordinates ? CGPoint(x: round(x), y: round(y)) : CGPoint(x: x, y: y)
+    }
+
+    /// Clamps `pillOrigin` to `screen.visibleFrame` while leaving edges that border
+    /// another display in `allScreens` unclamped so a live drag glides across monitor seams.
+    nonisolated static func clampedDragPillOrigin(
+        _ pillOrigin: CGPoint,
+        pillSize: CGSize,
+        screen: DragScreenBounds,
+        allScreens: [DragScreenBounds]
+    ) -> CGPoint {
+        clampedDragOrigin(
+            pillOrigin,
+            size: pillSize,
+            edgeInset: edgeInset,
+            screen: screen,
+            allScreens: allScreens,
+            roundCoordinates: true
         )
     }
 

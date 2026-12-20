@@ -66,6 +66,7 @@ final class MeetingPromptNotifier {
     )
 
     private var promptPresence = PromptPresence()
+    private var suppressedCalendarPromptDeadlines: [String: Date] = [:]
     private var terminationObserver: NSObjectProtocol?
 
     func configure() {
@@ -158,10 +159,13 @@ final class MeetingPromptNotifier {
     func deliverPrompt(
         for meeting: MeetingContextDetector.DetectedMeeting,
         continuingMeetingID: UUID? = nil,
-        continuingMeetingTitle: String? = nil
+        continuingMeetingTitle: String? = nil,
+        shouldContinue: (@MainActor () -> Bool)? = nil
     ) async {
         guard AppRuntime.supportsUserNotifications else { return }
+        let clearCount = promptPresence.clearCount
         guard await requestAuthorizationIfNeeded() else { return }
+        guard promptPresence.clearCount == clearCount, shouldContinue?() != false else { return }
 
         let content = UNMutableNotificationContent()
         var userInfo = Self.notificationUserInfo(for: meeting)
@@ -192,12 +196,11 @@ final class MeetingPromptNotifier {
         )
 
         let center = UNUserNotificationCenter.current()
-        let clearCount = promptPresence.clearCount
         await Self.removeNotificationsAndWait(withIdentifiers: [Self.requestIdentifier])
         // The removal used to run synchronously right before the add, so a
         // clear could only arrive after the add, and won. Keep that: a clear
-        // during the removal cancels this prompt.
-        guard promptPresence.clearCount == clearCount else { return }
+        // during authorization or removal cancels this prompt.
+        guard promptPresence.clearCount == clearCount, shouldContinue?() != false else { return }
         promptPresence.posted()
         try? await center.add(request)
     }
@@ -206,17 +209,22 @@ final class MeetingPromptNotifier {
         guard AppRuntime.supportsUserNotifications else { return }
         guard await requestAuthorizationIfNeeded() else { return }
 
-        let requests = events
+        let scheduledEntries = events
             .sorted { lhs, rhs in
                 if lhs.startDate != rhs.startDate {
                     return lhs.startDate < rhs.startDate
                 }
                 return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
             }
-            .compactMap { Self.calendarPromptRequest(for: $0, now: now) }
+            .compactMap { event -> (event: MeetingCalendarEvent, request: UNNotificationRequest)? in
+                guard let request = Self.calendarPromptRequest(for: event, now: now) else {
+                    return nil
+                }
+                return (event, request)
+            }
             .prefix(Self.maxScheduledCalendarPrompts)
 
-        let desiredIdentifiers = Set(requests.map(\.identifier))
+        let desiredIdentifiers = Set(scheduledEntries.map(\.request.identifier))
         let center = UNUserNotificationCenter.current()
         let pendingRequests = await pendingNotificationRequests(from: center)
         let deliveredNotifications = await deliveredNotifications(from: center)
@@ -231,11 +239,49 @@ final class MeetingPromptNotifier {
             await Self.removeNotificationsAndWait(withIdentifiers: staleIdentifiers)
         }
 
-        guard !requests.isEmpty else { return }
+        guard !scheduledEntries.isEmpty else { return }
 
-        for request in requests {
-            try? await center.add(request)
+        let deliveredIdentifiers = Set(deliveredNotifications.map(\.request.identifier))
+        let pendingIdentifiers = Set(pendingRequests.map(\.identifier))
+        suppressedCalendarPromptDeadlines = suppressedCalendarPromptDeadlines.filter { $0.value > now }
+
+        for entry in scheduledEntries {
+            let identifier = entry.request.identifier
+            suppressedCalendarPromptDeadlines = suppressedCalendarPromptDeadlines.filter { $0.value > now }
+            let suppressedIdentifiers = Set(suppressedCalendarPromptDeadlines.keys)
+            guard Self.shouldScheduleCalendarPromptRequest(
+                identifier: identifier,
+                eventStartDate: entry.event.startDate,
+                pendingIdentifiers: pendingIdentifiers,
+                deliveredIdentifiers: deliveredIdentifiers,
+                suppressedIdentifiers: suppressedIdentifiers,
+                now: now
+            ) else {
+                continue
+            }
+            try? await center.add(entry.request)
+            if let deadline = suppressedCalendarPromptDeadlines[identifier], deadline > now {
+                Self.removeNotifications(withIdentifiers: [identifier])
+            }
         }
+    }
+
+    nonisolated static func shouldScheduleCalendarPromptRequest(
+        identifier: String,
+        eventStartDate: Date,
+        pendingIdentifiers: Set<String>,
+        deliveredIdentifiers: Set<String>,
+        suppressedIdentifiers: Set<String> = [],
+        now: Date = Date()
+    ) -> Bool {
+        if suppressedIdentifiers.contains(identifier) || deliveredIdentifiers.contains(identifier) {
+            return false
+        }
+        if pendingIdentifiers.contains(identifier),
+           eventStartDate.addingTimeInterval(-calendarPromptLeadTime) <= now {
+            return false
+        }
+        return true
     }
 
     /// Launch and every meeting-detection sync call this; only the first call
@@ -247,13 +293,17 @@ final class MeetingPromptNotifier {
     }
 
     func clearCalendarPrompt(for meeting: MeetingContextDetector.DetectedMeeting) {
-        guard AppRuntime.supportsUserNotifications,
-              let hint = meeting.calendarHint else { return }
+        guard let hint = meeting.calendarHint else { return }
 
         let identifier = Self.calendarPromptRequestIdentifier(
             calendarEventID: hint.id,
             startDate: hint.startDate
         )
+        suppressedCalendarPromptDeadlines[identifier] = max(
+            hint.endDate,
+            Date().addingTimeInterval(2 * 60 * 60)
+        )
+        guard AppRuntime.supportsUserNotifications else { return }
         Self.removeNotifications(withIdentifiers: [identifier])
     }
 

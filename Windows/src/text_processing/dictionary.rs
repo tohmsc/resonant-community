@@ -175,6 +175,60 @@ impl LearnedCasingApplier {
     }
 }
 
+/// Restores canonical capitalization for dictionary written forms and learned
+/// casings without re-expanding `spoken -> written` aliases (so `Acme -> Acme Inc`
+/// never duplicates into `Acme Inc Inc` after AI cleanup).
+pub fn restore_canonical_casings(
+    written_forms: &[String],
+    learned_casings: &HashMap<String, String>,
+    text: &str,
+) -> String {
+    if text.is_empty() || (written_forms.is_empty() && learned_casings.is_empty()) {
+        return text.to_string();
+    }
+
+    let mut word_casings: HashMap<String, String> = learned_casings.clone();
+    let mut multiword_forms: Vec<String> = Vec::new();
+    let mut seen_multi: HashMap<String, ()> = HashMap::new();
+
+    for raw in written_forms {
+        let written = raw.trim();
+        if written.is_empty() || !written.chars().any(char::is_uppercase) {
+            continue;
+        }
+        if written.split_whitespace().count() > 1 {
+            let key = written.to_lowercase();
+            if seen_multi.insert(key, ()).is_none() {
+                multiword_forms.push(written.to_string());
+            }
+        } else {
+            word_casings.insert(written.to_lowercase(), written.to_string());
+        }
+    }
+
+    multiword_forms.sort_by(|a, b| {
+        b.chars()
+            .count()
+            .cmp(&a.chars().count())
+            .then_with(|| a.cmp(b))
+    });
+
+    let mut result = text.to_string();
+    for phrase in &multiword_forms {
+        let matches = find_plain_word_casing_matches(&result, phrase);
+        for range in matches.into_iter().rev() {
+            if &result[range.clone()] != phrase.as_str() {
+                result.replace_range(range, phrase);
+            }
+        }
+    }
+
+    if !word_casings.is_empty() {
+        result = LearnedCasingApplier::apply(&word_casings, &result);
+    }
+    result
+}
+
 fn is_email_before_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-')
 }
@@ -199,10 +253,8 @@ fn apply_one_casing(key: &str, preferred: &str, text: &str) -> String {
         .take(LearnedCasingApplier::MAX_REPLACEMENTS_PER_TOKEN)
         .collect();
 
-    let lowers_first_letter = preferred
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_lowercase());
+    let is_all_lowercase = preferred.chars().next().is_some_and(|c| c.is_lowercase())
+        && !preferred.chars().any(char::is_uppercase);
 
     let mut result = text.to_string();
     for range in capped.into_iter().rev() {
@@ -210,7 +262,7 @@ fn apply_one_casing(key: &str, preferred: &str, text: &str) -> String {
         if current == preferred {
             continue;
         }
-        if lowers_first_letter && is_sentence_initial_casing(range.start, &result) {
+        if is_all_lowercase && is_sentence_initial_casing(range.start, &result) {
             continue;
         }
         result.replace_range(range, preferred);
@@ -221,6 +273,7 @@ fn apply_one_casing(key: &str, preferred: &str, text: &str) -> String {
 fn find_email_casing_matches(haystack: &str, needle: &str) -> Vec<Range<usize>> {
     let needle_lower: Vec<char> = needle.chars().flat_map(|c| c.to_lowercase()).collect();
     let hay: Vec<(usize, char)> = haystack.char_indices().collect();
+    let url_ranges = protected_url_ranges(haystack);
     let mut out = Vec::new();
     let mut i = 0;
 
@@ -261,7 +314,9 @@ fn find_email_casing_matches(haystack: &str, needle: &str) -> Vec<Range<usize>> 
             if !after_blocked {
                 let start = hay[i].0;
                 let end = if h < hay.len() { hay[h].0 } else { haystack.len() };
-                out.push(start..end);
+                if !url_ranges.iter().any(|u| start < u.end && u.start < end) {
+                    out.push(start..end);
+                }
                 i = h;
                 continue;
             }
@@ -271,10 +326,316 @@ fn find_email_casing_matches(haystack: &str, needle: &str) -> Vec<Range<usize>> 
     out
 }
 
+fn is_url_like_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("www.")
+    {
+        return true;
+    }
+    let Some(slash_or_query) = token.find(['/', '?', '#']) else {
+        return false;
+    };
+    let host_with_port = &token[..slash_or_query];
+    let host_part = if let Some((host, port_text)) = host_with_port.split_once(':') {
+        if port_text.is_empty()
+            || port_text.len() > 5
+            || !port_text.bytes().all(|b| b.is_ascii_digit())
+            || !port_text.parse::<u16>().is_ok_and(|p| p >= 1)
+        {
+            return false;
+        }
+        host
+    } else {
+        host_with_port
+    };
+    is_valid_protected_url_host(host_part)
+}
+
+fn is_valid_protected_url_host(raw_host: &str) -> bool {
+    let host = raw_host.strip_suffix('.').unwrap_or(raw_host);
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.iter().any(|l| l.is_empty()) {
+        return false;
+    }
+    if labels.len() == 4
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && l.len() <= 3
+                && l.bytes().all(|b| b.is_ascii_digit())
+                && (l.len() == 1 || !l.starts_with('0'))
+                && l.parse::<u8>().is_ok()
+        })
+    {
+        return true;
+    }
+    if labels.len() < 2 {
+        return false;
+    }
+    for label in &labels[..labels.len() - 1] {
+        let count = label.chars().count();
+        let Some(first) = label.chars().next() else {
+            return false;
+        };
+        let Some(last) = label.chars().next_back() else {
+            return false;
+        };
+        if !(1..=63).contains(&count)
+            || !(first.is_alphanumeric() && last.is_alphanumeric())
+            || !label.chars().all(|c| c.is_alphanumeric() || c == '-')
+        {
+            return false;
+        }
+    }
+    let tld = labels[labels.len() - 1];
+    let lower_tld = tld.to_ascii_lowercase();
+    if let Some(body) = lower_tld.strip_prefix("xn--") {
+        return (6..=63).contains(&tld.len())
+            && !body.is_empty()
+            && body
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !body.starts_with('-')
+            && !body.ends_with('-');
+    }
+    let tld_len = tld.chars().count();
+    (2..=63).contains(&tld_len) && tld.chars().all(|c| c.is_alphabetic())
+}
+
+pub(crate) fn protected_url_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut token_start: Option<usize> = None;
+
+    for (idx, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(start) = token_start.take() {
+                collect_token_url_ranges(text, start, idx, &mut ranges);
+            }
+        } else if token_start.is_none() {
+            token_start = Some(idx);
+        }
+    }
+    if let Some(start) = token_start {
+        collect_token_url_ranges(text, start, text.len(), &mut ranges);
+    }
+    ranges
+}
+
+fn collect_token_url_ranges(
+    text: &str,
+    start: usize,
+    end: usize,
+    ranges: &mut Vec<Range<usize>>,
+) {
+    if let Some(range) = trimmed_url_range(text, start, end) {
+        ranges.push(range);
+    }
+    collect_markdown_link_url_ranges(text, start, end, ranges);
+    collect_embedded_url_ranges(text, start, end, ranges);
+}
+
+fn strip_trailing_url_punctuation(slice: &str) -> usize {
+    let mut e = slice.len();
+    while e > 0 {
+        let Some(ch) = slice[..e].chars().next_back() else {
+            break;
+        };
+        if matches!(ch, ',' | '.' | ';' | '!' | '?' | '"' | '\'' | '”' | '’') {
+            e -= ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    e
+}
+
+fn collect_markdown_link_url_ranges(
+    text: &str,
+    start: usize,
+    end: usize,
+    ranges: &mut Vec<Range<usize>>,
+) {
+    let token = &text[start..end];
+    let mut scan = 0usize;
+    while let Some(rel) = token[scan..].find("](") {
+        let dest_start = scan + rel + 2;
+        let mut depth = 0usize;
+        let mut dest_end = token.len();
+        for (offset, ch) in token[dest_start..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    if depth == 0 {
+                        dest_end = dest_start + offset;
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        let mut s = dest_start;
+        let mut e = dest_end;
+        if e > s + 1 && token[s..e].starts_with('<') && token[s..e].ends_with('>') {
+            s += 1;
+            e -= 1;
+        }
+        e = s + strip_trailing_url_punctuation(&token[s..e]);
+        if s < e && is_url_like_token(&token[s..e]) {
+            ranges.push((start + s)..(start + e));
+        }
+        scan = if dest_end < token.len() {
+            dest_end + 1
+        } else {
+            token.len()
+        };
+    }
+}
+
+fn embedded_url_prefix_len(tail: &str, at_delim: bool) -> Option<usize> {
+    for prefix in ["https://", "http://", "mailto:"] {
+        if tail.len() >= prefix.len()
+            && tail.is_char_boundary(prefix.len())
+            && tail[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            return Some(prefix.len());
+        }
+    }
+    if at_delim
+        && tail.len() >= 4
+        && tail.is_char_boundary(4)
+        && tail[..4].eq_ignore_ascii_case("www.")
+    {
+        return Some(4);
+    }
+    None
+}
+
+fn collect_embedded_url_ranges(
+    text: &str,
+    start: usize,
+    end: usize,
+    ranges: &mut Vec<Range<usize>>,
+) {
+    let token = &text[start..end];
+    let mut cursor = 0usize;
+    while cursor < token.len() {
+        let prev_ch = token[..cursor].chars().next_back();
+        let at_delim = prev_ch.is_none_or(|c| !c.is_alphanumeric());
+        let tail = &token[cursor..];
+        let Some(prefix_len) = embedded_url_prefix_len(tail, at_delim) else {
+            let Some(ch) = tail.chars().next() else {
+                break;
+            };
+            cursor += ch.len_utf8();
+            continue;
+        };
+        let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        let mut brace_depth = 0usize;
+        let mut angle_depth = 0usize;
+        let mut rel_end = tail.len();
+        for (off, ch) in tail[prefix_len..].char_indices() {
+            let idx = prefix_len + off;
+            match ch {
+                '(' => paren_depth += 1,
+                ')' => {
+                    if paren_depth == 0 {
+                        rel_end = idx;
+                        break;
+                    }
+                    paren_depth -= 1;
+                }
+                '[' => bracket_depth += 1,
+                ']' => {
+                    if bracket_depth == 0 {
+                        rel_end = idx;
+                        break;
+                    }
+                    bracket_depth -= 1;
+                }
+                '{' => brace_depth += 1,
+                '}' => {
+                    if brace_depth == 0 {
+                        rel_end = idx;
+                        break;
+                    }
+                    brace_depth -= 1;
+                }
+                '<' => angle_depth += 1,
+                '>' => {
+                    if angle_depth == 0 {
+                        rel_end = idx;
+                        break;
+                    }
+                    angle_depth -= 1;
+                }
+                '"' | '\'' | '”' | '’' => {
+                    rel_end = idx;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let trimmed_len = strip_trailing_url_punctuation(&tail[..rel_end]);
+        if trimmed_len > prefix_len && is_url_like_token(&tail[..trimmed_len]) {
+            ranges.push((start + cursor)..(start + cursor + trimmed_len));
+            cursor += trimmed_len;
+        } else {
+            cursor += prefix_len;
+        }
+    }
+}
+
+fn trimmed_url_range(text: &str, start: usize, end: usize) -> Option<Range<usize>> {
+    let mut s = start;
+    while s < end {
+        let ch = text[s..].chars().next()?;
+        if matches!(ch, '(' | '[' | '{' | '<' | '"' | '\'' | '“' | '‘') {
+            s += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let mut e = end;
+    while e > s {
+        let ch = text[s..e].chars().next_back()?;
+        if ch == ')' {
+            let opens = text[s..e].bytes().filter(|&b| b == b'(').count();
+            let closes = text[s..e].bytes().filter(|&b| b == b')').count();
+            if closes > opens {
+                e -= 1;
+            } else {
+                break;
+            }
+        } else if matches!(ch, ']' | '}' | '>' | '"' | '\'' | '”' | '’' | ',' | '.' | ';' | '!' | '?') {
+            e -= ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (s < e && is_url_like_token(&text[s..e])).then_some(s..e)
+}
+
 fn find_plain_word_casing_matches(haystack: &str, needle: &str) -> Vec<Range<usize>> {
+    let url_ranges = protected_url_ranges(haystack);
     let raw = find_whole_word_case_insensitive_matches(haystack, needle);
     raw.into_iter()
         .filter(|range| {
+            if url_ranges
+                .iter()
+                .any(|u| range.start < u.end && u.start < range.end)
+            {
+                return false;
+            }
             // Never re-case after `@` or `.` (handle or domain label)
             if let Some(prev) = haystack[..range.start].chars().next_back() {
                 if prev == '@' || prev == '.' {
@@ -1088,5 +1449,63 @@ mod tests {
             "Completely unrelated sentence with zero matching words.",
         );
         assert!(unrelated.is_empty());
+    }
+
+    #[test]
+    fn restore_canonical_casings_preserves_multiword_forms_without_duplicating_expansions() {
+        let written = vec!["Acme Inc".to_string(), "Figma".to_string()];
+        let learned = HashMap::from([("postgresql".to_string(), "PostgreSQL".to_string())]);
+        let restored = restore_canonical_casings(
+            &written,
+            &learned,
+            "acme inc and figma use postgresql today.",
+        );
+        assert_eq!(restored, "Acme Inc and Figma use PostgreSQL today.");
+
+        let already_expanded =
+            restore_canonical_casings(&written, &learned, "Acme Inc works well with Figma");
+        assert_eq!(already_expanded, "Acme Inc works well with Figma");
+
+        let url_written = vec!["Acme".to_string(), "Acme Inc".to_string()];
+        let url_learned = HashMap::from([("jane@acme.com".to_string(), "Jane@Acme.com".to_string())]);
+        let url_protected = restore_canonical_casings(
+            &url_written,
+            &url_learned,
+            "Check https://example.com/acme?org=acme#acme and example.com/acme and example.com#acme and https://example.com/users/jane@acme.com/profile and [Docs](https://example.com/acme) and [Read docs](example.com/acme) and [Anchor](example.com#acme) and [Profile](https://example.com/users/jane@acme.com/profile) and [Wiki](https://en.wikipedia.org/wiki/acme_(company)) and url=https://example.com/acme for acme and acme inc and jane@acme.com today.",
+        );
+        assert_eq!(
+            url_protected,
+            "Check https://example.com/acme?org=acme#acme and example.com/acme and example.com#acme and https://example.com/users/jane@acme.com/profile and [Docs](https://example.com/acme) and [Read docs](example.com/acme) and [Anchor](example.com#acme) and [Profile](https://example.com/users/jane@acme.com/profile) and [Wiki](https://en.wikipedia.org/wiki/acme_(company)) and url=https://example.com/acme for Acme and Acme Inc and Jane@Acme.com today."
+        );
+
+        let port_protected = restore_canonical_casings(
+            &url_written,
+            &url_learned,
+            "Visit example.com:8443/acme or localhost:3000/acme or [Docs](example.com:8443/acme) or example.com:abc/acme for acme.",
+        );
+        assert_eq!(
+            port_protected,
+            "Visit example.com:8443/acme or localhost:3000/acme or [Docs](example.com:8443/acme) or example.com:abc/Acme for Acme."
+        );
+
+        let idn_and_ipv4_protected = restore_canonical_casings(
+            &url_written,
+            &url_learned,
+            "See bücher.de/acme über.de/acme?x=1 пример.рф/acme example.xn--p1ai/acme xn--bcher-kva.de/acme bücher.de./acme 127.0.0.1:8080/acme v1.2/acme foo/acme and acme.",
+        );
+        assert_eq!(
+            idn_and_ipv4_protected,
+            "See bücher.de/acme über.de/acme?x=1 пример.рф/acme example.xn--p1ai/acme xn--bcher-kva.de/acme bücher.de./acme 127.0.0.1:8080/acme v1.2/Acme foo/Acme and Acme."
+        );
+
+        let mixed_case_brand = restore_canonical_casings(
+            &["iPhone".to_string()],
+            &HashMap::from([("vim".to_string(), "vim".to_string())]),
+            "Iphone works well. iphone is fast. Vim is here too.",
+        );
+        assert_eq!(
+            mixed_case_brand,
+            "iPhone works well. iPhone is fast. Vim is here too."
+        );
     }
 }

@@ -1,5 +1,6 @@
 import Foundation
 import ObjCExceptionCatcher
+import SQLite3
 import SwiftData
 
 typealias MeetingDeletionCommit = @Sendable ([UUID], () throws -> Void) throws -> Void
@@ -69,6 +70,9 @@ final class DataStore {
 
     private(set) var obsoletePunctuationRetirementCompleted = false
     private(set) var retiredObsoletePunctuationRowCount = 0
+    /// Records whether the most recent `purgeOldEntries` deleted at least one feed-visible entry
+    /// (`MeetingEntry`, `DictationEntry`, or `MemoEntry`) so callers can skip redundant feed reloads.
+    private(set) var lastPurgeDeletedFeedEntries = false
 
     init(
         storeURLOverride: URL? = nil,
@@ -259,6 +263,7 @@ final class DataStore {
             isReady = true
             setupError = nil
             retireObsoletePunctuationPreferences()
+            Self.scheduleSQLiteIndexCreation(at: store)
         } catch {
             isReady = false
             container = nil
@@ -282,6 +287,7 @@ final class DataStore {
                 isReady = true
                 setupError = nil
                 retireObsoletePunctuationPreferences()
+                Self.scheduleSQLiteIndexCreation(at: store)
                 return
             } catch {
                 container = nil
@@ -298,6 +304,7 @@ final class DataStore {
                 isReady = true
                 setupError = nil
                 retireObsoletePunctuationPreferences()
+                Self.scheduleSQLiteIndexCreation(at: store)
                 print("[DataStore] Recovery succeeded — created fresh store (old data backed up)")
             } catch {
                 isReady = false
@@ -602,16 +609,18 @@ final class DataStore {
     }
 
     func dictationEntry(id: UUID) -> DictationEntry? {
-        let descriptor = FetchDescriptor<DictationEntry>(
+        var descriptor = FetchDescriptor<DictationEntry>(
             predicate: #Predicate { $0.id == id }
         )
+        descriptor.fetchLimit = 1
         return fetch(descriptor).first
     }
 
     func memoEntry(id: UUID) -> MemoEntry? {
-        let descriptor = FetchDescriptor<MemoEntry>(
+        var descriptor = FetchDescriptor<MemoEntry>(
             predicate: #Predicate { $0.id == id }
         )
+        descriptor.fetchLimit = 1
         return fetch(descriptor).first
     }
 
@@ -626,9 +635,10 @@ final class DataStore {
     }
 
     func meetingEntry(id: UUID) -> MeetingEntry? {
-        let descriptor = FetchDescriptor<MeetingEntry>(
+        var descriptor = FetchDescriptor<MeetingEntry>(
             predicate: #Predicate { $0.id == id }
         )
+        descriptor.fetchLimit = 1
         return fetch(descriptor).first
     }
 
@@ -794,6 +804,7 @@ final class DataStore {
         olderThan days: Int,
         commitMeetingDeletions: @escaping MeetingDeletionCommit = { _, save in try save() }
     ) async -> Bool {
+        lastPurgeDeletedFeedEntries = false
         guard let container else { return false }
         guard days > 0, days < 36500 else { return true }
         let cutoff = Calendar.current.date(byAdding: .day, value: -days, to: Date()) ?? Date()
@@ -804,8 +815,8 @@ final class DataStore {
         let simulatePostCommitCrash = simulatePostCommitCrashBeforeFinalizeForTesting
 
         do {
-            try await MeetingArtifactCoordinator.withExclusiveLock(appSupportRoot: appSupportRoot) {
-                try await Task.detached(priority: .utility) {
+            let deletedFeedEntries = try await MeetingArtifactCoordinator.withExclusiveLock(appSupportRoot: appSupportRoot) {
+                try await Task.detached(priority: .utility) { () -> Bool in
                     let ctx = ModelContext(container)
                     ctx.autosaveEnabled = false
                     var purgedMemoAudioPaths: [String] = []
@@ -973,8 +984,10 @@ final class DataStore {
                             failedPaths: Array(finalizeResult.failedOriginalPaths.union(finalizeResult.failedStagedPaths)).sorted()
                         )
                     }
+                    return !expiredMeetings.isEmpty || !expiredDictations.isEmpty || !expiredMemos.isEmpty
                 }.value
             }
+            lastPurgeDeletedFeedEntries = deletedFeedEntries
             return true
         } catch {
             reportPersistenceFailure(
@@ -1291,7 +1304,6 @@ final class DataStore {
                 let memos = try ctx.fetch(FetchDescriptor<MemoEntry>())
                 let journals = try ctx.fetch(FetchDescriptor<JournalDay>())
                 let dictionaryWords = try ctx.fetch(FetchDescriptor<DictionaryWord>())
-                let snapshots = try ctx.fetch(FetchDescriptor<AmbientContextSnapshot>())
                 let entities = try ctx.fetch(FetchDescriptor<LearnedContextEntity>())
                 let profiles = try ctx.fetch(FetchDescriptor<LearnedStyleProfile>())
                 let formatPreferences = try ctx.fetch(FetchDescriptor<LearnedFormatPreference>())
@@ -1409,7 +1421,7 @@ final class DataStore {
                         memos.forEach(ctx.delete)
                         journals.forEach(ctx.delete)
                         dictionaryWords.forEach(ctx.delete)
-                        snapshots.forEach(ctx.delete)
+                        try ctx.delete(model: AmbientContextSnapshot.self)
                         entities.forEach(ctx.delete)
                         profiles.forEach(ctx.delete)
                         formatPreferences.forEach(ctx.delete)
@@ -1470,18 +1482,98 @@ final class DataStore {
 
     func clearAmbientSnapshots() async {
         guard let ctx = context else { return }
-        let descriptor = FetchDescriptor<AmbientContextSnapshot>()
-        for entry in (try? ctx.fetch(descriptor)) ?? [] {
-            ctx.delete(entry)
-        }
         do {
+            try ctx.delete(model: AmbientContextSnapshot.self)
             try Self.saveContext(ctx, operation: "clear_ambient_snapshots_save")
         } catch {
+            ctx.rollback()
             reportPersistenceFailure(
                 error,
                 breadcrumbMessage: "clear_ambient_snapshots_failed",
                 logMessage: "clearAmbientSnapshots save failed",
                 operation: "clear_ambient_snapshots_save"
+            )
+        }
+    }
+
+    private nonisolated static func scheduleSQLiteIndexCreation(at storeURL: URL) {
+        Task.detached(priority: .utility) {
+            ensureSQLiteIndexes(at: storeURL)
+        }
+    }
+
+    nonisolated static func ensureSQLiteIndexes(at storeURL: URL) {
+        guard FileManager.default.fileExists(atPath: storeURL.path) else { return }
+        var db: OpaquePointer?
+        let rc = sqlite3_open_v2(storeURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil)
+        guard rc == SQLITE_OK, let db else {
+            if let db { sqlite3_close_v2(db) }
+            return
+        }
+        defer { sqlite3_close_v2(db) }
+
+        sqlite3_exec(db, "PRAGMA busy_timeout = 5000;", nil, nil, nil)
+
+        var tables = Set<String>()
+        var tablesStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type = 'table';", -1, &tablesStmt, nil) == SQLITE_OK,
+           let tablesStmt {
+            while sqlite3_step(tablesStmt) == SQLITE_ROW {
+                if let cStr = sqlite3_column_text(tablesStmt, 0) {
+                    tables.insert(String(cString: cStr).uppercased())
+                }
+            }
+            sqlite3_finalize(tablesStmt)
+        }
+
+        func columns(for table: String) -> Set<String> {
+            var cols = Set<String>()
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "PRAGMA table_info(\(table));", -1, &stmt, nil) == SQLITE_OK,
+               let stmt {
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    if let cStr = sqlite3_column_text(stmt, 1) {
+                        cols.insert(String(cString: cStr).uppercased())
+                    }
+                }
+                sqlite3_finalize(stmt)
+            }
+            return cols
+        }
+
+        let specs: [(name: String, table: String, cols: [String])] = [
+            ("idx_resonant_ambient_timestamp", "ZAMBIENTCONTEXTSNAPSHOT", ["ZTIMESTAMP"]),
+            ("idx_resonant_dictation_date", "ZDICTATIONENTRY", ["ZDATE"]),
+            ("idx_resonant_dictation_id", "ZDICTATIONENTRY", ["ZID"]),
+            ("idx_resonant_dictation_mode_date", "ZDICTATIONENTRY", ["ZMODE", "ZDATE"]),
+            ("idx_resonant_meeting_started", "ZMEETINGENTRY", ["ZSTARTEDAT"]),
+            ("idx_resonant_meeting_id", "ZMEETINGENTRY", ["ZID"]),
+            ("idx_resonant_meeting_folder", "ZMEETINGENTRY", ["ZFOLDERID"]),
+            ("idx_resonant_meeting_active_jsonl_started", "ZMEETINGENTRY", ["ZACTIVEJSONLPATH", "ZSTARTEDAT"]),
+            ("idx_resonant_memo_date", "ZMEMOENTRY", ["ZDATE"]),
+            ("idx_resonant_memo_id", "ZMEMOENTRY", ["ZID"]),
+            ("idx_resonant_journal_date", "ZJOURNALDAY", ["ZDATE"]),
+            ("idx_resonant_outcome_status_finalized", "ZPERSONALIZATIONOUTCOME", ["ZSTATUSRAW", "ZFINALIZEDAT"]),
+            ("idx_resonant_outcome_created", "ZPERSONALIZATIONOUTCOME", ["ZCREATEDAT"]),
+            ("idx_resonant_outcome_attempt", "ZPERSONALIZATIONOUTCOME", ["ZDELIVERYATTEMPTID"]),
+        ]
+
+        var columnsByTable: [String: Set<String>] = [:]
+        for spec in specs {
+            guard tables.contains(spec.table) else { continue }
+            let tableCols = columnsByTable[spec.table] ?? {
+                let fetched = columns(for: spec.table)
+                columnsByTable[spec.table] = fetched
+                return fetched
+            }()
+            guard spec.cols.allSatisfy({ tableCols.contains($0) }) else { continue }
+            let colList = spec.cols.joined(separator: ", ")
+            sqlite3_exec(
+                db,
+                "CREATE INDEX IF NOT EXISTS \(spec.name) ON \(spec.table)(\(colList));",
+                nil,
+                nil,
+                nil
             )
         }
     }
@@ -1493,16 +1585,24 @@ final class DataStore {
         storeURL()
     }
 
-    private nonisolated static func resolvedStoreURL(override storeURLOverride: URL?) -> URL {
+    nonisolated static func resolvedStoreURL(
+        override storeURLOverride: URL?,
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) -> URL {
         if let storeURLOverride { return storeURLOverride }
+        let folderName = AppSupportPaths.directoryName(infoDictionary: infoDictionary)
         guard let support = FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)
             .first
         else {
             // Fallback to temp directory — should never happen on macOS
-            return FileManager.default.temporaryDirectory.appendingPathComponent("Resonant.store")
+            return FileManager.default.temporaryDirectory
+                .appendingPathComponent(folderName, isDirectory: true)
+                .appendingPathComponent("Resonant.store")
         }
-        return support.appendingPathComponent("Resonant").appendingPathComponent("Resonant.store")
+        return support
+            .appendingPathComponent(folderName, isDirectory: true)
+            .appendingPathComponent("Resonant.store")
     }
 
     private func storeURL() -> URL {

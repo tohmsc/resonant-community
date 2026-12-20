@@ -345,6 +345,8 @@ pub struct SmartLinkDTO {
 pub struct FolderRecord {
     pub id: String,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emoji: Option<String>,
     pub built_in: bool,
     pub created_at: String,
 }
@@ -445,6 +447,10 @@ pub struct CorrectionEventRecord {
     pub corrected: String,
     pub app_name: Option<String>,
     pub bundle_id: Option<String>,
+    #[serde(default)]
+    pub surface_scope: Option<String>,
+    #[serde(default)]
+    pub verified_host: Option<String>,
     pub created_at: String,
 }
 
@@ -698,6 +704,9 @@ impl DataStore {
         let _ = conn.execute("ALTER TABLE meetings ADD COLUMN enhanced_notes_engine TEXT", []);
         let _ = conn.execute("ALTER TABLE meetings ADD COLUMN screen_scenes_json TEXT NOT NULL DEFAULT '[]'", []);
         let _ = conn.execute("ALTER TABLE meetings ADD COLUMN calendar_event_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE folders ADD COLUMN emoji TEXT", []);
+        let _ = conn.execute("ALTER TABLE correction_events ADD COLUMN surface_scope TEXT", []);
+        let _ = conn.execute("ALTER TABLE correction_events ADD COLUMN verified_host TEXT", []);
 
         Ok(conn)
     }
@@ -899,66 +908,122 @@ impl DataStore {
 
     pub fn insert_meeting(&self, m: &MeetingRecord) -> Result<()> {
         let conn = self.conn.lock().expect("db mutex poisoned");
-        let action_items_json = serde_json::to_string(&m.action_items)?;
-        let bookmarks_json = serde_json::to_string(&m.bookmarks)?;
-        let people_json = serde_json::to_string(&m.people)?;
-        let speaker_aliases_json = serde_json::to_string(&m.speaker_aliases)?;
-        let tags_json = serde_json::to_string(&m.tags)?;
-        let screen_scenes_json = serde_json::to_string(&m.screen_scenes)?;
-        conn.execute(
-            "INSERT OR REPLACE INTO meetings (
-                id, title, started_at, ended_at, scheduled_start, scheduled_end,
-                duration_seconds, word_count, app_name, conferencing_url, organizer,
-                calendar_name, location, calendar_account, is_recurring, summary,
-                enhanced_notes, user_notes, post_meeting_notes, action_items_json,
-                bookmarks_json, people_json, transcript_md, refined_transcript_md,
-                speaker_aliases_json, has_audio, audio_path, folder_id, pinned,
-                template_id, active_jsonl_path, tags_json, enhanced_notes_engine,
-                screen_scenes_json,
-                calendar_event_id
-             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35
-             )",
-            params![
-                m.id,
-                m.title,
-                m.started_at,
-                m.ended_at,
-                m.scheduled_start,
-                m.scheduled_end,
-                m.duration_seconds,
-                m.word_count,
-                m.app_name,
-                m.conferencing_url,
-                m.organizer,
-                m.calendar_name,
-                m.location,
-                m.calendar_account,
-                m.is_recurring as i64,
-                m.summary,
-                m.enhanced_notes,
-                m.user_notes,
-                m.post_meeting_notes,
-                action_items_json,
-                bookmarks_json,
-                people_json,
-                m.transcript_md,
-                m.refined_transcript_md,
-                speaker_aliases_json,
-                m.has_audio as i64,
-                m.audio_path,
-                m.folder_id,
-                m.pinned as i64,
-                m.template_id,
-                m.active_jsonl_path,
-                tags_json,
-                m.enhanced_notes_engine,
-                screen_scenes_json,
-                m.calendar_event_id,
-            ],
-        )?;
-        Ok(())
+        insert_meeting_conn(&conn, m)
+    }
+
+    /// Atomically loads, verifies expected note values if provided, mutates, and persists a meeting.
+    pub fn update_meeting_atomic<F>(
+        &self,
+        id: &str,
+        expected_user_notes: Option<&str>,
+        expected_post_meeting_notes: Option<&str>,
+        apply: F,
+    ) -> Result<Option<MeetingUpdateOutcome>>
+    where
+        F: FnOnce(&mut MeetingRecord) -> Result<()>,
+    {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(mut rec) = get_meeting_conn(&tx, id)? else {
+            return Ok(None);
+        };
+        if let Some(exp) = expected_user_notes {
+            if rec.user_notes.as_deref().unwrap_or("") != exp {
+                return Ok(Some(MeetingUpdateOutcome::Conflict(rec)));
+            }
+        }
+        if let Some(exp) = expected_post_meeting_notes {
+            if rec.post_meeting_notes.as_deref().unwrap_or("") != exp {
+                return Ok(Some(MeetingUpdateOutcome::Conflict(rec)));
+            }
+        }
+        apply(&mut rec)?;
+        insert_meeting_conn(&tx, &rec)?;
+        tx.commit()?;
+        Ok(Some(MeetingUpdateOutcome::Updated(rec)))
+    }
+
+    /// Persists a provisional or background-finalized meeting record without clobbering
+    /// concurrent user or organization edits (title, notes, folder, pin, tags, aliases,
+    /// owner-matched action item completions, and synced Markdown checkboxes).
+    pub fn upsert_provisional_meeting_preserving_user_edits(
+        &self,
+        generated: &MeetingRecord,
+        prefer_incoming_user_notes: bool,
+    ) -> Result<MeetingRecord> {
+        let empty_cleared = std::collections::HashSet::new();
+        self.upsert_provisional_meeting_preserving_user_edits_with_cleared_aliases(
+            generated,
+            prefer_incoming_user_notes,
+            &empty_cleared,
+        )
+    }
+
+    /// Variant of `upsert_provisional_meeting_preserving_user_edits` that also strips speaker
+    /// alias keys explicitly cleared while a continuation/finalization was in flight so stale
+    /// seed snapshots do not resurrect deleted aliases.
+    pub fn upsert_provisional_meeting_preserving_user_edits_with_cleared_aliases(
+        &self,
+        generated: &MeetingRecord,
+        prefer_incoming_user_notes: bool,
+        cleared_alias_keys: &std::collections::HashSet<String>,
+    ) -> Result<MeetingRecord> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut rec = generated.clone();
+        for key in cleared_alias_keys {
+            rec.speaker_aliases.remove(key);
+        }
+        if let Some(existing) = get_meeting_conn(&tx, &rec.id)? {
+            if !existing.title.trim().is_empty() {
+                rec.title = existing.title;
+            }
+            if !prefer_incoming_user_notes {
+                rec.user_notes = existing.user_notes;
+            }
+            rec.post_meeting_notes = existing.post_meeting_notes;
+            rec.folder_id = existing.folder_id;
+            rec.pinned = existing.pinned;
+            rec.tags = existing.tags;
+            rec.speaker_aliases = existing.speaker_aliases;
+            if rec.action_items.is_empty() && !existing.action_items.is_empty() {
+                rec.action_items = existing.action_items;
+            } else if let Some(synced_notes) =
+                crate::meetings::action_items::preserve_action_item_completions_on_records(
+                    &existing.action_items,
+                    &mut rec.action_items,
+                    rec.enhanced_notes.as_deref(),
+                )
+            {
+                rec.enhanced_notes = Some(synced_notes);
+            }
+        }
+        insert_meeting_conn(&tx, &rec)?;
+        tx.commit()?;
+        Ok(rec)
+    }
+
+    /// Persists a background-finalized meeting record without clobbering concurrent user or
+    /// organization edits (notes, title, folder, pin, tags, aliases, completed action items).
+    pub fn upsert_meeting_preserving_user_edits(
+        &self,
+        generated: &MeetingRecord,
+    ) -> Result<MeetingRecord> {
+        self.upsert_provisional_meeting_preserving_user_edits(generated, false)
+    }
+
+    /// Finalization variant of `upsert_meeting_preserving_user_edits` that honors speaker alias
+    /// removals made while finalization was running.
+    pub fn upsert_meeting_preserving_user_edits_with_cleared_aliases(
+        &self,
+        generated: &MeetingRecord,
+        cleared_alias_keys: &std::collections::HashSet<String>,
+    ) -> Result<MeetingRecord> {
+        self.upsert_provisional_meeting_preserving_user_edits_with_cleared_aliases(
+            generated,
+            false,
+            cleared_alias_keys,
+        )
     }
 
     pub fn get_meeting(&self, id: &str) -> Result<Option<MeetingRecord>> {
@@ -1149,6 +1214,51 @@ impl DataStore {
         Ok(())
     }
 
+    pub fn insert_dictionary_word_if_spoken_absent(
+        &self,
+        word: &DictionaryWordRecord,
+    ) -> Result<bool> {
+        let spoken = word.spoken.trim();
+        let written = word.written.trim();
+        if spoken.is_empty() || written.is_empty() || spoken == written {
+            return Ok(false);
+        }
+        let normalize_spoken =
+            |s: &str| s.trim().replace(['\u{2019}', '\u{2018}'], "'").to_lowercase();
+        let spoken_lower = normalize_spoken(spoken);
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        {
+            let mut stmt = conn.prepare("SELECT spoken FROM dictionary_words")?;
+            let exists = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .any(|existing| normalize_spoken(&existing) == spoken_lower);
+            if exists {
+                return Ok(false);
+            }
+        }
+        let inserted = conn.execute(
+            "INSERT INTO dictionary_words (
+                id, spoken, written, auto_learned, suppressed, created_at
+             )
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM dictionary_words
+                 WHERE lower(trim(spoken)) = lower(trim(?2))
+             )",
+            params![
+                word.id,
+                spoken,
+                written,
+                word.auto_learned as i64,
+                word.suppressed as i64,
+                word.created_at,
+            ],
+        )?;
+        Ok(inserted > 0)
+    }
+
     pub fn list_dictionary_words(&self, include_suppressed: bool) -> Result<Vec<DictionaryWordRecord>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let sql = if include_suppressed {
@@ -1186,6 +1296,26 @@ impl DataStore {
     pub fn delete_dictionary_word(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let changed = conn.execute("DELETE FROM dictionary_words WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn suppress_auto_learned_dictionary_word(
+        &self,
+        id: &str,
+        expected_spoken: &str,
+        expected_written: &str,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE dictionary_words
+             SET suppressed = 1
+             WHERE id = ?1
+               AND auto_learned = 1
+               AND suppressed = 0
+               AND lower(trim(spoken)) = lower(trim(?2))
+               AND trim(written) = trim(?3)",
+            params![id, expected_spoken, expected_written],
+        )?;
         Ok(changed > 0)
     }
 
@@ -1262,14 +1392,15 @@ impl DataStore {
     pub fn get_folder(&self, id: &str) -> Result<Option<FolderRecord>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.query_row(
-            "SELECT id, name, built_in, created_at FROM folders WHERE id = ?1",
+            "SELECT id, name, emoji, built_in, created_at FROM folders WHERE id = ?1",
             params![id],
             |row| {
                 Ok(FolderRecord {
                     id: row.get(0)?,
                     name: row.get(1)?,
-                    built_in: row.get::<_, i64>(2)? != 0,
-                    created_at: row.get(3)?,
+                    emoji: row.get(2)?,
+                    built_in: row.get::<_, i64>(3)? != 0,
+                    created_at: row.get(4)?,
                 })
             },
         )
@@ -1283,11 +1414,26 @@ impl DataStore {
     }
 
     pub fn rename_folder(&self, id: &str, name: &str) -> Result<bool> {
+        self.update_folder(id, name, None)
+    }
+
+    pub fn update_folder(
+        &self,
+        id: &str,
+        name: &str,
+        emoji: Option<Option<&str>>,
+    ) -> Result<bool> {
         let conn = self.conn.lock().expect("db mutex poisoned");
-        let changed = conn.execute(
-            "UPDATE folders SET name = ?2 WHERE id = ?1",
-            params![id, name],
-        )?;
+        let changed = match emoji {
+            None => conn.execute(
+                "UPDATE folders SET name = ?2 WHERE id = ?1",
+                params![id, name],
+            )?,
+            Some(next_emoji) => conn.execute(
+                "UPDATE folders SET name = ?2, emoji = ?3 WHERE id = ?1",
+                params![id, name, next_emoji],
+            )?,
+        };
         Ok(changed > 0)
     }
 
@@ -1570,14 +1716,16 @@ impl DataStore {
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute(
             "INSERT OR REPLACE INTO correction_events (
-                id, spoken, corrected, app_name, bundle_id, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                id, spoken, corrected, app_name, bundle_id, surface_scope, verified_host, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 ev.id,
                 ev.spoken,
                 ev.corrected,
                 ev.app_name,
                 ev.bundle_id,
+                ev.surface_scope,
+                ev.verified_host,
                 ev.created_at
             ],
         )?;
@@ -1588,10 +1736,10 @@ impl DataStore {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let sql = match limit {
             Some(n) => format!(
-                "SELECT id, spoken, corrected, app_name, bundle_id, created_at
+                "SELECT id, spoken, corrected, app_name, bundle_id, surface_scope, verified_host, created_at
                  FROM correction_events ORDER BY created_at DESC LIMIT {n}"
             ),
-            None => "SELECT id, spoken, corrected, app_name, bundle_id, created_at
+            None => "SELECT id, spoken, corrected, app_name, bundle_id, surface_scope, verified_host, created_at
                      FROM correction_events ORDER BY created_at DESC"
                 .to_string(),
         };
@@ -1604,23 +1752,33 @@ impl DataStore {
                     corrected: r.get(2)?,
                     app_name: r.get(3)?,
                     bundle_id: r.get(4)?,
-                    created_at: r.get(5)?,
+                    surface_scope: r.get(5)?,
+                    verified_host: r.get(6)?,
+                    created_at: r.get(7)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
-    pub fn clear_personalization(&self) -> Result<()> {
+    pub fn delete_correction_event(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute_batch(
-            "BEGIN IMMEDIATE;
-             DELETE FROM personalization_entities;
-             DELETE FROM personalization_format_prefs;
-             DELETE FROM personalization_styles;
-             DELETE FROM correction_events;
-             COMMIT;",
-        )?;
+        let deleted = conn.execute("DELETE FROM correction_events WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn clear_personalization(&self) -> Result<()> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for sql in [
+            "DELETE FROM personalization_entities",
+            "DELETE FROM personalization_format_prefs",
+            "DELETE FROM personalization_styles",
+            "DELETE FROM correction_events",
+        ] {
+            tx.execute(sql, [])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -2115,36 +2273,38 @@ impl DataStore {
 
     /// Deletes all user rows from every table in a single transaction.
     pub fn clear_all(&self) -> Result<()> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute_batch(
-            "BEGIN IMMEDIATE;
-             DELETE FROM dictations;
-             DELETE FROM memos;
-             DELETE FROM meetings;
-             DELETE FROM dictionary_words;
-             DELETE FROM smart_links;
-             DELETE FROM folders;
-             DELETE FROM removed_built_in_folders;
-             DELETE FROM filing_rules;
-             DELETE FROM meeting_autofile_meta;
-             DELETE FROM hidden_people;
-             DELETE FROM hidden_companies;
-             DELETE FROM sidebar_order;
-             DELETE FROM person_profiles;
-             DELETE FROM dismissed_person_merges;
-             DELETE FROM company_profiles;
-             DELETE FROM dismissed_filing_suggestions;
-             DELETE FROM dismissed_rule_offers;
-             DELETE FROM dismissed_person_links;
-             DELETE FROM personalization_entities;
-             DELETE FROM personalization_format_prefs;
-             DELETE FROM personalization_styles;
-             DELETE FROM correction_events;
-             DELETE FROM ambient_snapshots;
-             DELETE FROM voiceprints;
-             DELETE FROM webhook_deliveries;
-             COMMIT;",
-        )?;
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for sql in [
+            "DELETE FROM dictations",
+            "DELETE FROM memos",
+            "DELETE FROM meetings",
+            "DELETE FROM dictionary_words",
+            "DELETE FROM smart_links",
+            "DELETE FROM folders",
+            "DELETE FROM removed_built_in_folders",
+            "DELETE FROM filing_rules",
+            "DELETE FROM meeting_autofile_meta",
+            "DELETE FROM hidden_people",
+            "DELETE FROM hidden_companies",
+            "DELETE FROM sidebar_order",
+            "DELETE FROM person_profiles",
+            "DELETE FROM dismissed_person_merges",
+            "DELETE FROM company_profiles",
+            "DELETE FROM dismissed_filing_suggestions",
+            "DELETE FROM dismissed_rule_offers",
+            "DELETE FROM dismissed_person_links",
+            "DELETE FROM personalization_entities",
+            "DELETE FROM personalization_format_prefs",
+            "DELETE FROM personalization_styles",
+            "DELETE FROM correction_events",
+            "DELETE FROM ambient_snapshots",
+            "DELETE FROM voiceprints",
+            "DELETE FROM webhook_deliveries",
+        ] {
+            tx.execute(sql, [])?;
+        }
+        tx.commit()?;
         self.company_graph_revision.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -2287,6 +2447,75 @@ fn row_to_webhook_delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<WebhookD
     })
 }
 
+#[derive(Debug, Clone)]
+pub enum MeetingUpdateOutcome {
+    Updated(MeetingRecord),
+    Conflict(MeetingRecord),
+}
+
+pub(crate) fn insert_meeting_conn(conn: &Connection, m: &MeetingRecord) -> Result<()> {
+    let action_items_json = serde_json::to_string(&m.action_items)?;
+    let bookmarks_json = serde_json::to_string(&m.bookmarks)?;
+    let people_json = serde_json::to_string(&m.people)?;
+    let speaker_aliases_json = serde_json::to_string(&m.speaker_aliases)?;
+    let tags_json = serde_json::to_string(&m.tags)?;
+    let screen_scenes_json = serde_json::to_string(&m.screen_scenes)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO meetings (
+                id, title, started_at, ended_at, scheduled_start, scheduled_end,
+                duration_seconds, word_count, app_name, conferencing_url, organizer,
+                calendar_name, location, calendar_account, is_recurring, summary,
+                enhanced_notes, user_notes, post_meeting_notes, action_items_json,
+                bookmarks_json, people_json, transcript_md, refined_transcript_md,
+                speaker_aliases_json, has_audio, audio_path, folder_id, pinned,
+                template_id, active_jsonl_path, tags_json, enhanced_notes_engine,
+                screen_scenes_json,
+                calendar_event_id
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35
+             )",
+        params![
+            m.id,
+            m.title,
+            m.started_at,
+            m.ended_at,
+            m.scheduled_start,
+            m.scheduled_end,
+            m.duration_seconds,
+            m.word_count,
+            m.app_name,
+            m.conferencing_url,
+            m.organizer,
+            m.calendar_name,
+            m.location,
+            m.calendar_account,
+            m.is_recurring as i64,
+            m.summary,
+            m.enhanced_notes,
+            m.user_notes,
+            m.post_meeting_notes,
+            action_items_json,
+            bookmarks_json,
+            people_json,
+            m.transcript_md,
+            m.refined_transcript_md,
+            speaker_aliases_json,
+            m.has_audio as i64,
+            m.audio_path,
+            m.folder_id,
+            m.pinned as i64,
+            m.template_id,
+            m.active_jsonl_path,
+            tags_json,
+            m.enhanced_notes_engine,
+            screen_scenes_json,
+            m.calendar_event_id,
+        ],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn get_meeting_conn(conn: &Connection, id: &str) -> Result<Option<MeetingRecord>> {
     conn.query_row(
         "SELECT id, title, started_at, ended_at, scheduled_start, scheduled_end,
@@ -2348,11 +2577,12 @@ pub(crate) fn list_meetings_conn(
 
 pub(crate) fn upsert_folder_conn(conn: &Connection, folder: &FolderRecord) -> Result<()> {
     conn.execute(
-        "INSERT OR REPLACE INTO folders (id, name, built_in, created_at)
-         VALUES (?1, ?2, ?3, ?4)",
+        "INSERT OR REPLACE INTO folders (id, name, emoji, built_in, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
             folder.id,
             folder.name,
+            folder.emoji,
             folder.built_in as i64,
             folder.created_at
         ],
@@ -2362,15 +2592,16 @@ pub(crate) fn upsert_folder_conn(conn: &Connection, folder: &FolderRecord) -> Re
 
 pub(crate) fn list_folders_conn(conn: &Connection) -> Result<Vec<FolderRecord>> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, built_in, created_at FROM folders ORDER BY created_at ASC, name ASC",
+        "SELECT id, name, emoji, built_in, created_at FROM folders ORDER BY created_at ASC, name ASC",
     )?;
     let rows = stmt
         .query_map([], |row| {
             Ok(FolderRecord {
                 id: row.get(0)?,
                 name: row.get(1)?,
-                built_in: row.get::<_, i64>(2)? != 0,
-                created_at: row.get(3)?,
+                emoji: row.get(2)?,
+                built_in: row.get::<_, i64>(3)? != 0,
+                created_at: row.get(4)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3016,6 +3247,7 @@ CREATE TABLE IF NOT EXISTS smart_links (
 CREATE TABLE IF NOT EXISTS folders (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
+    emoji TEXT,
     built_in INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
@@ -3082,6 +3314,8 @@ CREATE TABLE IF NOT EXISTS correction_events (
     corrected TEXT NOT NULL,
     app_name TEXT,
     bundle_id TEXT,
+    surface_scope TEXT,
+    verified_host TEXT,
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_correction_events_created_at ON correction_events(created_at DESC);
@@ -3413,6 +3647,8 @@ mod tests {
                 corrected: "Parakeet".to_string(),
                 app_name: Some("VS Code".to_string()),
                 bundle_id: Some("code.exe".to_string()),
+                surface_scope: None,
+                verified_host: None,
                 created_at: old.clone(),
             })
             .unwrap();
@@ -3506,5 +3742,229 @@ mod tests {
         assert_eq!(second.dictionary_skipped, 1);
         assert_eq!(second.smart_links_imported, 0);
         assert_eq!(second.smart_links_skipped, 1);
+    }
+
+    #[test]
+    fn delete_correction_event_removes_existing_row_and_returns_false_when_missing() {
+        let tmp = TempDir::new().unwrap();
+        let store = DataStore::open(&tmp.path().join("test.db")).unwrap();
+
+        let rec = CorrectionEventRecord {
+            id: "ce-undo-1".to_string(),
+            spoken: "I will".to_string(),
+            corrected: "I’ll".to_string(),
+            app_name: Some("Slack".to_string()),
+            bundle_id: Some("com.tinyspeck.slack".to_string()),
+            surface_scope: None,
+            verified_host: None,
+            created_at: Utc::now().to_rfc3339(),
+        };
+        store.insert_correction_event(&rec).unwrap();
+        assert_eq!(store.list_correction_events(None).unwrap().len(), 1);
+
+        assert!(store.delete_correction_event("ce-undo-1").unwrap());
+        assert!(store.list_correction_events(None).unwrap().is_empty());
+        assert!(!store.delete_correction_event("ce-undo-1").unwrap());
+        assert!(!store.delete_correction_event("missing-id").unwrap());
+
+        store
+            .insert_dictionary_word(&DictionaryWordRecord {
+                id: "w-manual".to_string(),
+                spoken: "grafanna".to_string(),
+                written: "Grafana".to_string(),
+                auto_learned: false,
+                suppressed: false,
+                created_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+
+        store
+            .insert_dictionary_word(&DictionaryWordRecord {
+                id: "w-undo-suppress".to_string(),
+                spoken: "grafanna".to_string(),
+                written: "Grafana".to_string(),
+                auto_learned: true,
+                suppressed: false,
+                created_at: Utc::now().to_rfc3339(),
+            })
+            .unwrap();
+        assert!(!store
+            .suppress_auto_learned_dictionary_word("w-manual", "grafanna", "Grafana")
+            .unwrap());
+        assert!(!store
+            .suppress_auto_learned_dictionary_word("w-undo-suppress", "grafanna", "Other")
+            .unwrap());
+        assert!(store
+            .suppress_auto_learned_dictionary_word("w-undo-suppress", " GRAFANNA ", "Grafana")
+            .unwrap());
+        assert!(!store
+            .suppress_auto_learned_dictionary_word("w-undo-suppress", "grafanna", "Grafana")
+            .unwrap());
+        assert!(store
+            .list_dictionary_words(false)
+            .unwrap()
+            .iter()
+            .all(|w| w.id != "w-undo-suppress"));
+        let suppressed_row = store
+            .list_dictionary_words(true)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.id == "w-undo-suppress")
+            .expect("suppressed row persists for re-learn prevention");
+        assert!(suppressed_row.suppressed);
+    }
+
+    #[test]
+    fn clear_personalization_rolls_back_and_closes_tx_on_late_abort() {
+        let tmp = TempDir::new().unwrap();
+        let store = DataStore::open(&tmp.path().join("abort_personalization.db")).unwrap();
+
+        {
+            let conn = store.conn.lock().expect("db mutex poisoned");
+            conn.execute_batch(
+                "INSERT INTO personalization_entities (
+                    id, value, entity_type, scope, confidence, positive_count, negative_count, is_user_pinned, is_suppressed, eligibility, updated_at
+                 ) VALUES ('pe-1', 'Grafana', 'customTerm', 'global', 0.9, 2, 0, 0, 0, 'eligible', '2026-12-17T00:00:00Z');
+                 INSERT INTO correction_events (
+                    id, spoken, corrected, created_at
+                 ) VALUES ('ce-1', 'I will', 'I''ll', '2026-12-17T00:00:00Z');
+                 CREATE TRIGGER fail_correction_events_delete BEFORE DELETE ON correction_events
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected abort');
+                 END;",
+            )
+            .unwrap();
+        }
+
+        assert!(store.clear_personalization().is_err());
+
+        {
+            let conn = store.conn.lock().expect("db mutex poisoned");
+            let pe_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM personalization_entities", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let ce_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM correction_events", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(pe_count, 1, "earlier table deletion must roll back");
+            assert_eq!(ce_count, 1);
+            conn.execute_batch("DROP TRIGGER fail_correction_events_delete;")
+                .unwrap();
+        }
+
+        // Retrying after the transient failure must not hit an open transaction error.
+        store.clear_personalization().unwrap();
+        let conn = store.conn.lock().expect("db mutex poisoned");
+        let pe_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM personalization_entities", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let ce_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM correction_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pe_after, 0);
+        assert_eq!(ce_after, 0);
+    }
+
+    #[test]
+    fn clear_all_rolls_back_and_closes_tx_on_late_abort() {
+        let tmp = TempDir::new().unwrap();
+        let store = DataStore::open(&tmp.path().join("abort_all.db")).unwrap();
+
+        {
+            let conn = store.conn.lock().expect("db mutex poisoned");
+            conn.execute_batch(
+                "INSERT INTO dictations (id, text, created_at) VALUES ('d-1', 'hello', '2026-12-17T00:00:00Z');
+                 INSERT INTO correction_events (id, spoken, corrected, created_at) VALUES ('ce-1', 'I will', 'I''ll', '2026-12-17T00:00:00Z');
+                 CREATE TRIGGER fail_all_late_delete BEFORE DELETE ON correction_events
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected abort');
+                 END;",
+            )
+            .unwrap();
+        }
+
+        let rev_before = store.company_graph_revision();
+        assert!(store.clear_all().is_err());
+        assert_eq!(store.company_graph_revision(), rev_before);
+
+        {
+            let conn = store.conn.lock().expect("db mutex poisoned");
+            let d_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM dictations", [], |r| r.get(0))
+                .unwrap();
+            let ce_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM correction_events", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(d_count, 1, "earlier dictations deletion must roll back");
+            assert_eq!(ce_count, 1);
+            conn.execute_batch("DROP TRIGGER fail_all_late_delete;")
+                .unwrap();
+        }
+
+        // Retrying clear_all must succeed without `cannot start a transaction within a transaction`.
+        store.clear_all().unwrap();
+        assert_eq!(store.company_graph_revision(), rev_before + 1);
+        let conn = store.conn.lock().expect("db mutex poisoned");
+        let d_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM dictations", [], |r| r.get(0))
+            .unwrap();
+        let ce_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM correction_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(d_after, 0);
+        assert_eq!(ce_after, 0);
+    }
+
+    #[test]
+    fn insert_dictionary_word_if_spoken_absent_guards_conflicts_and_suppressions() {
+        let tmp = TempDir::new().unwrap();
+        let store = DataStore::open(&tmp.path().join("dict_guard.db")).unwrap();
+
+        let make = |id: &str, spoken: &str, written: &str, auto_learned: bool, suppressed: bool| {
+            DictionaryWordRecord {
+                id: id.to_string(),
+                spoken: spoken.to_string(),
+                written: written.to_string(),
+                auto_learned,
+                suppressed,
+                created_at: "2026-12-17T00:00:00Z".to_string(),
+            }
+        };
+
+        assert!(!store
+            .insert_dictionary_word_if_spoken_absent(&make("e1", " ", "Thijs", true, false))
+            .unwrap());
+        assert!(!store
+            .insert_dictionary_word_if_spoken_absent(&make("e2", "same", "same", true, false))
+            .unwrap());
+
+        assert!(store
+            .insert_dictionary_word_if_spoken_absent(&make("w1", "teece", "Thys", false, false))
+            .unwrap());
+        assert!(!store
+            .insert_dictionary_word_if_spoken_absent(&make("w2", " Teece ", "Thijs", true, false))
+            .unwrap());
+        assert!(!store
+            .insert_dictionary_word_if_spoken_absent(&make("w3", "teece", "Thijs", true, true))
+            .unwrap());
+
+        // Unicode case collision and suppressed entry blocking.
+        assert!(store
+            .insert_dictionary_word_if_spoken_absent(&make("u1", "über", "Über", true, true))
+            .unwrap());
+        assert!(!store
+            .insert_dictionary_word_if_spoken_absent(&make("u2", "ÜBER", "Uber", true, false))
+            .unwrap());
+
+        let words = store.list_dictionary_words(true).unwrap();
+        assert_eq!(words.len(), 2);
+        let teece = words.iter().find(|w| w.spoken == "teece").unwrap();
+        assert_eq!(teece.written, "Thys");
+        assert!(!teece.auto_learned);
+        assert!(!teece.suppressed);
     }
 }

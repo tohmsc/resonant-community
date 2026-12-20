@@ -799,6 +799,20 @@ pub fn is_dictation_model_downloaded(models_root: &Path, model_id: &str) -> bool
     }
 }
 
+/// Whether `model_id` supports pause-committed speculative streaming during dictation,
+/// matching `supportsSpeculativeStreaming` on macOS (not Bark, only Cohere 2 Nano,
+/// excluding Cohere 2 Large, Cohere v1, Qwen3 fallback, and Nemotron 3.5 Lite).
+pub fn supports_speculative_streaming(model_id: &str) -> bool {
+    matches!(
+        model_id,
+        "cohere-transcribe-2-nano-q8"
+            | "parakeet-tdt-0.6b-v3"
+            | "parakeet-ultra-0.6b"
+            | "parakeet-unified-en-1120"
+            | "nemotron-unified-multilingual-int8"
+    )
+}
+
 /// Checks whether a meeting backend's underlying model weights are downloaded (cloud backends return `true`).
 pub fn is_meeting_backend_downloaded(models_root: &Path, backend_id: &str) -> bool {
     let Some(spec) = meeting_backend_spec(backend_id) else {
@@ -1025,5 +1039,31 @@ mod tests {
         assert!(qwen.supported_languages.contains(&"et"));
         assert!(!qwen.supported_languages.contains(&"ja"));
         assert!(!qwen.supported_languages.contains(&"zh"));
+    }
+
+    #[test]
+    fn supports_speculative_streaming_matches_mac_models() {
+        for spec in dictation_model_catalog() {
+            let expected = matches!(
+                spec.id,
+                "cohere-transcribe-2-nano-q8"
+                    | "parakeet-tdt-0.6b-v3"
+                    | "parakeet-ultra-0.6b"
+                    | "parakeet-unified-en-1120"
+                    | "nemotron-unified-multilingual-int8"
+            );
+            assert_eq!(
+                supports_speculative_streaming(spec.id),
+                expected,
+                "unexpected streaming eligibility for {}",
+                spec.id
+            );
+        }
+        assert!(!supports_speculative_streaming("cohere-transcribe-2-q8"));
+        assert!(!supports_speculative_streaming("cohere-transcribe-q8"));
+        assert!(!supports_speculative_streaming("nemotron-3.5-transcribe-lite"));
+        assert!(!supports_speculative_streaming("qwen3-asr-0.6b"));
+        assert!(!supports_speculative_streaming("underdog-bark-3.0-clean"));
+        assert!(!supports_speculative_streaming("unknown-model"));
     }
 }

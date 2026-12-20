@@ -1233,6 +1233,12 @@ impl ITNProcessor {
         // 2. Year patterns ("twenty twenty six" -> "2026", "nineteen ninety nine" -> "1999")
         text = protecting_year_patterns(&text, &mut replacements);
 
+        // 2.5. Convert spoken date ordinals into shielded numeral placeholders
+        //      before connector or ordinal passes can split them
+        //      (e.g. "fifth of january" -> "5th of january",
+        //      "January twenty eighth" -> "January 28th").
+        text = normalizing_date_ordinals(&text, &mut replacements);
+
         // 3. Number connectors ("ten and fifteen" -> "10 and 15", "ten to fifteen" -> "10 to 15")
         text = protecting_number_connectors(&text, &mut replacements);
 
@@ -1253,9 +1259,6 @@ impl ITNProcessor {
 
         // 7. Unit-anchored numeric fragments ("120 5 dollars" -> "$125")
         text = NumericFragmentRepair::repair(&text);
-
-        // 7.3. Spoken date ordinals ("fifth of january" -> "5th of january")
-        text = normalizing_date_ordinals(&text);
 
         // 7.5. Spoken fractions ("three quarters" -> "3/4", "two quarters" stays prose!),
         //      "two and a half" -> "2.5", "half a percent" -> "0.5 percent"
@@ -1359,32 +1362,25 @@ struct SimpleToken {
 }
 
 fn scan_word_tokens(text: &str, placeholders: &HashMap<String, String>) -> Vec<SimpleToken> {
+    scan_word_tokens_inner(text, placeholders, true)
+}
+
+/// Scans word tokens for date-ordinal and prose-ordinal passes without absorbing
+/// surrounding quotes/apostrophes (`'twenty first of March'` keeps `'twenty` split).
+fn scan_date_ordinal_tokens(text: &str, placeholders: &HashMap<String, String>) -> Vec<SimpleToken> {
+    scan_word_tokens_inner(text, placeholders, false)
+}
+
+fn scan_word_tokens_inner(
+    text: &str,
+    placeholders: &HashMap<String, String>,
+    include_apostrophes: bool,
+) -> Vec<SimpleToken> {
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
 
-    for (idx, ch) in text.char_indices() {
-        if ch.is_alphanumeric() || matches!(ch, '_' | '\'' | '’') {
-            if start.is_none() {
-                start = Some(idx);
-            }
-        } else if let Some(s) = start.take() {
-            let raw = &text[s..idx];
-            let (resolved, is_ph) = match placeholders.get(raw) {
-                Some(orig) => (
-                    orig.split_whitespace().next().unwrap_or(raw).to_lowercase(),
-                    true,
-                ),
-                None => (raw.to_lowercase(), false),
-            };
-            out.push(SimpleToken {
-                range: s..idx,
-                lower: resolved,
-                is_placeholder: is_ph,
-            });
-        }
-    }
-    if let Some(s) = start {
-        let raw = &text[s..];
+    let mut push_tok = |s: usize, e: usize| {
+        let raw = &text[s..e];
         let (resolved, is_ph) = match placeholders.get(raw) {
             Some(orig) => (
                 orig.split_whitespace().next().unwrap_or(raw).to_lowercase(),
@@ -1393,10 +1389,26 @@ fn scan_word_tokens(text: &str, placeholders: &HashMap<String, String>) -> Vec<S
             None => (raw.to_lowercase(), false),
         };
         out.push(SimpleToken {
-            range: s..text.len(),
+            range: s..e,
             lower: resolved,
             is_placeholder: is_ph,
         });
+    };
+
+    for (idx, ch) in text.char_indices() {
+        let is_tok = ch.is_alphanumeric()
+            || ch == '_'
+            || (include_apostrophes && matches!(ch, '\'' | '’'));
+        if is_tok {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take() {
+            push_tok(s, idx);
+        }
+    }
+    if let Some(s) = start {
+        push_tok(s, text.len());
     }
     out
 }
@@ -2769,6 +2781,14 @@ fn protecting_time_patterns(text: &str, replacements: &mut HashMap<String, Strin
         let has_explicit_ampm = ampm.is_some();
 
         if !has_explicit_ampm {
+            if compound_ordinal_follows_tens(
+                &text[tokens[i + 1].range.start..base_end],
+                base_end,
+                text,
+            ) {
+                i += 1;
+                continue;
+            }
             if let Some(prev_word) = word_before(span_start, text) {
                 if matches!(
                     prev_word.as_str(),
@@ -2908,6 +2928,15 @@ fn protecting_year_patterns(text: &str, replacements: &mut HashMap<String, Strin
         let span_start = tokens[i].range.start;
         let span_end = tokens[yp_end_idx].range.end;
 
+        if compound_ordinal_follows_tens(
+            &text[tokens[yp_start].range.start..span_end],
+            span_end,
+            text,
+        ) {
+            i += 1;
+            continue;
+        }
+
         if !is_classic
             && (NumberContext::currency_or_rate_follows(span_end, text)
                 || NumberContext::payment_verb_precedes(span_start, text))
@@ -3012,6 +3041,14 @@ fn protecting_number_connectors(text: &str, replacements: &mut HashMap<String, S
             i += 1;
             continue;
         };
+        if compound_ordinal_follows_tens(
+            &text[tokens[conn_idx + 1].range.start..tokens[end2].range.end],
+            tokens[end2].range.end,
+            text,
+        ) {
+            i += 1;
+            continue;
+        }
         if is_dig1 != is_dig2 {
             i += 1;
             continue;
@@ -3114,20 +3151,30 @@ fn normalizing_colloquial_hundreds(text: &str) -> String {
                     _ => None,
                 };
                 if let Some(t) = tens {
-                    let (ones, end_idx) = if i + 2 < tokens.len() {
+                    let (ones, end_idx, matched_ones) = if i + 2 < tokens.len() {
                         let gap = &text[tokens[i + 1].range.end..tokens[i + 2].range.start];
                         if is_plain_spaces(gap) || gap == "-" {
                             if let Some(o) = single_digit_word_value(&tokens[i + 2].lower) {
-                                (o, i + 2)
+                                (o, i + 2, true)
                             } else {
-                                (0, i + 1)
+                                (0, i + 1, false)
                             }
                         } else {
-                            (0, i + 1)
+                            (0, i + 1, false)
                         }
                     } else {
-                        (0, i + 1)
+                        (0, i + 1, false)
                     };
+                    if !matched_ones
+                        && compound_ordinal_follows_tens(
+                            &tokens[i + 1].lower,
+                            tokens[end_idx].range.end,
+                            text,
+                        )
+                    {
+                        i += 1;
+                        continue;
+                    }
                     let val = format!("{hundreds}{:02}", t + ones);
                     edits.push((tokens[i].range.start..tokens[end_idx].range.end, val));
                     i = end_idx + 1;
@@ -3252,13 +3299,17 @@ fn normalizing_digit_hundreds_plus_word_number(text: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Stage 7.3 & 7.5: Date ordinals, fractions, "and a half", "half a percent"
+// Stage 2.5 & 7.5: Date ordinals, fractions, "and a half", "half a percent"
 // ---------------------------------------------------------------------------
 
-const MONTHS: &[&str] = &[
-    "january", "february", "march", "april", "may", "june", "july", "august", "september",
-    "october", "november", "december",
-];
+fn month_max_days(month_lower: &str) -> Option<u64> {
+    match month_lower {
+        "january" | "march" | "may" | "july" | "august" | "october" | "december" => Some(31),
+        "april" | "june" | "september" | "november" => Some(30),
+        "february" => Some(29),
+        _ => None,
+    }
+}
 
 fn date_ordinal_value(word: &str) -> Option<u64> {
     match word {
@@ -3287,6 +3338,330 @@ fn date_ordinal_value(word: &str) -> Option<u64> {
     }
 }
 
+fn date_ordinal_ones_value(word: &str) -> Option<u64> {
+    date_ordinal_value(word).filter(|&v| v <= 9)
+}
+
+fn protected_simple_ordinal_value(word: &str) -> Option<u64> {
+    date_ordinal_value(word).filter(|&v| v <= 12)
+}
+
+const DATE_PREPOSITIONS: &[&str] = &[
+    "on", "in", "by", "until", "till", "from", "to", "before", "after", "for", "since",
+    "through", "thru", "of", "between", "and",
+];
+
+/// Noun heads that commonly pair with an unhyphenated preceding ordinal
+/// ("first responders", "second graders", "second clips") so phrases like
+/// "In May twenty first responders" aren't misread as "May 21st responders".
+const SHARED_ORDINAL_NOUN_HEADS: &[&str] = &[
+    "grader", "graders", "grade", "party", "parties", "base", "baseman", "basemen", "cousin",
+    "cousins", "class", "place", "edition", "editions", "prize", "prizes",
+];
+
+const FIRST_ONLY_ORDINAL_NOUN_HEADS: &[&str] = &[
+    "responder", "responders", "lady", "ladies", "aid", "timer", "timers", "draft", "drafts",
+    "name", "names", "hand",
+];
+
+const SECOND_ONLY_ORDINAL_NOUN_HEADS: &[&str] = &[
+    "chance", "chances", "thought", "thoughts", "opinion", "opinions", "hand", "clip", "clips",
+    "video", "videos", "ad", "ads", "spot", "spots", "delay", "delays", "pause", "pauses",
+    "timeout", "timeouts", "break", "breaks", "interval", "intervals", "burst", "bursts",
+    "window", "windows", "timer", "timers", "reel", "reels", "short", "shorts", "segment",
+    "segments", "take", "takes", "buffer", "buffers", "script", "scripts", "recording",
+    "recordings", "audio", "pitch", "pitches", "intro", "intros", "outro", "outros", "preview",
+    "previews", "teaser", "teasers", "rule",
+];
+
+fn is_date_boundary_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '-'
+}
+
+fn has_date_left_boundary(text: &str, start: usize) -> bool {
+    start == 0
+        || !text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(is_date_boundary_char)
+}
+
+fn has_date_right_boundary(text: &str, end: usize) -> bool {
+    end >= text.len()
+        || !text[end..]
+            .chars()
+            .next()
+            .is_some_and(is_date_boundary_char)
+}
+
+fn preceding_horizontal_word(before: usize, text: &str) -> Option<(&str, Range<usize>)> {
+    if before > text.len() || !text.is_char_boundary(before) {
+        return None;
+    }
+    let mut end = before;
+    for (idx, ch) in text[..before].char_indices().rev() {
+        if ch == ' ' || ch == '\t' {
+            end = idx;
+        } else {
+            break;
+        }
+    }
+    if end == before {
+        return None;
+    }
+    let mut start = end;
+    for (idx, ch) in text[..end].char_indices().rev() {
+        if ch.is_alphanumeric() || ch == '-' {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    if start < end {
+        Some((&text[start..end], start..end))
+    } else {
+        None
+    }
+}
+
+fn following_horizontal_word(after: usize, text: &str) -> Option<&str> {
+    if after >= text.len() || !text.is_char_boundary(after) {
+        return None;
+    }
+    let mut start = after;
+    for (rel, ch) in text[after..].char_indices() {
+        if ch == ' ' || ch == '\t' {
+            start = after + rel + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if start == after {
+        return None;
+    }
+    let mut end = start;
+    for (rel, ch) in text[start..].char_indices() {
+        if ch.is_alphabetic() {
+            end = start + rel + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end > start {
+        Some(&text[start..end])
+    } else {
+        None
+    }
+}
+
+fn is_preceded_by_date_month(index: usize, text: &str, allow_lowercase_may: bool) -> bool {
+    let Some((prev_word, prev_range)) = preceding_horizontal_word(index, text) else {
+        return false;
+    };
+    let lowered = prev_word.to_lowercase();
+    if month_max_days(&lowered).is_none() {
+        return false;
+    }
+    if lowered == "may" {
+        if allow_lowercase_may || prev_word.chars().next().is_some_and(|c| c.is_uppercase()) {
+            return true;
+        }
+        let Some((earlier_word, _)) = preceding_horizontal_word(prev_range.start, text) else {
+            return false;
+        };
+        return DATE_PREPOSITIONS.contains(&earlier_word.to_lowercase().as_str());
+    }
+    true
+}
+
+fn is_preceded_by_date_month_or_article(
+    index: usize,
+    text: &str,
+    allow_lowercase_may: bool,
+) -> bool {
+    if is_preceded_by_date_month(index, text, allow_lowercase_may) {
+        return true;
+    }
+    if let Some((prev_word, prev_range)) = preceding_horizontal_word(index, text) {
+        if prev_word.eq_ignore_ascii_case("the")
+            && is_preceded_by_date_month(prev_range.start, text, allow_lowercase_may)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn preceding_compound_tens_before(index: usize, text: &str) -> Option<(&str, Range<usize>)> {
+    if index > text.len() || !text.is_char_boundary(index) {
+        return None;
+    }
+    if text[..index].ends_with('-') {
+        let end = index - 1;
+        let mut start = end;
+        for (idx, ch) in text[..end].char_indices().rev() {
+            if ch.is_alphabetic() {
+                start = idx;
+            } else {
+                break;
+            }
+        }
+        if start < end
+            && (start == 0
+                || text[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c == ' ' || c == '\t'))
+        {
+            return Some((&text[start..end], start..end));
+        }
+        return None;
+    }
+    preceding_horizontal_word(index, text).filter(|(w, _)| !w.contains('-'))
+}
+
+fn following_of_month(after: usize, text: &str) -> bool {
+    if after >= text.len() || !text.is_char_boundary(after) {
+        return false;
+    }
+    let rest = &text[after..];
+    let ws1 = rest.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+    if ws1 == 0 {
+        return false;
+    }
+    let after_ws1 = &rest[ws1..];
+    if !after_ws1.get(..2).is_some_and(|s| s.eq_ignore_ascii_case("of")) {
+        return false;
+    }
+    let after_of = &after_ws1[2..];
+    let ws2 = after_of
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    if ws2 == 0 {
+        return false;
+    }
+    let after_ws2 = &after_of[ws2..];
+    let word_len = after_ws2
+        .char_indices()
+        .take_while(|(_, c)| c.is_alphabetic())
+        .last()
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    if word_len == 0 {
+        return false;
+    }
+    let month_word = after_ws2[..word_len].to_lowercase();
+    if month_max_days(&month_word).is_none() {
+        return false;
+    }
+    has_date_right_boundary(text, after + ws1 + 2 + ws2 + word_len)
+}
+
+fn is_blocked_ordinal_noun_phrase(trailing_ordinal_lower: &str, after: usize, text: &str) -> bool {
+    let Some(next_word) = following_horizontal_word(after, text) else {
+        return false;
+    };
+    let next_lower = next_word.to_lowercase();
+    match trailing_ordinal_lower {
+        "first" => {
+            SHARED_ORDINAL_NOUN_HEADS.contains(&next_lower.as_str())
+                || FIRST_ONLY_ORDINAL_NOUN_HEADS.contains(&next_lower.as_str())
+        }
+        "second" => {
+            SHARED_ORDINAL_NOUN_HEADS.contains(&next_lower.as_str())
+                || SECOND_ONLY_ORDINAL_NOUN_HEADS.contains(&next_lower.as_str())
+        }
+        _ => SHARED_ORDINAL_NOUN_HEADS.contains(&next_lower.as_str()),
+    }
+}
+
+fn date_ordinal_day_compound(tens_lower: &str, ones_lower: &str) -> Option<u64> {
+    let ones = date_ordinal_ones_value(ones_lower)?;
+    match tens_lower {
+        "twenty" => Some(20 + ones),
+        "thirty" => (ones == 1).then_some(31),
+        _ => None,
+    }
+}
+
+/// True when `phrase` ends in a tens word (`"twenty"`..`"ninety"`) and the text
+/// immediately following `upper_bound` continues into an ones-ordinal (`"first"`..`"ninth"`),
+/// as in `"between twenty and twenty first"` or `"Make two twenty second clips"`.
+fn compound_ordinal_follows_tens(phrase: &str, upper_bound: usize, text: &str) -> bool {
+    let Some(last_word) = phrase
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .rfind(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    if tens_word_value(&last_word.to_lowercase()).is_none() {
+        return false;
+    }
+    if upper_bound >= text.len() || !text.is_char_boundary(upper_bound) {
+        return false;
+    }
+    let tail = &text[upper_bound..];
+    let sep_len = if tail.starts_with('-') {
+        1
+    } else {
+        tail.bytes().take_while(|&b| b == b' ' || b == b'\t').count()
+    };
+    if sep_len == 0 {
+        return false;
+    }
+    let after_sep = &tail[sep_len..];
+    let word_len = after_sep
+        .char_indices()
+        .take_while(|(_, c)| c.is_alphabetic())
+        .last()
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    if word_len == 0 {
+        return false;
+    }
+    let candidate = after_sep[..word_len].to_lowercase();
+    if date_ordinal_ones_value(&candidate).is_none() {
+        return false;
+    }
+    match after_sep[word_len..].chars().next() {
+        None => true,
+        Some(c) => !(c.is_alphanumeric() || c == '_'),
+    }
+}
+
+impl ITNProcessor {
+    /// True when an ordinal match in `text` is part of a calendar date
+    /// (`"January 24th"`, `"January the 24th"`, `"5th of January"`, or `"January twenty fourth"`
+    /// when ITN is off) so automatic list formatting does not split date sentences into numbered items.
+    pub fn is_calendar_date_ordinal(range: Range<usize>, text: &str) -> bool {
+        if range.start >= range.end
+            || range.end > text.len()
+            || !text.is_char_boundary(range.start)
+            || !text.is_char_boundary(range.end)
+        {
+            return false;
+        }
+        let token = &text[range.clone()];
+        let is_numeric_ordinal = token.chars().next().is_some_and(|c| c.is_numeric());
+        if is_preceded_by_date_month_or_article(range.start, text, is_numeric_ordinal) {
+            return true;
+        }
+        if !is_numeric_ordinal {
+            if let Some((tens_word, tens_range)) = preceding_compound_tens_before(range.start, text)
+            {
+                if date_ordinal_day_compound(&tens_word.to_lowercase(), &token.to_lowercase())
+                    .is_some()
+                    && is_preceded_by_date_month_or_article(tens_range.start, text, true)
+                {
+                    return true;
+                }
+            }
+        }
+        following_of_month(range.end, text)
+    }
+}
+
 fn ordinal_numeral(day: u64) -> String {
     let suffix = match day % 100 {
         11..=13 => "th",
@@ -3300,9 +3675,16 @@ fn ordinal_numeral(day: u64) -> String {
     format!("{day}{suffix}")
 }
 
-fn normalizing_date_ordinals(text: &str) -> String {
-    let empty = HashMap::new();
-    let tokens = scan_word_tokens(text, &empty);
+fn normalizing_date_ordinals(text: &str, replacements: &mut HashMap<String, String>) -> String {
+    let after_pass1 = normalizing_date_ordinals_of_month(text, replacements);
+    normalizing_month_compound_date_ordinals(&after_pass1, replacements)
+}
+
+fn normalizing_date_ordinals_of_month(
+    text: &str,
+    replacements: &mut HashMap<String, String>,
+) -> String {
+    let tokens = scan_date_ordinal_tokens(text, replacements);
     if tokens.len() < 3 {
         return text.to_string();
     }
@@ -3310,36 +3692,145 @@ fn normalizing_date_ordinals(text: &str) -> String {
     let mut i = 0;
 
     while i + 2 < tokens.len() {
-        // Compound: `(twenty|thirty) <first..ninth> of <month>`
-        if matches!(tokens[i].lower.as_str(), "twenty" | "thirty")
-            && i + 3 < tokens.len()
+        // Compound: `<tens>([ \t]+|-) <ones-ordinal> of <month>`
+        // Consume the entire compound match even when day is invalid (e.g. "thirty second of march")
+        // so the trailing simple ordinal is never re-matched as "second of march".
+        if i + 3 < tokens.len()
+            && !tokens[i].is_placeholder
+            && !tokens[i + 1].is_placeholder
+            && !tokens[i + 2].is_placeholder
+            && !tokens[i + 3].is_placeholder
+            && tens_word_value(&tokens[i].lower).is_some()
+            && date_ordinal_ones_value(&tokens[i + 1].lower).is_some()
             && tokens[i + 2].lower == "of"
-            && MONTHS.contains(&tokens[i + 3].lower.as_str())
         {
-            let g1 = &text[tokens[i].range.end..tokens[i + 1].range.start];
-            let g2 = &text[tokens[i + 1].range.end..tokens[i + 2].range.start];
-            let g3 = &text[tokens[i + 2].range.end..tokens[i + 3].range.start];
-            if (is_plain_spaces(g1) || g1 == "-") && is_plain_spaces(g2) && is_plain_spaces(g3) {
-                if let Some(ones) = date_ordinal_value(&tokens[i + 1].lower).filter(|&v| v <= 9) {
-                    let base = if tokens[i].lower == "twenty" { 20 } else { 30 };
-                    edits.push((
-                        tokens[i].range.start..tokens[i + 1].range.end,
-                        ordinal_numeral(base + ones),
-                    ));
+            if let Some(max_day) = month_max_days(&tokens[i + 3].lower) {
+                let g1 = &text[tokens[i].range.end..tokens[i + 1].range.start];
+                let g2 = &text[tokens[i + 1].range.end..tokens[i + 2].range.start];
+                let g3 = &text[tokens[i + 2].range.end..tokens[i + 3].range.start];
+                if (is_plain_spaces(g1) || g1 == "-")
+                    && is_plain_spaces(g2)
+                    && is_plain_spaces(g3)
+                    && has_date_left_boundary(text, tokens[i].range.start)
+                    && has_date_right_boundary(text, tokens[i + 3].range.end)
+                {
+                    if let Some(day) =
+                        date_ordinal_day_compound(&tokens[i].lower, &tokens[i + 1].lower)
+                    {
+                        if day <= max_day {
+                            let ph = next_placeholder("dateord", replacements);
+                            replacements.insert(ph.clone(), ordinal_numeral(day));
+                            edits.push((tokens[i].range.start..tokens[i + 1].range.end, ph));
+                        }
+                    }
                     i += 4;
                     continue;
                 }
             }
         }
         // Simple: `<ordinal> of <month>`
-        if let Some(day) = date_ordinal_value(&tokens[i].lower) {
-            if tokens[i + 1].lower == "of"
-                && MONTHS.contains(&tokens[i + 2].lower.as_str())
-                && is_plain_spaces(&text[tokens[i].range.end..tokens[i + 1].range.start])
-                && is_plain_spaces(&text[tokens[i + 1].range.end..tokens[i + 2].range.start])
-            {
-                edits.push((tokens[i].range.clone(), ordinal_numeral(day)));
+        if !tokens[i].is_placeholder
+            && !tokens[i + 1].is_placeholder
+            && !tokens[i + 2].is_placeholder
+            && tokens[i + 1].lower == "of"
+            && is_plain_spaces(&text[tokens[i].range.end..tokens[i + 1].range.start])
+            && is_plain_spaces(&text[tokens[i + 1].range.end..tokens[i + 2].range.start])
+            && has_date_left_boundary(text, tokens[i].range.start)
+            && has_date_right_boundary(text, tokens[i + 2].range.end)
+        {
+            if let (Some(day), Some(max_day)) = (
+                date_ordinal_value(&tokens[i].lower),
+                month_max_days(&tokens[i + 2].lower),
+            ) {
+                if day <= max_day {
+                    let ph = next_placeholder("dateord", replacements);
+                    replacements.insert(ph.clone(), ordinal_numeral(day));
+                    edits.push((tokens[i].range.clone(), ph));
+                }
                 i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    apply_byte_edits(text, edits)
+}
+
+fn normalizing_month_compound_date_ordinals(
+    text: &str,
+    replacements: &mut HashMap<String, String>,
+) -> String {
+    let tokens = scan_date_ordinal_tokens(text, replacements);
+    if tokens.len() < 3 {
+        return text.to_string();
+    }
+    let mut edits = Vec::new();
+    let mut i = 0;
+
+    while i + 2 < tokens.len() {
+        if tokens[i].is_placeholder || !has_date_left_boundary(text, tokens[i].range.start) {
+            i += 1;
+            continue;
+        }
+        let Some(max_day) = month_max_days(&tokens[i].lower) else {
+            i += 1;
+            continue;
+        };
+
+        let (has_article, ord_start) = if !tokens[i + 1].is_placeholder
+            && tokens[i + 1].lower == "the"
+            && is_plain_spaces(&text[tokens[i].range.end..tokens[i + 1].range.start])
+        {
+            if i + 3 >= tokens.len()
+                || !is_plain_spaces(&text[tokens[i + 1].range.end..tokens[i + 2].range.start])
+            {
+                i += 1;
+                continue;
+            }
+            (true, i + 2)
+        } else if is_plain_spaces(&text[tokens[i].range.end..tokens[i + 1].range.start]) {
+            (false, i + 1)
+        } else {
+            i += 1;
+            continue;
+        };
+
+        if ord_start + 1 >= tokens.len()
+            || tokens[ord_start].is_placeholder
+            || tokens[ord_start + 1].is_placeholder
+        {
+            i += 1;
+            continue;
+        }
+        let g_compound = &text[tokens[ord_start].range.end..tokens[ord_start + 1].range.start];
+        if !(is_plain_spaces(g_compound) || g_compound == "-")
+            || !has_date_right_boundary(text, tokens[ord_start + 1].range.end)
+        {
+            i += 1;
+            continue;
+        }
+
+        if let Some(day) =
+            date_ordinal_day_compound(&tokens[ord_start].lower, &tokens[ord_start + 1].lower)
+        {
+            if day <= max_day {
+                let blocked = !has_article
+                    && g_compound != "-"
+                    && is_blocked_ordinal_noun_phrase(
+                        &tokens[ord_start + 1].lower,
+                        tokens[ord_start + 1].range.end,
+                        text,
+                    );
+                if !blocked {
+                    let ph = next_placeholder("dateord", replacements);
+                    replacements.insert(ph.clone(), ordinal_numeral(day));
+                    edits.push((
+                        tokens[ord_start].range.start..tokens[ord_start + 1].range.end,
+                        ph,
+                    ));
+                }
+                i = ord_start + 2;
                 continue;
             }
         }
@@ -3578,28 +4069,57 @@ fn protecting_magnitude_phrases(text: &str, replacements: &mut HashMap<String, S
     apply_byte_edits(text, edits)
 }
 
-const ORDINAL_ADJECTIVES: &[&str] = &[
-    "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth",
-    "eleventh", "twelfth",
-];
-
 fn protecting_ordinal_words(text: &str, replacements: &mut HashMap<String, String>) -> String {
-    let tokens = scan_word_tokens(text, replacements);
+    let tokens = scan_date_ordinal_tokens(text, replacements);
     let mut edits = Vec::new();
-    for i in 0..tokens.len() {
-        if tokens[i].is_placeholder || !ORDINAL_ADJECTIVES.contains(&tokens[i].lower.as_str()) {
-            continue;
-        }
-        if i > 0
-            && MONTHS.contains(&tokens[i - 1].lower.as_str())
-            && is_plain_spaces(&text[tokens[i - 1].range.end..tokens[i].range.start])
+    let mut i = 0;
+
+    while i < tokens.len() {
+        if i + 1 < tokens.len()
+            && !tokens[i].is_placeholder
+            && !tokens[i + 1].is_placeholder
+            && tens_word_value(&tokens[i].lower).is_some()
+            && date_ordinal_ones_value(&tokens[i + 1].lower).is_some()
         {
-            continue;
+            let gap = &text[tokens[i].range.end..tokens[i + 1].range.start];
+            if gap == "-" {
+                let range = tokens[i].range.start..tokens[i + 1].range.end;
+                let ph = next_placeholder("ord", replacements);
+                replacements.insert(ph.clone(), text[range.clone()].to_string());
+                edits.push((range, ph));
+                i += 2;
+                continue;
+            } else if is_plain_spaces(gap) {
+                // Shield each word separately so downstream shields still see
+                // the leading tens word after "a"/"and" and the trailing ordinal
+                // before prose "one" ("the twenty first one is ready").
+                let ph_tens = next_placeholder("ord", replacements);
+                replacements.insert(ph_tens.clone(), text[tokens[i].range.clone()].to_string());
+                edits.push((tokens[i].range.clone(), ph_tens));
+
+                let ph_ones = next_placeholder("ord", replacements);
+                replacements.insert(
+                    ph_ones.clone(),
+                    text[tokens[i + 1].range.clone()].to_string(),
+                );
+                edits.push((tokens[i + 1].range.clone(), ph_ones));
+                i += 2;
+                continue;
+            }
         }
-        let ph = next_placeholder("ord", replacements);
-        replacements.insert(ph.clone(), text[tokens[i].range.clone()].to_string());
-        edits.push((tokens[i].range.clone(), ph));
+
+        if !tokens[i].is_placeholder
+            && protected_simple_ordinal_value(&tokens[i].lower).is_some()
+            && !is_preceded_by_date_month(tokens[i].range.start, text, false)
+        {
+            let ph = next_placeholder("ord", replacements);
+            replacements.insert(ph.clone(), text[tokens[i].range.clone()].to_string());
+            edits.push((tokens[i].range.clone(), ph));
+        }
+
+        i += 1;
     }
+
     apply_byte_edits(text, edits)
 }
 
@@ -4674,6 +5194,388 @@ mod tests {
         assert_eq!(
             PhoneNumberRecomposer::recompose("Dial +1 415 555 1234 ext 99", PhoneStyle::Hyphenated),
             "Dial +1 415-555-1234 ext. 99"
+        );
+    }
+
+    #[test]
+    fn converts_month_followed_by_compound_date_ordinal() {
+        let itn = ITNProcessor::new();
+        assert_eq!(
+            itn.process_default("Great. On January twenty eighth, I refuse to spend time."),
+            "Great. On January 28th, I refuse to spend time."
+        );
+        assert_eq!(
+            itn.process_default("Great. On January twenty-eighth, I refuse to spend time."),
+            "Great. On January 28th, I refuse to spend time."
+        );
+        assert_eq!(
+            itn.process_default("On January the twenty eighth, I refuse to spend time."),
+            "On January the 28th, I refuse to spend time."
+        );
+        assert_eq!(
+            itn.process_default("On January the twenty-eighth, I refuse to spend time."),
+            "On January the 28th, I refuse to spend time."
+        );
+        assert_eq!(
+            itn.process_default("On March thirty first, we ship."),
+            "On March 31st, we ship."
+        );
+        assert_eq!(
+            itn.process_default("On March thirty first twenty twenty six, we ship."),
+            "On March 31st 2026, we ship."
+        );
+        assert_eq!(
+            itn.process_default("On May twenty second, we launch."),
+            "On May 22nd, we launch."
+        );
+        assert_eq!(
+            itn.process_default("from the fifth of January to January twenty eighth"),
+            "from the 5th of January to January 28th"
+        );
+    }
+
+    #[test]
+    fn impossible_calendar_date_ordinals_do_not_convert() {
+        let itn = ITNProcessor::new();
+        assert_eq!(
+            itn.process_default("thirty second of march"),
+            "thirty second of march"
+        );
+        assert_eq!(
+            itn.process_default("forty second of march"),
+            "forty second of march"
+        );
+        assert_eq!(
+            itn.process_default("February thirty first"),
+            "February thirty first"
+        );
+        assert_eq!(
+            itn.process_default("April thirty first"),
+            "April thirty first"
+        );
+        assert_eq!(
+            itn.process_default("May thirty second"),
+            "May thirty second"
+        );
+    }
+
+    #[test]
+    fn standalone_compound_ordinals_are_not_split_by_nemo() {
+        let itn = ITNProcessor::new();
+        assert_eq!(
+            itn.process_default("twenty second remote"),
+            "twenty second remote"
+        );
+        assert_eq!(
+            itn.process_default("in the twenty second."),
+            "in the twenty second."
+        );
+        assert_eq!(
+            itn.process_default("twenty first century"),
+            "twenty first century"
+        );
+        assert_eq!(
+            itn.process_default("forty second street"),
+            "forty second street"
+        );
+        assert_eq!(
+            itn.process_default("on the twenty-eighth"),
+            "on the twenty-eighth"
+        );
+        assert_eq!(
+            itn.process_default("the twenty first one is ready"),
+            "the twenty first one is ready"
+        );
+        assert_eq!(
+            itn.process_default("the twenty-first one is ready"),
+            "the twenty-first one is ready"
+        );
+    }
+
+    #[test]
+    fn second_durations_never_become_twenty_second_or_thirty_second_ordinal() {
+        let itn = ITNProcessor::new();
+        assert_eq!(
+            itn.process_default("a twenty second video"),
+            "a twenty second video"
+        );
+        assert_eq!(
+            itn.process_default("a thirty second clip"),
+            "a thirty second clip"
+        );
+        assert_eq!(
+            itn.process_default("Make two twenty second clips"),
+            "Make 2 twenty second clips"
+        );
+        assert_eq!(
+            itn.process_default("Record three thirty-second videos"),
+            "Record 3 thirty-second videos"
+        );
+        assert_eq!(
+            itn.process_default("Make two sixty second clips"),
+            "Make 2 sixty second clips"
+        );
+        assert_eq!(
+            itn.process_default("Make fifteen twenty second clips"),
+            "Make 15 twenty second clips"
+        );
+        assert_eq!(
+            itn.process_default("wait twenty seconds before retrying"),
+            "wait 20 seconds before retrying"
+        );
+    }
+
+    #[test]
+    fn month_plus_count_before_ordinal_noun_phrase_does_not_fabricate_date() {
+        let itn = ITNProcessor::new();
+        assert_eq!(
+            itn.process_default("In May twenty first responders received awards"),
+            "In May twenty first responders received awards"
+        );
+        assert_eq!(
+            itn.process_default("In January twenty second graders arrived"),
+            "In January twenty second graders arrived"
+        );
+        assert_eq!(
+            itn.process_default("In May twenty second clips performed best"),
+            "In May twenty second clips performed best"
+        );
+        // Explicit comma, article, or hyphen still reads as a date.
+        assert_eq!(
+            itn.process_default("On January twenty first, responders arrived"),
+            "On January 21st, responders arrived"
+        );
+        assert_eq!(
+            itn.process_default("On January twenty-first responders arrived"),
+            "On January 21st responders arrived"
+        );
+        assert_eq!(
+            itn.process_default("On January the twenty first responders arrived"),
+            "On January the 21st responders arrived"
+        );
+    }
+
+    #[test]
+    fn automatic_bullets_do_not_split_calendar_date_ordinals() {
+        use crate::text_processing::{PostProcessingConfiguration, PostProcessor, TextFormatter};
+
+        let configuration = PostProcessingConfiguration {
+            remove_fillers_enabled: false,
+            remove_false_starts_enabled: false,
+            itn_enabled: true,
+            auto_punctuation_enabled: true,
+            bullet_points_enabled: true,
+            ..Default::default()
+        };
+
+        let mixed = PostProcessor::run(
+            "On January twenty fourth we review fourth quarter earnings",
+            &configuration,
+            &[],
+            None,
+            &[],
+            None,
+        )
+        .text;
+        assert_eq!(mixed, "On January 24th we review fourth quarter earnings.");
+
+        let range = PostProcessor::run(
+            "From January twenty fourth to February twenty eighth we ship",
+            &configuration,
+            &[],
+            None,
+            &[],
+            None,
+        )
+        .text;
+        assert_eq!(range, "From January 24th to February 28th we ship.");
+
+        let of_month = PostProcessor::run(
+            "Between the fifth of January and the eighth of February we ship",
+            &configuration,
+            &[],
+            None,
+            &[],
+            None,
+        )
+        .text;
+        assert_eq!(
+            of_month,
+            "Between the 5th of January and the 8th of February we ship."
+        );
+
+        let lowercase_may_range = PostProcessor::run(
+            "Between may twenty fourth and may twenty eighth we ship",
+            &configuration,
+            &[],
+            None,
+            &[],
+            None,
+        )
+        .text;
+        assert_eq!(
+            lowercase_may_range,
+            "Between may 24th and may 28th we ship."
+        );
+
+        let direct_lowercase_may =
+            TextFormatter::finalize("Ship may 24th or may 28th", true, false, true, None);
+        assert_eq!(direct_lowercase_may, "Ship may 24th or may 28th");
+
+        // Genuine ordinal lists still format normally.
+        assert_eq!(
+            TextFormatter::finalize(
+                "In May, first buy milk second call john",
+                true,
+                false,
+                true,
+                None
+            ),
+            "In May,\n1. Buy milk\n2. Call john"
+        );
+    }
+
+    #[test]
+    fn number_connectors_do_not_split_trailing_compound_ordinals() {
+        let itn = ITNProcessor::new();
+        assert_eq!(
+            itn.process_default("from January twenty to twenty eighth"),
+            "from January 20 to twenty eighth"
+        );
+        assert_eq!(
+            itn.process_default("between twenty and twenty first"),
+            "between 20 and twenty first"
+        );
+        assert_eq!(
+            itn.process_default("from twenty to twenty third of march"),
+            "from 20 to 23rd of march"
+        );
+    }
+
+    #[test]
+    fn preceding_month_check_requires_word_boundary_and_disambiguates_modal_may() {
+        let itn = ITNProcessor::new();
+        assert_eq!(itn.process_default("dismay first"), "dismay first");
+        assert_eq!(
+            itn.process_default("you may first want to check"),
+            "you may first want to check"
+        );
+        assert_eq!(
+            itn.process_default("In January, first we test."),
+            "In January, first we test."
+        );
+        assert_eq!(
+            itn.process_default("schedule it for may fifth"),
+            "schedule it for may 5"
+        );
+        assert_eq!(
+            itn.process_default("Move it to may fifth"),
+            "Move it to may 5"
+        );
+        assert_eq!(
+            itn.process_default("from may first to may fifth"),
+            "from may 1 to may 5"
+        );
+        assert_eq!(
+            itn.process_default("between may first and may fifth"),
+            "between may 1 and may 5"
+        );
+        assert_eq!(
+            itn.process_default("May fifth is the deadline"),
+            "May 5 is the deadline"
+        );
+    }
+
+    #[test]
+    fn compound_ordinal_does_not_bridge_newlines_or_spaced_dash() {
+        let mut newline_replacements = HashMap::new();
+        let newline_protected =
+            protecting_ordinal_words("I need twenty\nfirst let's check", &mut newline_replacements);
+        assert!(
+            newline_protected.contains("twenty\n__resonantord"),
+            "unexpected: {newline_protected}"
+        );
+        let mut newline_vals: Vec<String> = newline_replacements.into_values().collect();
+        newline_vals.sort();
+        assert_eq!(newline_vals, vec!["first"]);
+
+        let mut dash_replacements = HashMap::new();
+        let dash_protected = protecting_ordinal_words(
+            "I need twenty - first let's check",
+            &mut dash_replacements,
+        );
+        assert!(
+            dash_protected.contains("twenty - __resonantord"),
+            "unexpected: {dash_protected}"
+        );
+        let mut dash_vals: Vec<String> = dash_replacements.into_values().collect();
+        dash_vals.sort();
+        assert_eq!(dash_vals, vec!["first"]);
+    }
+
+    #[test]
+    fn handles_utf8_quoted_compounds_and_itn_disabled_date_bullets() {
+        use crate::text_processing::{PostProcessingConfiguration, PostProcessor, TextFormatter};
+
+        let itn = ITNProcessor::new();
+
+        // Non-ASCII immediately following an ordinal in bullet detection must never panic.
+        assert_eq!(
+            TextFormatter::finalize("first 😊", true, false, true, None),
+            "First 😊"
+        );
+        assert_eq!(
+            TextFormatter::finalize("second 中文", true, false, true, None),
+            "Second 中文"
+        );
+
+        // Quoted compound dates convert valid days and reject impossible ones without falling back
+        // to the trailing simple ordinal.
+        assert_eq!(
+            itn.process_default("He said 'twenty first of March is fine'"),
+            "He said '21st of March is fine'"
+        );
+        assert_eq!(
+            itn.process_default("He said 'thirty second of March'"),
+            "He said 'thirty second of March'"
+        );
+        assert_eq!(
+            itn.process_default("On 'January twenty eighth'"),
+            "On 'January 28th'"
+        );
+
+        // With ITN disabled and bullets enabled, spoken compound date ordinals stay out of lists.
+        let itn_off = PostProcessingConfiguration {
+            remove_fillers_enabled: false,
+            remove_false_starts_enabled: false,
+            itn_enabled: false,
+            auto_punctuation_enabled: true,
+            bullet_points_enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            PostProcessor::run(
+                "From January twenty fourth to February twenty eighth we ship",
+                &itn_off,
+                &[],
+                None,
+                &[],
+                None,
+            )
+            .text,
+            "From January twenty fourth to February twenty eighth we ship."
+        );
+        assert_eq!(
+            PostProcessor::run(
+                "From January twenty-fourth to February the twenty-eighth we ship",
+                &itn_off,
+                &[],
+                None,
+                &[],
+                None,
+            )
+            .text,
+            "From January twenty-fourth to February the twenty-eighth we ship."
         );
     }
 }

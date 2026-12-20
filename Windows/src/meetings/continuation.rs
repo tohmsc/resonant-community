@@ -331,6 +331,9 @@ impl ContinuationCandidate {
                 trimmed.to_string()
             }
         };
+        let app_name = trimmed_non_empty(rec.app_name.as_deref());
+        let conferencing_url = trimmed_non_empty(rec.conferencing_url.as_deref())
+            .or_else(|| infer_google_meet_url_from_title(app_name.as_deref(), &rec.title));
         Some(Self {
             id: rec.id.clone(),
             title,
@@ -339,8 +342,8 @@ impl ContinuationCandidate {
             scheduled_start: rec.scheduled_start.as_deref().and_then(parse_utc),
             scheduled_end: rec.scheduled_end.as_deref().and_then(parse_utc),
             calendar_event_id: trimmed_non_empty(rec.calendar_event_id.as_deref()),
-            conferencing_url: trimmed_non_empty(rec.conferencing_url.as_deref()),
-            app_name: trimmed_non_empty(rec.app_name.as_deref()),
+            conferencing_url,
+            app_name,
             active_jsonl_path: trimmed_non_empty(rec.active_jsonl_path.as_deref()),
         })
     }
@@ -397,6 +400,9 @@ impl MeetingContinuationMatcher {
                 ) {
                     continue;
                 }
+                if has_conflicting_url(cand, target_normalized_url.as_deref()) {
+                    continue;
+                }
                 let age = (target.now - cand.reference_end()).num_seconds();
                 let scheduled_grace_end =
                     cand.scheduled_end.unwrap_or(cand.started_at) + ChronoDuration::seconds(3600);
@@ -422,7 +428,7 @@ impl MeetingContinuationMatcher {
                 {
                     continue;
                 }
-                let Some(cand_url) = normalize_lifecycle_url(cand.conferencing_url.as_deref())
+                let Some(cand_url) = candidate_normalized_url(cand)
                 else {
                     continue;
                 };
@@ -463,6 +469,9 @@ impl MeetingContinuationMatcher {
                 {
                     continue;
                 }
+                if is_ambiguous_google_meet_candidate(cand, target_normalized_url.as_deref()) {
+                    continue;
+                }
                 if (target.now - cand.reference_end()).num_seconds() <= INTERRUPTED_WINDOW_SECS {
                     return Some(ContinuationMatch {
                         entry_id: cand.id.clone(),
@@ -486,6 +495,7 @@ impl MeetingContinuationMatcher {
                 }
                 if has_conflicting_calendar(cand, target_event_id.as_deref(), target.scheduled_start)
                     || has_conflicting_url(cand, target_normalized_url.as_deref())
+                    || is_ambiguous_google_meet_candidate(cand, target_normalized_url.as_deref())
                 {
                     continue;
                 }
@@ -637,11 +647,36 @@ fn same_calendar_event_id(lhs: &str, rhs: &str) -> bool {
             .eq_ignore_ascii_case(canonical_calendar_event_key(rhs))
 }
 
+fn infer_google_meet_url_from_title(app_name: Option<&str>, title: &str) -> Option<String> {
+    app_name
+        .is_some_and(|a| a.trim().eq_ignore_ascii_case("Google Meet"))
+        .then(|| {
+            crate::meetings::detector::extract_google_meet_code(&title.to_ascii_lowercase())
+                .map(|code| format!("https://meet.google.com/{code}"))
+        })
+        .flatten()
+}
+
+fn candidate_normalized_url(cand: &ContinuationCandidate) -> Option<String> {
+    normalize_lifecycle_url(cand.conferencing_url.as_deref())
+        .or_else(|| infer_google_meet_url_from_title(cand.app_name.as_deref(), &cand.title))
+}
+
+fn is_ambiguous_google_meet_candidate(
+    cand: &ContinuationCandidate,
+    target_normalized_url: Option<&str>,
+) -> bool {
+    target_normalized_url.is_some()
+        && candidate_normalized_url(cand).is_none()
+        && cand
+            .app_name
+            .as_deref()
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case("Google Meet"))
+}
+
 fn has_conflicting_url(cand: &ContinuationCandidate, target_normalized_url: Option<&str>) -> bool {
-    let (Some(target_url), Some(cand_url)) = (
-        target_normalized_url,
-        normalize_lifecycle_url(cand.conferencing_url.as_deref()),
-    ) else {
+    let (Some(target_url), Some(cand_url)) = (target_normalized_url, candidate_normalized_url(cand))
+    else {
         return false;
     };
     cand_url != target_url
@@ -1138,5 +1173,130 @@ mod tests {
         assert_eq!(merged_aliases.get("Speaker 1").map(String::as_str), Some("Alice"));
         assert!(md.unwrap().contains("**Speaker 3** (2:04)"));
         assert_eq!(wc, 5);
+    }
+
+    #[test]
+    fn calendar_and_interrupted_tiers_reject_conflicting_or_ambiguous_google_meet_rooms() {
+        let now = Utc::now();
+
+        // Tier 1: URL-less calendar event shared by Meet Room A and Room B must reject conflicting room URLs.
+        let mut cal_room_a = cand(
+            "m-cal-a",
+            "Meet - aaa-bbbb-ccc",
+            now - ChronoDuration::minutes(15),
+            Some(now - ChronoDuration::minutes(2)),
+        );
+        cal_room_a.app_name = Some("Google Meet".to_string());
+        cal_room_a.calendar_event_id = Some("ev-sync".to_string());
+        cal_room_a.conferencing_url = Some("https://meet.google.com/aaa-bbbb-ccc".to_string());
+        assert!(MeetingContinuationMatcher::match_target(
+            &ContinuationTarget {
+                calendar_event_id: Some("ev-sync".to_string()),
+                scheduled_start: None,
+                conferencing_url: Some("https://meet.google.com/xyz-uvwx-rst".to_string()),
+                detected_app_name: Some("Google Meet".to_string()),
+                interrupted_meeting_id: None,
+                last_auto_stopped_meeting_id: None,
+                now,
+            },
+            std::slice::from_ref(&cal_room_a),
+        )
+        .is_none());
+        assert_eq!(
+            MeetingContinuationMatcher::match_target(
+                &ContinuationTarget {
+                    calendar_event_id: Some("ev-sync".to_string()),
+                    scheduled_start: None,
+                    conferencing_url: Some("https://meet.google.com/aaa-bbbb-ccc".to_string()),
+                    detected_app_name: Some("Google Meet".to_string()),
+                    interrupted_meeting_id: None,
+                    last_auto_stopped_meeting_id: None,
+                    now,
+                },
+                std::slice::from_ref(&cal_room_a),
+            )
+            .map(|m| m.entry_id),
+            Some("m-cal-a".to_string())
+        );
+
+        // Tier 1 also rejects when Room A's code exists only in its title.
+        let mut cal_title_a = cal_room_a;
+        cal_title_a.id = "m-cal-title-a".to_string();
+        cal_title_a.conferencing_url = None;
+        assert!(MeetingContinuationMatcher::match_target(
+            &ContinuationTarget {
+                calendar_event_id: Some("ev-sync".to_string()),
+                scheduled_start: None,
+                conferencing_url: Some("https://meet.google.com/xyz-uvwx-rst".to_string()),
+                detected_app_name: Some("Google Meet".to_string()),
+                interrupted_meeting_id: None,
+                last_auto_stopped_meeting_id: None,
+                now,
+            },
+            std::slice::from_ref(&cal_title_a),
+        )
+        .is_none());
+
+        // Tier 3: interrupted Google Meet candidate infers its room from title and rejects Room B.
+        let mut int_title_a = cand(
+            "m-int-title-a",
+            "Meet - aaa-bbbb-ccc - Microsoft Edge",
+            now - ChronoDuration::minutes(10),
+            Some(now - ChronoDuration::minutes(3)),
+        );
+        int_title_a.app_name = Some("Google Meet".to_string());
+        int_title_a.conferencing_url = None;
+        assert!(MeetingContinuationMatcher::match_target(
+            &ContinuationTarget {
+                calendar_event_id: None,
+                scheduled_start: None,
+                conferencing_url: Some("https://meet.google.com/xyz-uvwx-rst".to_string()),
+                detected_app_name: Some("Google Meet".to_string()),
+                interrupted_meeting_id: Some("m-int-title-a".to_string()),
+                last_auto_stopped_meeting_id: None,
+                now,
+            },
+            std::slice::from_ref(&int_title_a),
+        )
+        .is_none());
+        assert_eq!(
+            MeetingContinuationMatcher::match_target(
+                &ContinuationTarget {
+                    calendar_event_id: None,
+                    scheduled_start: None,
+                    conferencing_url: Some("https://meet.google.com/aaa-bbbb-ccc".to_string()),
+                    detected_app_name: Some("Google Meet".to_string()),
+                    interrupted_meeting_id: Some("m-int-title-a".to_string()),
+                    last_auto_stopped_meeting_id: None,
+                    now,
+                },
+                std::slice::from_ref(&int_title_a),
+            )
+            .map(|m| m.entry_id),
+            Some("m-int-title-a".to_string())
+        );
+
+        // Tier 3: ambiguous URL-less Google Meet candidate without a title room code must not attach to Room B.
+        let mut int_ambiguous = cand(
+            "m-int-ambig",
+            "Google Meet Sync",
+            now - ChronoDuration::minutes(10),
+            Some(now - ChronoDuration::minutes(3)),
+        );
+        int_ambiguous.app_name = Some("Google Meet".to_string());
+        int_ambiguous.conferencing_url = None;
+        assert!(MeetingContinuationMatcher::match_target(
+            &ContinuationTarget {
+                calendar_event_id: None,
+                scheduled_start: None,
+                conferencing_url: Some("https://meet.google.com/xyz-uvwx-rst".to_string()),
+                detected_app_name: Some("Google Meet".to_string()),
+                interrupted_meeting_id: Some("m-int-ambig".to_string()),
+                last_auto_stopped_meeting_id: None,
+                now,
+            },
+            std::slice::from_ref(&int_ambiguous),
+        )
+        .is_none());
     }
 }

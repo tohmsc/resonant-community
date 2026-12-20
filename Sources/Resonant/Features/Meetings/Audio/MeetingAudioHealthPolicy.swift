@@ -1,23 +1,47 @@
 import Foundation
 
+enum MeetingSystemAudioIssueReason: Equatable, Sendable {
+    case noAudioDetected
+    case captureFailed
+
+    var companionHealthMessage: String {
+        switch self {
+        case .noAudioDetected:
+            return "Not hearing the other side. Check System Settings > Screen & System Audio."
+        case .captureFailed:
+            return "System audio capture failed. Check System Settings > Screen & System Audio."
+        }
+    }
+
+    var notchErrorMessage: String {
+        switch self {
+        case .noAudioDetected:
+            return "Not hearing other side — check System Settings › Screen & System Audio"
+        case .captureFailed:
+            return "System audio capture failed — check System Settings › Screen & System Audio"
+        }
+    }
+}
+
 /// Pure, testable health thresholds and decision logic for meeting audio
 /// capture (both microphone and system audio), mirroring `CaptureStallPolicy`
 /// so problems are caught in seconds rather than hanging silently for a whole call.
 enum MeetingAudioHealthPolicy {
     static let micFirstBufferGraceSeconds: TimeInterval = 3.0
     static let micStalledAfterSeconds: TimeInterval = 4.0
-    static let micDigitalSilenceRestartAfterSeconds: TimeInterval = 3.5
-    static let micDigitalSilenceWarningAfterSeconds: TimeInterval = 3.0
+    static let micDigitalSilenceRestartAfterSeconds: TimeInterval = 5.0
+    static let micDigitalSilenceWarningAfterSeconds: TimeInterval = 5.0
     static let maxMicRestartAttempts = 2
     static let maxMicDigitalSilenceRestarts = 1
 
     static let systemTapFirstBufferGraceSeconds: TimeInterval = 4.0
+    static let systemTapStalledAfterSeconds: TimeInterval = 4.0
     static let systemTapPostRestartGraceSeconds: TimeInterval = 3.0
-    static let systemSilenceStartGraceSeconds: TimeInterval = 4.0
-    /// Cumulative seconds of active mic speech with `systemLevel == 0` before
+    static let systemSilenceStartGraceSeconds: TimeInterval = 8.0
+    /// Cumulative seconds of active mic speech with silent system audio before
     /// tripping the silent-system-audio warning (not reset by brief pauses).
-    static let systemSilenceCumulativeMicSeconds: TimeInterval = 10.0
-    static let systemSilenceMicGate: Float = 0.01
+    static let systemSilenceCumulativeMicSeconds: TimeInterval = 30.0
+    static let systemSilenceMicGate: Float = 0.04
     static let nonZeroAudioFloor: Float = 1e-6
 
     enum MicHealthDecision: Equatable, Sendable {
@@ -82,42 +106,59 @@ enum MeetingAudioHealthPolicy {
         private(set) var cumulativeMicActiveSeconds: TimeInterval = 0
         private(set) var didRestartStalledTap: Bool = false
         private(set) var secondsSinceTapStart: TimeInterval = 0
+        private(set) var lastObservedBufferCount: Int = 0
+        private(set) var secondsSinceLastBufferAdvance: TimeInterval = 0
         private(set) var isTripped: Bool = false
+        private(set) var hasEverSeenSystemAudio: Bool = false
 
         init() {}
 
-        mutating func resetForTapRestart() {
+        mutating func resetForTapRestart(isDeviceSwitch: Bool = false) {
             secondsSinceTapStart = 0
+            lastObservedBufferCount = 0
+            secondsSinceLastBufferAdvance = 0
             cumulativeMicActiveSeconds = 0
-            isTripped = false
-            didRestartStalledTap = true
+            hasEverSeenSystemAudio = false
+            didRestartStalledTap = !isDeviceSwitch
+        }
+
+        mutating func markTripped() {
+            isTripped = true
         }
 
         mutating func tick(
             dt: TimeInterval,
             isPaused: Bool,
+            isRestarting: Bool = false,
             micLevel: Float,
             systemLevel: Float,
-            receivedBufferCount: Int
+            receivedBufferCount: Int,
+            hasReceivedNonZeroAudio: Bool = false
         ) -> SystemHealthDecision {
-            guard !isPaused else { return .healthy }
+            guard !isPaused, !isRestarting else {
+                if receivedBufferCount > lastObservedBufferCount {
+                    lastObservedBufferCount = receivedBufferCount
+                }
+                secondsSinceLastBufferAdvance = 0
+                return .healthy
+            }
 
             let step = max(0, dt)
             secondsSinceTapStart += step
 
-            if systemLevel > 0 {
-                cumulativeMicActiveSeconds = 0
-                if isTripped {
-                    isTripped = false
-                    return .recovered
-                }
-                return .healthy
+            let buffersAdvanced = receivedBufferCount > lastObservedBufferCount
+            if buffersAdvanced {
+                lastObservedBufferCount = receivedBufferCount
+                secondsSinceLastBufferAdvance = 0
+            } else {
+                secondsSinceLastBufferAdvance += step
             }
 
             if receivedBufferCount == 0 {
                 if !didRestartStalledTap && secondsSinceTapStart >= systemTapFirstBufferGraceSeconds {
                     didRestartStalledTap = true
                     secondsSinceTapStart = 0
+                    secondsSinceLastBufferAdvance = 0
                     return .restartStalledTap
                 }
                 if didRestartStalledTap && !isTripped && secondsSinceTapStart >= systemTapPostRestartGraceSeconds {
@@ -127,9 +168,34 @@ enum MeetingAudioHealthPolicy {
                 return .healthy
             }
 
-            if secondsSinceTapStart >= systemSilenceStartGraceSeconds,
-               micLevel > systemSilenceMicGate,
-               systemLevel == 0 {
+            if !buffersAdvanced {
+                if !didRestartStalledTap && secondsSinceLastBufferAdvance >= systemTapStalledAfterSeconds {
+                    didRestartStalledTap = true
+                    secondsSinceTapStart = 0
+                    secondsSinceLastBufferAdvance = 0
+                    return .restartStalledTap
+                }
+                if didRestartStalledTap && !isTripped && secondsSinceLastBufferAdvance >= systemTapPostRestartGraceSeconds {
+                    isTripped = true
+                    return .tripSilentSystem
+                }
+                return .healthy
+            }
+
+            let sawSystemAudio = hasReceivedNonZeroAudio || systemLevel > 0
+            if sawSystemAudio {
+                hasEverSeenSystemAudio = true
+                cumulativeMicActiveSeconds = 0
+                if isTripped {
+                    isTripped = false
+                    return .recovered
+                }
+                return .healthy
+            }
+
+            if !hasEverSeenSystemAudio,
+               secondsSinceTapStart >= systemSilenceStartGraceSeconds,
+               micLevel >= systemSilenceMicGate {
                 cumulativeMicActiveSeconds += step
                 if !isTripped && cumulativeMicActiveSeconds >= systemSilenceCumulativeMicSeconds {
                     isTripped = true

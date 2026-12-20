@@ -11,8 +11,9 @@ final class Qwen3AudioAdapter: Transcriber, @unchecked Sendable {
 
     let id = "qwen3-asr-0.6b"
     let displayName = "Qwen3 ASR"
-    let description = "30 languages · Apple Neural Engine · ~1.7 GB"
-    let downloadSizeBytes: Int64 = 1_750_000_000
+    let description = "30 languages · Apple Neural Engine · \(ModelFileManifest.qwen3AsrF32.approximateSizeText)"
+    let downloadSizeBytes: Int64 = ModelFileManifest.qwen3AsrF32.totalBytes
+    let preservesVerifiedDownloadOnLoadTimeout = true
     let modelURL: URL? = URL(string: "https://huggingface.co/FluidInference/qwen3-asr-0.6b-coreml")
     let supportedLanguageCodes: Set<String> = [
         "zh", "en", "yue", "ar", "de", "fr", "es", "pt", "id", "it",
@@ -22,29 +23,35 @@ final class Qwen3AudioAdapter: Transcriber, @unchecked Sendable {
     let supportsAutoLanguageDetection = true
 
     private var manager: Qwen3AsrManager?
+    private var holdsSharedRef = false
+    private var loadGeneration: UInt64 = 0
     private let lock = NSLock()
+
+    deinit {
+        if lock.withLock({ holdsSharedRef }) {
+            Task { await MeetingSharedModelStore.shared.releaseQwen3() }
+        }
+    }
 
     var isLoaded: Bool {
         lock.withLock { manager != nil }
     }
 
     var isDownloaded: Bool {
-        let dir = Qwen3AsrModels.defaultCacheDirectory()
+        let root = Qwen3AsrModels.repoCacheDirectory()
         let fm = FileManager.default
-        let modelDirectories = [
-            Qwen3AsrModels.Files.audioEncoderFile,
-            Qwen3AsrModels.Files.decoderStatefulFile,
-        ]
-        let modelBundlesReady = modelDirectories.allSatisfy { fileName in
-            let url = dir.appendingPathComponent(fileName)
-            var isDirectory: ObjCBool = false
-            return fm.fileExists(atPath: url.path, isDirectory: &isDirectory)
-                && isDirectory.boolValue
-                && fm.fileExists(atPath: url.appendingPathComponent("coremldata.bin").path)
+        return ModelFileManifest.qwen3AsrF32.files.allSatisfy { file in
+            let url = root.appendingPathComponent(file.path)
+            return fm.fileExists(atPath: url.path)
+                && ResumableModelDownloader.fileSize(url) == file.size
         }
-        return modelBundlesReady
-            && fm.fileExists(atPath: dir.appendingPathComponent(Qwen3AsrModels.Files.embeddingsFile).path)
-            && fm.fileExists(atPath: dir.appendingPathComponent(Qwen3AsrModels.Files.vocabularyFile).path)
+    }
+
+    func verifyDownloadedIntegrity() async throws -> DownloadedModelIntegrity {
+        try await ResumableModelDownloader.verifyManifest(
+            .qwen3AsrF32,
+            in: Qwen3AsrModels.repoCacheDirectory()
+        )
     }
 
     var requiresDownload: Bool { true }
@@ -67,11 +74,39 @@ final class Qwen3AudioAdapter: Transcriber, @unchecked Sendable {
 
     func load() async throws {
         guard !isLoaded else { return }
-        let dir = Qwen3AsrModels.defaultCacheDirectory()
-        let mgr = Qwen3AsrManager()
-        try await mgr.loadModels(from: dir)
-        try await Self.warmUp(mgr)
-        lock.withLock { manager = mgr }
+        guard isDownloaded else {
+            throw TranscriberError.notDownloaded
+        }
+        let generation = lock.withLock { loadGeneration }
+        let mgr = try await MeetingSharedModelStore.shared.acquireQwen3()
+        var ownsAcquisition = true
+        do {
+            try await Self.warmUp(mgr)
+            let shouldRelease: Bool = lock.withLock {
+                guard self.loadGeneration == generation,
+                      !AppTerminationGate.isTerminating,
+                      self.manager == nil else {
+                    return true
+                }
+                self.manager = mgr
+                self.holdsSharedRef = true
+                return false
+            }
+            if shouldRelease {
+                ownsAcquisition = false
+                await MeetingSharedModelStore.shared.releaseQwen3()
+                if !isLoaded {
+                    throw CancellationError()
+                }
+            } else {
+                ownsAcquisition = false
+            }
+        } catch {
+            if ownsAcquisition {
+                await MeetingSharedModelStore.shared.releaseQwen3()
+            }
+            throw error
+        }
     }
 
     private static func warmUp(_ manager: Qwen3AsrManager) async throws {
@@ -113,10 +148,18 @@ final class Qwen3AudioAdapter: Transcriber, @unchecked Sendable {
     }
 
     func unload() {
-        let releaseHandle = lock.withLock {
-            TranscriberAudioSupport.detachForOffMainRelease(&manager)
+        let (releaseHandle, shouldRelease) = lock.withLock {
+            () -> (TranscriberAudioSupport.OffMainReleaseHandle?, Bool) in
+            loadGeneration &+= 1
+            let handle = TranscriberAudioSupport.detachForOffMainRelease(&manager)
+            let held = holdsSharedRef
+            holdsSharedRef = false
+            return (handle, held)
         }
         TranscriberAudioSupport.releaseOffMain(releaseHandle)
+        if shouldRelease {
+            Task { await MeetingSharedModelStore.shared.releaseQwen3() }
+        }
     }
 
     /// Without this the registry's load-failure recovery re-runs the same failing

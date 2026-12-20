@@ -96,4 +96,96 @@ final class AppEnvironmentTests: XCTestCase {
         XCTAssertEqual(AppEnvironment.development.defaultsSuiteName(infoDictionary: byBundleID), "org.resonant.community.dev")
         XCTAssertEqual(AppEnvironment.development.keychainServiceName(infoDictionary: byBundleID), "org.resonant.community.dev")
     }
+
+    func testCommunityDistributionIsolatesStorageLocalAPIAndHostedDefaults() {
+        let communityInfo: [String: Any] = [
+            "ResonantDistribution": "community",
+            "CFBundleIdentifier": "org.resonant.community",
+        ]
+        let officialInfo: [String: Any] = [
+            "CFBundleIdentifier": "com.resonance.resonant",
+        ]
+
+        // Application Support & SwiftData store isolation
+        XCTAssertEqual(AppSupportPaths.directoryName(infoDictionary: communityInfo), "Resonant Community")
+        XCTAssertEqual(AppSupportPaths.directoryName(infoDictionary: officialInfo), "Resonant")
+        XCTAssertEqual(
+            DataStore.resolvedStoreURL(override: nil, infoDictionary: communityInfo)
+                .deletingLastPathComponent().lastPathComponent,
+            "Resonant Community"
+        )
+        XCTAssertEqual(
+            DataStore.resolvedStoreURL(override: nil, infoDictionary: officialInfo)
+                .deletingLastPathComponent().lastPathComponent,
+            "Resonant"
+        )
+
+        // Local API port/token isolation
+        let home = URL(fileURLWithPath: "/tmp/resonant-home-fixture", isDirectory: true)
+        XCTAssertEqual(
+            LocalAPIServer.defaultPortFileURL(homeDirectory: home, infoDictionary: communityInfo).path,
+            "/tmp/resonant-home-fixture/.resonant-community/api.port"
+        )
+        XCTAssertEqual(
+            LocalAPIServer.defaultTokenFileURL(homeDirectory: home, infoDictionary: communityInfo).path,
+            "/tmp/resonant-home-fixture/.resonant-community/api.token"
+        )
+        XCTAssertEqual(
+            LocalAPIServer.defaultTokenFileURL(homeDirectory: home, infoDictionary: officialInfo).path,
+            "/tmp/resonant-home-fixture/.resonant/api.token"
+        )
+
+        // Unconfigured Community auth & self-host endpoint fail closed (never fall back to onresonant.com)
+        XCTAssertNil(
+            AppEnvironment.production.configuredAuthBaseURL(
+                processEnvironment: [:],
+                infoDictionary: communityInfo
+            )
+        )
+        XCTAssertEqual(
+            AppEnvironment.production.authBaseURL(
+                processEnvironment: [:],
+                infoDictionary: communityInfo
+            ),
+            AppEnvironment.unconfiguredAuthBaseURL
+        )
+        XCTAssertEqual(
+            AppEnvironment.production.configuredAuthBaseURL(
+                processEnvironment: [AppEnvironment.ProcessEnvironmentKey.authBaseURL: "https://auth.example.com"],
+                infoDictionary: communityInfo
+            )?.absoluteString,
+            "https://auth.example.com"
+        )
+        XCTAssertEqual(
+            SelfHostEndpointConfig.defaultServerURL(infoDictionary: communityInfo),
+            SelfHostEndpointConfig.unconfiguredCommunityServerURL
+        )
+        XCTAssertFalse(
+            SelfHostEndpointConfig.canSendCloudCredential(
+                to: SelfHostEndpointConfig.defaultServerURL,
+                approvedCustomOrigin: nil,
+                infoDictionary: communityInfo
+            )
+        )
+        XCTAssertTrue(
+            SelfHostEndpointConfig.canSendCloudCredential(
+                to: "https://selfhost.example.com",
+                approvedCustomOrigin: "https://selfhost.example.com",
+                infoDictionary: communityInfo
+            )
+        )
+        XCTAssertNil(
+            SetupDeepLinkParser.parse(
+                URL(string: "resonant-community://setup?token=rst_test")!,
+                infoDictionary: communityInfo
+            )
+        )
+        XCTAssertEqual(
+            SetupDeepLinkParser.parse(
+                URL(string: "resonant-community://setup?token=rst_test&server=https%3A%2F%2Fselfhost.example.com")!,
+                infoDictionary: communityInfo
+            )?.serverURL,
+            "https://selfhost.example.com"
+        )
+    }
 }

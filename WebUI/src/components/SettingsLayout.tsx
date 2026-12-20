@@ -372,7 +372,7 @@ export function SettingsSidebarNav({
       )}
       {searching && result.sections.length > 0 && (
         <div className="sl-side-group">
-          <div className="nav-h eyebrow" id="side-settings-sections">Sections</div>
+          <div className="nav-h nav-sec-t" id="side-settings-sections">Sections</div>
           <nav className="nav sl-side-hits" aria-labelledby="side-settings-sections">
             {result.sections.map((s) => (
               <button

@@ -41,8 +41,8 @@ impl From<serde_json::Error> for BridgeError {
     }
 }
 
-/// Exact 1:1 mirror of `BRIDGE_METHODS` in `WebUI/src/bridge.ts` (202 methods).
-pub const SUPPORTED_BRIDGE_METHODS: [&str; 202] = [
+/// Exact 1:1 mirror of `BRIDGE_METHODS` in `WebUI/src/bridge.ts` (203 methods).
+pub const SUPPORTED_BRIDGE_METHODS: [&str; 203] = [
     "home.snapshot",
     "settings.get",
     "settings.set",
@@ -64,6 +64,7 @@ pub const SUPPORTED_BRIDGE_METHODS: [&str; 202] = [
     "meetings.continue",
     "meetings.stop",
     "meetings.dismiss",
+    "meetings.setEventHidden",
     "meetings.join",
     "meetings.startRoom",
     "meetings.pause",
@@ -393,6 +394,18 @@ pub async fn dispatch_bridge_rpc(
     params: &Map<String, Value>,
     request_generation: Option<u64>,
 ) -> Result<Value, BridgeError> {
+    dispatch_bridge_rpc_with_mic_epoch(state, surface, method, params, request_generation, None)
+        .await
+}
+
+pub(crate) async fn dispatch_bridge_rpc_with_mic_epoch(
+    state: Arc<AppState>,
+    surface: Surface,
+    method: &str,
+    params: &Map<String, Value>,
+    request_generation: Option<u64>,
+    mic_test_epoch: Option<u64>,
+) -> Result<Value, BridgeError> {
     if !surface_allows_method(surface, method) {
         return Err(BridgeError::new(format!(
             "Method '{method}' is not available on this surface."
@@ -533,7 +546,9 @@ pub async fn dispatch_bridge_rpc(
         | "onboarding.selectMic"
         | "onboarding.downloadModel"
         | "onboarding.skipPractice"
-        | "onboarding.finish" => bridge_settings::handle(state, surface, method, params).await,
+        | "onboarding.finish" => {
+            bridge_settings::handle(state, surface, method, params, mic_test_epoch).await
+        }
 
         // --- Meetings / Companion / Calendar / Templates / Webhooks ---
         "meetings.today"
@@ -542,6 +557,7 @@ pub async fn dispatch_bridge_rpc(
         | "meetings.continue"
         | "meetings.stop"
         | "meetings.dismiss"
+        | "meetings.setEventHidden"
         | "meetings.join"
         | "meetings.startRoom"
         | "meetings.pause"

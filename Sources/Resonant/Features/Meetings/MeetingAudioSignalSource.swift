@@ -114,18 +114,19 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
         runningInputDeviceUIDSignals = uidsStream
         activeProcessBundleIDSignals = processStream
         activeOutputProcessBundleIDSignals = outputProcessStream
+        continuation = capturedContinuation
+        runningUIDsContinuation = capturedUIDsContinuation
+        activeProcessBundleIDsContinuation = capturedProcessContinuation
+        activeOutputProcessBundleIDsContinuation = capturedOutputProcessContinuation
 
         listenerQueue.setSpecific(key: Self.queueKey, value: ObjectIdentifier(self))
 
-        listenerQueue.sync {
-            continuation = capturedContinuation
-            runningUIDsContinuation = capturedUIDsContinuation
-            activeProcessBundleIDsContinuation = capturedProcessContinuation
-            activeOutputProcessBundleIDsContinuation = capturedOutputProcessContinuation
-            installSystemDeviceListener()
-            installProcessListListener()
-            refreshObservedDevices(emitIfChanged: false)
-            startPollingFallback()
+        listenerQueue.async { [weak self] in
+            guard let self else { return }
+            self.installSystemDeviceListener()
+            self.installProcessListListener()
+            self.refreshObservedDevices(emitIfChanged: false)
+            self.startPollingFallback()
         }
     }
 
@@ -282,7 +283,7 @@ final class CoreAudioMeetingAudioSignalSource: MeetingAudioSignalSource, @unchec
     private func startPollingFallback() {
         guard pollTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: listenerQueue)
-        timer.schedule(deadline: .now() + .seconds(5), repeating: .seconds(5), leeway: .seconds(1))
+        timer.schedule(deadline: .now() + .seconds(30), repeating: .seconds(30), leeway: .seconds(5))
         timer.setEventHandler { [weak self] in
             self?.refreshObservedDevices(emitIfChanged: true)
         }

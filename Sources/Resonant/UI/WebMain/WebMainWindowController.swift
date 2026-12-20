@@ -11,6 +11,8 @@ enum WebMainWindow {
 
     /// The `window.webkit.messageHandlers` name every web surface talks to.
     static let scriptMessageHandlerName = "resonant"
+    /// Shared WebKit process pool so all Resonant web surfaces reuse one WebContent backing pool.
+    @MainActor static let sharedProcessPool = WKProcessPool()
 
     static func bundledIndexURL(
         mainBundleResourceURL: URL? = Bundle.main.resourceURL,
@@ -100,17 +102,21 @@ final class WebMainWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private var webView: WKWebView?
     private var bridge: WebUIBridge?
+    var hasLiveWebSurfaceForTesting: Bool { webView != nil }
     private var messageProxy: WeakScriptMessageHandlerProxy?
     /// For the nonisolated `deinit`: set and cleared on the main actor only.
     nonisolated(unsafe) private var registeredContentController: WKUserContentController?
+    nonisolated(unsafe) private var idleTeardownTask: Task<Void, Never>?
 
     deinit {
+        idleTeardownTask?.cancel()
         if let registeredContentController {
             WebHostTeardown.removeScriptMessageHandler(named: WebMainWindow.scriptMessageHandlerName, from: registeredContentController)
         }
     }
 
     func show(appState: AppState, route: WebNavigationRoute? = nil, activate: Bool = true) {
+        cancelIdleTeardown()
         if let window {
             if activate {
                 window.makeKeyAndOrderFront(nil)
@@ -133,6 +139,7 @@ final class WebMainWindowController: NSObject, NSWindowDelegate {
         let proxy = WeakScriptMessageHandlerProxy(target: bridge)
 
         let config = WKWebViewConfiguration()
+        config.processPool = WebMainWindow.sharedProcessPool
         config.userContentController.addUserScript(Self.windowRadiusUserScript())
         config.userContentController.addScriptMessageHandler(proxy, contentWorld: .page, name: WebMainWindow.scriptMessageHandlerName)
         #if DEBUG
@@ -199,6 +206,7 @@ final class WebMainWindowController: NSObject, NSWindowDelegate {
 
     /// Releases the window, web view and bridge; the next `show` builds fresh ones.
     func tearDown() {
+        cancelIdleTeardown()
         if let registeredContentController {
             registeredContentController.removeScriptMessageHandler(forName: WebMainWindow.scriptMessageHandlerName, contentWorld: .page)
         }
@@ -213,18 +221,55 @@ final class WebMainWindowController: NSObject, NSWindowDelegate {
         messageProxy = nil
     }
 
+    func tearDownIfHidden() {
+        // Only tear down an explicitly closed window; minimized or occluded windows
+        // may still hold unsaved in-memory editor drafts (e.g. meeting notes).
+        guard let window = self.window, !window.isVisible, !window.isMiniaturized else { return }
+        tearDown()
+    }
+
+    private func scheduleIdleTeardown() {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(600))
+            guard !Task.isCancelled, let self else { return }
+            guard let window = self.window, !window.isVisible, !window.isMiniaturized else { return }
+            self.tearDown()
+        }
+    }
+
+    private func cancelIdleTeardown() {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
+    }
+
     // MARK: NSWindowDelegate
 
     func windowWillClose(_ notification: Notification) {
-        bridge?.setVisible(false)
+        bridge?.setVisible(false, cancelAuxiliaryCapture: true)
+        scheduleIdleTeardown()
     }
 
     func windowDidMiniaturize(_ notification: Notification) {
-        bridge?.setVisible(false)
+        bridge?.setVisible(false, cancelAuxiliaryCapture: false)
     }
 
     func windowDidDeminiaturize(_ notification: Notification) {
-        bridge?.setVisible(true)
+        cancelIdleTeardown()
+        let visible = window?.occlusionState.contains(.visible) ?? true
+        bridge?.setVisible(visible, cancelAuxiliaryCapture: false)
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow, win === self.window else { return }
+        let visible = win.isVisible && !win.isMiniaturized && win.occlusionState.contains(.visible)
+        bridge?.setVisible(visible, cancelAuxiliaryCapture: false)
+        if visible {
+            cancelIdleTeardown()
+            bridge?.refreshIfMissedPushWhileHidden()
+        } else if !win.isVisible && !win.isMiniaturized {
+            scheduleIdleTeardown()
+        }
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -232,9 +277,12 @@ final class WebMainWindowController: NSObject, NSWindowDelegate {
         bridge?.refreshIfMissedPushWhileHidden()
     }
 
-    func windowDidChangeOcclusionState(_ notification: Notification) {
-        guard window?.isVisible == true, window?.occlusionState.contains(.visible) == true else { return }
-        bridge?.refreshIfMissedPushWhileHidden()
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        updateWindowCornerRadius(0)
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        updateWindowCornerRadius(Self.windowCornerRadiusPx)
     }
 
     // MARK: Window chrome
@@ -246,10 +294,21 @@ final class WebMainWindowController: NSObject, NSWindowDelegate {
         return 10
     }
 
-    /// Injects `--win-radius` before the page paints so bottom-corner cards
-    /// match the native macOS window border concentrically.
+    static func windowRadiusScriptSource(radiusPx: Int) -> String {
+        "document.documentElement.style.setProperty('--win-radius', '\(radiusPx)px');"
+    }
+
+    /// Injects `--win-radius` before the page paints so floating surfaces and
+    /// bottom-corner cards match the native macOS window border concentrically.
     static func windowRadiusUserScript() -> WKUserScript {
-        let source = "document.documentElement.style.setProperty('--win-radius', '\(windowCornerRadiusPx)px');"
-        return WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+        WKUserScript(
+            source: windowRadiusScriptSource(radiusPx: windowCornerRadiusPx),
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+    }
+
+    private func updateWindowCornerRadius(_ radiusPx: Int) {
+        webView?.evaluateJavaScript(Self.windowRadiusScriptSource(radiusPx: radiusPx))
     }
 }

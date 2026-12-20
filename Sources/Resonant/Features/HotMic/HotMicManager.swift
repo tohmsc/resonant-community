@@ -424,11 +424,14 @@ final class HotMicManager {
         bufferTimestamp.withLock { $0 = Date() }
 
         levelPollingTask?.cancel()
-        levelPollingTask = Task { [weak self] in
+        levelPollingTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(50))
-                guard let self, self.isActive || self.isPaused == false else { continue }
-                self.audioLevel = levelRef.withLock { $0 }
+                guard !Task.isCancelled, let self, self.isActive, !self.isPaused else { break }
+                let nextLevel = levelRef.withLock { $0 }
+                if (nextLevel == 0 && self.audioLevel != 0) || abs(nextLevel - self.audioLevel) >= 0.004 {
+                    self.audioLevel = nextLevel
+                }
             }
         }
     }
@@ -559,7 +562,7 @@ final class HotMicManager {
             )
             if AudioObjectGetPropertyData(id, &uidAddr, 0, nil, &uidSize, &uidValue) == noErr,
                let uidValue,
-               (uidValue.takeUnretainedValue() as String) == uid {
+               (uidValue.takeRetainedValue() as String) == uid {
                 targetDeviceID = id
                 break
             }

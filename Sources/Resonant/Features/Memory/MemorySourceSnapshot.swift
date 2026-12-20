@@ -199,6 +199,22 @@ enum MemorySourceSnapshotBuilder {
 
     // MARK: - Active Transcript Loading
 
+    static func resolveActiveTranscriptFile(
+        refinedPath: String?,
+        originalPath: String?,
+        markdownPath: String?,
+        appSupportRoot: URL = AppSupportPaths.resonantRoot(),
+        fileManager: FileManager = .default
+    ) -> (kind: String, url: URL)? {
+        activeTranscriptCandidates(
+            refinedPath: refinedPath,
+            originalPath: originalPath,
+            markdownPath: markdownPath,
+            appSupportRoot: appSupportRoot,
+            fileManager: fileManager
+        ).first
+    }
+
     static func loadActiveTranscript(
         refinedPath: String?,
         originalPath: String?,
@@ -206,22 +222,40 @@ enum MemorySourceSnapshotBuilder {
         appSupportRoot: URL = AppSupportPaths.resonantRoot(),
         fileManager: FileManager = .default
     ) -> (kind: String, content: String?) {
-        let candidates: [(kind: String, rawPath: String?)] = [
-            ("refined", refinedPath),
-            ("original", originalPath),
-            ("markdown", markdownPath),
-        ]
-        for (kind, rawPath) in candidates {
-            guard let trimmed = rawPath?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !trimmed.isEmpty else { continue }
-            let url = resolvePath(trimmed, root: appSupportRoot)
-            guard fileManager.fileExists(atPath: url.path),
-                  let content = try? String(contentsOf: url, encoding: .utf8) else {
+        for (kind, url) in activeTranscriptCandidates(
+            refinedPath: refinedPath,
+            originalPath: originalPath,
+            markdownPath: markdownPath,
+            appSupportRoot: appSupportRoot,
+            fileManager: fileManager
+        ) {
+            guard let content = try? String(contentsOf: url, encoding: .utf8) else {
                 continue
             }
             return (kind, content)
         }
         return ("none", nil)
+    }
+
+    private static func activeTranscriptCandidates(
+        refinedPath: String?,
+        originalPath: String?,
+        markdownPath: String?,
+        appSupportRoot: URL,
+        fileManager: FileManager
+    ) -> [(kind: String, url: URL)] {
+        let candidates: [(kind: String, rawPath: String?)] = [
+            ("refined", refinedPath),
+            ("original", originalPath),
+            ("markdown", markdownPath),
+        ]
+        return candidates.compactMap { kind, rawPath in
+            guard let trimmed = rawPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else { return nil }
+            let url = resolvePath(trimmed, root: appSupportRoot)
+            guard fileManager.fileExists(atPath: url.path) else { return nil }
+            return (kind, url)
+        }
     }
 
     private static func resolvePath(_ path: String, root: URL) -> URL {
@@ -233,28 +267,79 @@ enum MemorySourceSnapshotBuilder {
 
     // MARK: - Deterministic Canonical Revision Hashing
 
+    static func meetingMetadataHash(for meeting: MeetingEntry, activeTranscriptKind: String) -> String {
+        var hasher = SHA256()
+        hashMeetingMetadata(
+            into: &hasher,
+            id: meeting.id,
+            displayTitle: meeting.displayTitle,
+            startedAt: meeting.startedAt,
+            organizerName: meeting.organizerName,
+            attendeeNames: meeting.attendeeNames,
+            attendeeEmails: meeting.attendeeEmails,
+            speakerAliases: meeting.speakerAliases,
+            userNotes: meeting.userNotes,
+            postMeetingNotes: meeting.postMeetingNotes,
+            actionItems: meeting.actionItems,
+            activeTranscriptKind: activeTranscriptKind
+        )
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
     static func revisionHash(for meeting: MemorySourceSnapshot.MeetingSnapshot) -> String {
         var hasher = SHA256()
-        func feed(_ tag: String, _ value: String) {
-            hasher.update(data: Data("\(tag):\(value.utf8.count):".utf8))
-            hasher.update(data: Data(value.utf8))
-            hasher.update(data: Data("\n".utf8))
-        }
+        hashMeetingMetadata(
+            into: &hasher,
+            id: meeting.id,
+            displayTitle: meeting.displayTitle,
+            startedAt: meeting.startedAt,
+            organizerName: meeting.organizerName,
+            attendeeNames: meeting.attendeeNames,
+            attendeeEmails: meeting.attendeeEmails,
+            speakerAliases: meeting.speakerAliases,
+            userNotes: meeting.userNotes,
+            postMeetingNotes: meeting.postMeetingNotes,
+            actionItems: meeting.actionItems,
+            activeTranscriptKind: meeting.activeTranscriptKind
+        )
+        feedHashField(&hasher, "transcript_bytes", meeting.activeTranscriptContent ?? "")
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
 
-        feed("type", "meeting")
-        feed("id", meeting.id.uuidString.lowercased())
-        feed("title", meeting.displayTitle)
-        feed("started_at", String(format: "%.3f", meeting.startedAt.timeIntervalSince1970))
-        feed("organizer", meeting.organizerName ?? "")
-        feed("attendee_names", meeting.attendeeNames.joined(separator: "\u{1F}"))
-        feed("attendee_emails", meeting.attendeeEmails.joined(separator: "\u{1F}"))
+    private static func feedHashField(_ hasher: inout SHA256, _ tag: String, _ value: String) {
+        hasher.update(data: Data("\(tag):\(value.utf8.count):".utf8))
+        hasher.update(data: Data(value.utf8))
+        hasher.update(data: Data("\n".utf8))
+    }
 
-        let sortedAliases = meeting.speakerAliases.keys.sorted().map { "\($0)=\(meeting.speakerAliases[$0] ?? "")" }
-        feed("speaker_aliases", sortedAliases.joined(separator: "\u{1F}"))
-        feed("user_notes", meeting.userNotes ?? "")
-        feed("post_meeting_notes", meeting.postMeetingNotes ?? "")
+    private static func hashMeetingMetadata(
+        into hasher: inout SHA256,
+        id: UUID,
+        displayTitle: String,
+        startedAt: Date,
+        organizerName: String?,
+        attendeeNames: [String],
+        attendeeEmails: [String],
+        speakerAliases: [String: String],
+        userNotes: String?,
+        postMeetingNotes: String?,
+        actionItems: [MeetingActionItem],
+        activeTranscriptKind: String
+    ) {
+        feedHashField(&hasher, "type", "meeting")
+        feedHashField(&hasher, "id", id.uuidString.lowercased())
+        feedHashField(&hasher, "title", displayTitle)
+        feedHashField(&hasher, "started_at", String(format: "%.3f", startedAt.timeIntervalSince1970))
+        feedHashField(&hasher, "organizer", organizerName ?? "")
+        feedHashField(&hasher, "attendee_names", attendeeNames.joined(separator: "\u{1F}"))
+        feedHashField(&hasher, "attendee_emails", attendeeEmails.joined(separator: "\u{1F}"))
 
-        let actionItemsCanonical = meeting.actionItems.map { item -> String in
+        let sortedAliases = speakerAliases.keys.sorted().map { "\($0)=\(speakerAliases[$0] ?? "")" }
+        feedHashField(&hasher, "speaker_aliases", sortedAliases.joined(separator: "\u{1F}"))
+        feedHashField(&hasher, "user_notes", userNotes ?? "")
+        feedHashField(&hasher, "post_meeting_notes", postMeetingNotes ?? "")
+
+        let actionItemsCanonical = actionItems.map { item -> String in
             let ts = item.sourceTimestamp.map { String(format: "%.3f", $0) } ?? ""
             return [
                 item.id.uuidString.lowercased(),
@@ -265,11 +350,8 @@ enum MemorySourceSnapshotBuilder {
                 ts,
             ].joined(separator: "\u{1E}")
         }.joined(separator: "\u{1F}")
-        feed("action_items", actionItemsCanonical)
-        feed("transcript_kind", meeting.activeTranscriptKind)
-        feed("transcript_bytes", meeting.activeTranscriptContent ?? "")
-
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        feedHashField(&hasher, "action_items", actionItemsCanonical)
+        feedHashField(&hasher, "transcript_kind", activeTranscriptKind)
     }
 
     static func revisionHash(for dictation: MemorySourceSnapshot.DictationSnapshot) -> String {

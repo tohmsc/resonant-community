@@ -335,6 +335,30 @@ final class AppLaunchCoordinatorTests: XCTestCase {
 
         XCTAssertTrue(succeeded)
         XCTAssertEqual(stateObservedDuringPrepare, .idle)
+        XCTAssertEqual(notch.state, .idle)
+    }
+
+    func testLaunchModelPreparationWithShowWarmingShowsReadyBannerAfterWarming() async {
+        let notch = NotchCoordinator()
+        notch.voiceOverAnnouncer = VoiceOverAnnouncer(isEnabled: { false })
+        var isLoaded = false
+
+        let succeeded = await AppState.executeOnboardedLaunchModelPreparation(
+            notchCoordinator: notch,
+            isShuttingDown: { false },
+            showWarming: { _ in
+                notch.showNotice(
+                    NotchOverlayState.Notice(title: AppState.modelWarmingNoticeTitle, detail: nil, icon: "hourglass")
+                )
+            },
+            prepareActive: {
+                isLoaded = true
+            },
+            recoverInterruptedCapture: { false },
+            isActiveModelReady: { isLoaded }
+        )
+
+        XCTAssertTrue(succeeded)
         XCTAssertEqual(notch.state, .done(text: "Local model ready"))
     }
 
@@ -367,5 +391,29 @@ final class AppLaunchCoordinatorTests: XCTestCase {
                 launchModelPreparationInFlight: false
             )
         )
+    }
+
+    func testLaunchModelPreparationFailureSuppressesBannerWhenSelectionChangedBeforeErrorPresentation() async {
+        struct StubModelError: Error {}
+
+        let notch = NotchCoordinator()
+        var recovered = false
+        let result = await AppState.executeOnboardedLaunchModelPreparation(
+            notchCoordinator: notch,
+            isShuttingDown: { false },
+            prepareActive: {
+                throw StubModelError()
+            },
+            recoverInterruptedCapture: {
+                recovered = true
+                return false
+            },
+            isActiveModelReady: { true },
+            shouldPresentFailure: { false }
+        )
+
+        XCTAssertFalse(result)
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(notch.state, .idle)
     }
 }

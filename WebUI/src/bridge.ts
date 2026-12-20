@@ -156,6 +156,7 @@ export interface AIEngineResolution {
   engineId: "apple" | "local_ai" | "byok" | "cli" | "offline" | (string & {});
   label: string;
   detail: string;
+  isAvailable?: boolean;
 }
 
 export interface DetectedCLI { id: "claude" | "codex" | "gemini" | (string & {}); name: string; path: string }
@@ -238,6 +239,7 @@ export interface FolderSummary {
   count: number;
   builtIn?: boolean;
   origin?: "user" | "template" | string;
+  emoji?: string | null;
   lastAt?: string | null;
 }
 
@@ -439,6 +441,7 @@ export interface MCPCheck {
 
 export type RemoteMCPMode =
   | "local"
+  | "lan"
   | "cloudflare_quick"
   | "cloudflare_named"
   | "tailscale_funnel"
@@ -466,6 +469,7 @@ export interface RemoteMCPStatus {
   mode: RemoteMCPMode;
   tunnelState: RemoteMCPTunnelState;
   tunnelDetail: string | null;
+  cleanupWarning?: string | null;
   publicUrl: string | null;
   activeUrl: string;
   secretPathEnabled: boolean;
@@ -478,6 +482,8 @@ export interface RemoteMCPStatus {
   tailscaleInstalled: boolean;
   tailscaleRunning: boolean;
   tailscaleDnsName: string | null;
+  tailscaleIp?: string | null;
+  lanUrl?: string | null;
   hipaaBlocked: boolean;
   oauthClients: RemoteMCPOAuthClient[];
   claudeCliCommand: string;
@@ -537,6 +543,7 @@ export interface WebNavigationRoute {
   section?: string | null;
   itemId?: string | null;
   anchor?: string | null;
+  reason?: string | null;
 }
 
 export interface VoiceMergeMemberDTO {
@@ -679,6 +686,24 @@ export interface PersonalizationStatus {
   entities: PersonalizationEntityDTO[];
   formatPreferences: PersonalizationFormatPreferenceDTO[];
   styles: PersonalizationStyleDTO[];
+}
+
+export type WritingStyleScope = "chat" | "email" | "other" | "app";
+export type WritingOpeningCase = "default" | "lowercase" | "sentence_case";
+export type WritingTrailingPeriod = "default" | "omit" | "always";
+export type WritingAutoBullets = "default" | "off";
+
+export interface WritingStyleRule {
+  id: string;
+  scope: WritingStyleScope;
+  appMatch?: string | null;
+  label: string;
+  polishLevel?: "verbatim" | "clean" | "polished" | null;
+  openingCase: WritingOpeningCase;
+  trailingPeriod: WritingTrailingPeriod;
+  autoBullets: WritingAutoBullets;
+  instruction: string;
+  enabled: boolean;
 }
 
 export type InsightsTimeRange = "Today" | "7D" | "30D" | "All";
@@ -938,6 +963,7 @@ export interface FullSettings {
   /** Labs beta flag, Mac only: shrinks the Glass Pill into a draggable circle. Off by default. */
   glassCircleEnabled?: boolean;
   glassCircleHideWhenIdle?: boolean;
+  glassCirclePositionPinned?: boolean;
   isGlassCircleAtHome?: boolean;
   /** Labs beta flag, Mac only: unlocks all dictation/meeting indicators and pill layouts. */
   labsAllIndicatorsEnabled?: boolean;
@@ -999,6 +1025,7 @@ export interface FullSettings {
   polishLevelChat?: string;
   polishLevelEmail?: string;
   polishLevelOther?: string;
+  writingStyleRules?: WritingStyleRule[];
   dictationFinishingMode?: string;
   selectionTransformEnabled?: boolean;
   emailSignoffName?: string | null;
@@ -1011,6 +1038,7 @@ export interface FullSettings {
   meetingEnhancementMode?: string;
   meetingAutoOpenEnhancedNotes?: boolean;
   meetingAutoOpenFloatingNotes?: boolean;
+  meetingAutoOpenLiveNotes?: boolean;
   meetingVoiceprintLearningEnabled?: boolean;
   meetingWebhookEnabled?: boolean;
   meetingWebhookURL?: string;
@@ -1265,6 +1293,19 @@ export interface MeetingDetail {
   screenScenes?: MeetingScreenScene[];
 }
 
+export interface MeetingNotesConflictResult {
+  notesConflict: true;
+  latest: MeetingDetail;
+}
+
+export type MeetingUpdateResult = MeetingDetail | MeetingNotesConflictResult;
+
+export function isMeetingNotesConflict(
+  result: MeetingUpdateResult,
+): result is MeetingNotesConflictResult {
+  return "notesConflict" in result;
+}
+
 export interface AppleNotesStatus {
   enabled: boolean;
   folderName: string;
@@ -1366,7 +1407,7 @@ interface Methods {
   "settings.set": { params: { key: keyof QuickSettings; value: boolean }; result: QuickSettings };
   "settings.full": { params: undefined; result: FullSettings };
   "settings.update": {
-    params: { patch: Partial<Record<string, boolean | number | string | string[] | AICommandFolderBinding[] | null>> };
+    params: { patch: Partial<Record<string, boolean | number | string | string[] | AICommandFolderBinding[] | WritingStyleRule[] | null>> };
     result: FullSettings;
   };
   "item.copy": { params: { id: string }; result: { ok: boolean } };
@@ -1386,7 +1427,8 @@ interface Methods {
   "meetings.continue": { params: { meetingId: string }; result: MeetingsToday };
   "meetings.stop": { params: undefined; result: MeetingsToday };
   /** "Not now" on a detected meeting: hides it and stops re-prompting for it. */
-  "meetings.dismiss": { params: undefined; result: MeetingsToday };
+  "meetings.dismiss": { params: { eventId?: string } | undefined; result: MeetingsToday };
+  "meetings.setEventHidden": { params: { eventId: string; hidden: boolean }; result: MeetingsToday };
   "meetings.join": { params: { eventId: string }; result: { ok: boolean } };
   /** Start a detected meeting with the microphone only (in-person / Room Mode). */
   "meetings.startRoom": { params: undefined; result: MeetingsToday };
@@ -1456,8 +1498,8 @@ interface Methods {
   "import.sources": { params: undefined; result: ImportSource[] };
   "import.run": { params: { source: ImportSource["id"]; apiKey?: string }; result: { imported: number; skipped: number } };
   "companion.mode": { params: { mode: CompanionMode | "close" | "open-main" }; result: { ok: boolean } };
-  "org.createFolder": { params: { name: string; itemId?: string; origin?: string; templateId?: string }; result: { ok: boolean; folderId?: string } };
-  "org.renameFolder": { params: { folderId: string; name: string }; result: { ok: boolean } };
+  "org.createFolder": { params: { name: string; emoji?: string | null; itemId?: string; origin?: string; templateId?: string }; result: { ok: boolean; folderId?: string } };
+  "org.renameFolder": { params: { folderId: string; name: string; emoji?: string | null }; result: { ok: boolean } };
   "org.deleteFolder": { params: { folderId: string }; result: { ok: boolean } };
   "org.addToFolder": { params: { itemId: string; folderId: string }; result: { ok: boolean } };
   "org.removeFromFolder": { params: { itemId: string; folderId: string }; result: { ok: boolean } };
@@ -1550,7 +1592,7 @@ interface Methods {
   "models.downloadMeeting": { params: { id: string }; result: ModelsSnapshot };
   "models.downloadSpeaker": { params: { id: string }; result: ModelsSnapshot };
   "models.ensureSpeakers": { params: undefined; result: ModelsSnapshot };
-  "ai.status": { params: undefined; result: AIStatus };
+  "ai.status": { params: { forceRefresh?: boolean } | undefined; result: AIStatus };
   "ai.update": { params: AIUpdate; result: AIStatus };
   "ai.clearKey": { params: { target: "byok" | "local_ai" }; result: AIStatus };
   "ai.test": { params: undefined; result: AITestResult };
@@ -1580,7 +1622,19 @@ interface Methods {
   "personalization.toggleEntity": { params: { id: string; action: "pin" | "suppress"; isSuppressed?: boolean }; result: PersonalizationStatus };
   "personalization.togglePreference": { params: { id: string; isSuppressed: boolean }; result: PersonalizationStatus };
   "personalization.reset": { params: undefined; result: PersonalizationStatus };
-  "meetings.update": { params: { id: string; customTitle?: string | null; userNotes?: string | null; postMeetingNotes?: string | null; pinned?: boolean; folderId?: string | null }; result: MeetingDetail };
+  "meetings.update": {
+    params: {
+      id: string;
+      customTitle?: string | null;
+      userNotes?: string | null;
+      postMeetingNotes?: string | null;
+      expectedUserNotes?: string | null;
+      expectedPostMeetingNotes?: string | null;
+      pinned?: boolean;
+      folderId?: string | null;
+    };
+    result: MeetingUpdateResult;
+  };
   "meetings.toggleActionItem": { params: { id: string; actionItemId?: string; text: string; owner?: string | null; due?: string | null; done?: boolean; seconds?: number | null }; result: MeetingDetail };
   "meetings.renameSpeaker": { params: { id: string; speakerKey: string; label: string; confirmVoice?: boolean; rememberVoice?: boolean }; result: MeetingDetail };
   "meetings.regenerateNotes": { params: { id: string; templateId?: string | null }; result: MeetingDetail };
@@ -1695,6 +1749,7 @@ export const BRIDGE_METHODS = [
   "meetings.continue",
   "meetings.stop",
   "meetings.dismiss",
+  "meetings.setEventHidden",
   "meetings.join",
   "meetings.startRoom",
   "meetings.pause",

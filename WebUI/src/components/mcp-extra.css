@@ -35,19 +35,26 @@
   background: var(--bg); box-shadow: inset 0 0 0 1px var(--line);
 }
 .mcp-remote-desc { margin: 0; font-size: 12.5px; line-height: 1.45; color: var(--ink-3); }
-.mcp-remote-modes { display: flex; flex-wrap: wrap; gap: 6px; }
+.mcp-remote-modes { display: grid; gap: var(--s-3); }
+.mcp-remote-mode-group { display: grid; gap: 6px; min-width: 0; }
+.mcp-remote-mode-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr)); gap: 6px; }
 .mcp-remote-mode-btn {
-  all: unset;
-  font-size: 12px; font-weight: 500;
-  padding: 5px 10px; border-radius: 7px;
-  color: var(--ink-2); background: var(--bg);
-  box-shadow: inset 0 0 0 1px var(--line);
-  transition: background .12s, color .12s, box-shadow .12s;
+  all: unset; box-sizing: border-box;
+  display: grid; align-content: start; gap: 2px; min-width: 0;
+  padding: var(--s-2) var(--s-3); border-radius: 8px;
+  background: var(--bg); box-shadow: inset 0 0 0 1px var(--line);
+  transition: background-color .12s, box-shadow .12s, scale .15s ease-out;
 }
-.mcp-remote-mode-btn:hover:not(:disabled) { color: var(--ink); box-shadow: inset 0 0 0 1px var(--line-2); }
-.mcp-remote-mode-btn.active { color: var(--bg); background: var(--ink); box-shadow: none; }
+@media (hover: hover) { .mcp-remote-mode-btn:hover:not(:disabled, .active) { box-shadow: inset 0 0 0 1px var(--line-2); } }
+.mcp-remote-mode-btn:not(:disabled):active { scale: .98; }
+.mcp-remote-mode-btn.active { box-shadow: inset 0 0 0 1.5px var(--ink); }
 .mcp-remote-mode-btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .mcp-remote-mode-btn:disabled { opacity: .45; }
+.mcp-remote-mode-name { display: flex; align-items: center; justify-content: space-between; gap: var(--s-2); min-height: 16px; font-size: 12.5px; font-weight: 500; color: var(--ink); }
+.mcp-remote-mode-hint { font-size: 11.5px; line-height: 1.4; color: var(--ink-3); text-wrap: pretty; }
+.mcp-remote-mode-addr { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 11px/1.5 var(--mono); color: var(--ink-2); }
+@media (prefers-reduced-motion: reduce) { .mcp-remote-mode-btn { transition: none; } .mcp-remote-mode-btn:not(:disabled):active { scale: none; } }
+@media (forced-colors: active) { .mcp-remote-mode-btn { border: 1px solid; } .mcp-remote-mode-btn.active { border-color: Highlight; } }
 .mcp-remote-hint { margin: 0; font-size: 12px; line-height: 1.45; color: var(--ink-3); }
 .mcp-remote-hint code { font-family: var(--mono); color: var(--ink-2); }
 .mcp-remote-notice {
@@ -68,7 +75,21 @@
 }
 .mcp-remote-input:focus { outline: 2px solid var(--ink); outline-offset: 1px; }
 .mcp-remote-form-actions { display: flex; flex-wrap: wrap; gap: var(--s-2); }
-.mcp-remote-creds { display: grid; gap: var(--s-3); }
+/* The API key is the one raised surface in the section: outer 12 = row 8 + inset 4. */
+.mcp-remote-key {
+  display: grid; gap: var(--s-3); min-width: 0;
+  padding: var(--s-3); border-radius: 12px;
+  background: var(--bg); box-shadow: var(--card);
+}
+.mcp-remote-key-title { margin: 0; font-size: 13px; line-height: 1.45; font-weight: 600; color: var(--ink); }
+.mcp-remote-key .mcp-remote-codebox { background: var(--bg-2); }
+.mcp-remote-reveal { min-width: 76px; justify-content: flex-end; }
+.mcp-remote-headers { display: grid; gap: 2px; min-width: 0; }
+.mcp-remote-header-row { display: flex; align-items: center; justify-content: space-between; gap: var(--s-2); min-width: 0; }
+.mcp-remote-header-row code { flex: 1; min-width: 0; font: 12px/1.5 var(--mono); color: var(--ink-2); overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; }
+.mcp-remote-header-row b { font-weight: 500; color: var(--ink); }
+.mcp-remote .mcp-copy { min-width: 76px; justify-content: flex-end; }
+.mcp-remote .mcp-remote-pairing { letter-spacing: .04em; }
 .mcp-remote-field { display: grid; gap: 6px; min-width: 0; }
 .mcp-remote-field-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s-2); }
 .mcp-remote-label { font-size: 12px; font-weight: 500; color: var(--ink-2); }
@@ -87,7 +108,7 @@
   font: 12px/1.5 var(--mono); color: var(--ink);
   overflow-wrap: anywhere; -webkit-user-select: text; user-select: text;
 }
-.mcp-remote-secret-block { display: grid; gap: var(--s-2); padding-top: var(--s-1); border-top: 1px solid var(--line); }
+.mcp-remote-secret-block { display: grid; gap: var(--s-2); padding-top: var(--s-3); border-top: 1px solid var(--line); }
 .mcp-remote-clients { display: grid; gap: var(--s-2); }
 .mcp-remote-client-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .mcp-remote-client-row {
@@ -98,5 +119,16 @@
 .mcp-remote-client-meta { display: grid; min-width: 0; }
 .mcp-remote-client-name { font-size: 12.5px; font-weight: 500; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mcp-remote-client-date { font-size: 11.5px; color: var(--ink-3); }
-.mcp-remote-snippets .mcp-tabs { margin-top: 0; }
+/* Client tabs, here and in Manual setup: a segmented control, outer 9 = inner 7 + inset 2. */
+.mcp-tabs .seg { display: inline-flex; flex-wrap: wrap; gap: 2px; max-width: 100%; box-sizing: border-box; padding: 2px; border-radius: 9px; background: var(--well); }
+.mcp-tabs .seg-btn { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; height: var(--chip); padding: 0 var(--s-3); border-radius: 7px; font-size: 12px; font-weight: 500; color: var(--ink-2); white-space: nowrap; }
+@media (hover: hover) { .mcp-tabs .seg-btn:hover { color: var(--ink); } }
+.mcp-tabs .seg-btn[data-active] { color: var(--ink); background: var(--pill); box-shadow: var(--pill-shadow); }
+.mcp-tabs .seg-btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+@media (forced-colors: active) { .mcp-tabs .seg-btn[data-active] { outline: 1px solid Highlight; } }
+.mcp-remote-snippets .mcp-tabs { margin-top: 0; min-width: 0; }
+.mcp-remote-snippets .mcp-tab-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-2); }
+.mcp-remote-snippets .mcp-tab-panel[hidden] { display: none; }
+.mcp-remote-snippets .mcp-code-head { margin-bottom: var(--s-1); }
+.mcp-remote-snippets .mcp-pre { background: var(--bg); white-space: pre-wrap; overflow-wrap: anywhere; }
 

@@ -4,6 +4,8 @@ import { eventStatus, liveElapsed, relative } from "./meetings";
 export interface FeedDayGroup {
   key: string;
   label: string;
+  /** Full calendar date shown after "Today" in the feed header; only set on today's group. */
+  dateLabel?: string;
   isToday: boolean;
   upcomingEvents: MeetingEvent[];
   meetings: FeedItem[];
@@ -15,13 +17,17 @@ export interface FeedDayGroup {
 
 export type UpcomingStatusTone = "later" | "soon" | "now" | "recording" | "paused" | "processing";
 export interface UpcomingRestStatus { text: string; tone: UpcomingStatusTone; }
-export interface RowHoverMeta { text: string; mono: boolean; }
+export interface RowHoverMeta { text: string; tabular: boolean; }
 
 const DAY_MS = 86_400_000;
+const TIME_FMT = new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit", hour12: false });
+const WEEKDAY_FMT = new Intl.DateTimeFormat([], { weekday: "long" });
+const SHORT_DATE_FMT = new Intl.DateTimeFormat([], { weekday: "short", day: "numeric", month: "short" });
+const TODAY_DATE_FMT = new Intl.DateTimeFormat("en-US", { weekday: "long", month: "long", day: "numeric" });
 
 /** Formats an ISO timestamp as a 24-hour local clock string for feed rows. */
 export function formatFeedTime(iso: string): string {
-  return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  return TIME_FMT.format(new Date(iso));
 }
 
 /** Returns epoch milliseconds for local midnight of the given date. */
@@ -43,10 +49,12 @@ export function dayLabelFromStart(dayStartMs: number, todayStartMs: number): str
   if (diff === 0) return "Today";
   if (diff === 1) return "Yesterday";
   const date = new Date(dayStartMs);
-  return date.toLocaleDateString(
-    [],
-    diff > 1 && diff < 7 ? { weekday: "long" } : { weekday: "short", day: "numeric", month: "short" },
-  );
+  return (diff > 1 && diff < 7 ? WEEKDAY_FMT : SHORT_DATE_FMT).format(date);
+}
+
+/** Formats today's full date for the feed header, e.g. `Monday, December 14`. */
+export function formatTodayFeedDate(dayStartMs: number): string {
+  return TODAY_DATE_FMT.format(new Date(dayStartMs));
 }
 
 /** Formats a human-readable day label (`Today`, `Yesterday`, weekday, or short date) for an ISO timestamp. */
@@ -113,10 +121,12 @@ function toFeedDayGroup(opts: {
 }): FeedDayGroup {
   const isToday = opts.key === opts.todayKey;
   const label = dayLabelFromStart(opts.dayStartMs, opts.todayStartMs);
+  const dateLabel = isToday ? formatTodayFeedDate(opts.dayStartMs) : undefined;
   if (!opts.groupHomeMeetings) {
     return {
       key: opts.key,
       label,
+      dateLabel,
       isToday,
       upcomingEvents: [],
       meetings: [],
@@ -130,10 +140,11 @@ function toFeedDayGroup(opts: {
   const otherItems = opts.dayItems.filter((it) => it.kind !== "meeting");
   const upcomingEvents = isToday ? opts.todayUpcoming : [];
   const items = [...meetings, ...otherItems];
-  const groupMeetingsAtTop = upcomingEvents.length + meetings.length > 0 && otherItems.length > 0;
+  const groupMeetingsAtTop = meetings.length > 0 && otherItems.length > 0;
   return {
     key: opts.key,
     label,
+    dateLabel,
     isToday,
     upcomingEvents,
     meetings,
@@ -216,8 +227,8 @@ export function upcomingHoverMeta(ev: MeetingEvent): string {
 function timedRowHoverMeta(kind: "meeting" | "memo", durationText: string, wordCount: number | null): RowHoverMeta | null {
   const words = wordCount ? `${wordCount.toLocaleString()} words` : null;
   const text = joinParts([durationText || null, words]);
-  if (text) return { text, mono: true };
-  return kind === "memo" ? { text: "Memo", mono: false } : null;
+  if (text) return { text, tabular: true };
+  return kind === "memo" ? { text: "Memo", tabular: false } : null;
 }
 
 /** Builds hover-only metadata shown on the right of a feed row. */
@@ -227,7 +238,7 @@ export function rowHoverMeta(
   if (opts.kind === "meeting" || opts.kind === "memo") return timedRowHoverMeta(opts.kind, opts.durationText, opts.wordCount);
   if (opts.kind === "command") {
     const label = opts.botName ? opts.botName : opts.where;
-    return { text: label ?? "Command", mono: false };
+    return { text: label ?? "Command", tabular: false };
   }
-  return { text: opts.where ?? "Dictation", mono: false };
+  return { text: opts.where ?? "Dictation", tabular: false };
 }

@@ -244,7 +244,9 @@ try {
       await assertRevealed(o.page, "sec-labs");
       const labsText = await o.page.locator("#sec-labs").innerText();
       assert.match(labsText, /Smart meeting auto-stop/);
-      assert.doesNotMatch(labsText, /Additional indicators/);
+      assert.match(labsText, /Additional indicators/);
+      assert.match(labsText, /Glass Circle/);
+      assert.doesNotMatch(labsText, /Clear glass pill/);
       await settle(o.page);
       assertClean(o.errors, "platform=win");
     } finally {
@@ -344,6 +346,13 @@ try {
       await clearLog(o.page);
       await seg(o.page, "Help improve Resonant", "On").click();
       await expectPatch(o.page, { analyticsEnabled: true, crashDiagnosticsEnabled: true });
+      await clearLog(o.page);
+      const hipaaSwitch = o.page.getByRole("switch", { name: "HIPAA mode" });
+      await hipaaSwitch.click();
+      await expectPatch(o.page, { hipaaMode: true });
+      await clearLog(o.page);
+      await hipaaSwitch.click();
+      await expectPatch(o.page, { hipaaMode: false });
       assertClean(o.errors, "privacy");
     } finally {
       await o.close();

@@ -9,6 +9,7 @@ enum MeetingBackendKind: String, CaseIterable, Sendable {
     case qwen3
     case cohere
     case cohere2Nano
+    case cohere2NanoANE
     case cohere2
     case deepgram
 
@@ -20,6 +21,7 @@ enum MeetingBackendKind: String, CaseIterable, Sendable {
         case .qwen3: return "Qwen3 ASR"
         case .cohere: return "Cohere Transcribe"
         case .cohere2Nano: return CohereTranscribe2Adapter.Variant.nano.meetingDisplayName
+        case .cohere2NanoANE: return "Cohere Transcribe 2 Nano (ANE)"
         case .cohere2: return CohereTranscribe2Adapter.Variant.large.meetingDisplayName
         case .deepgram: return "Deepgram Nova-3"
         }
@@ -46,6 +48,13 @@ enum MeetingBackendKind: String, CaseIterable, Sendable {
             // Keep the enum/coder path for forward compatibility, but do not
             // expose Deepgram until the matching Convex proxy action is deployed.
             return .hidden
+        case .cohere2NanoANE:
+            #if arch(arm64)
+            if #available(macOS 15, *) { return nil }
+            return .requiresNewerOS("Requires macOS 15")
+            #else
+            return .hidden
+            #endif
         case .nemotron35Lite, .qwen3, .cohere:
             // All three require macOS 15 CoreML / ANE runtimes.
             if #available(macOS 15, *) { return nil }
@@ -70,6 +79,7 @@ enum MeetingBackendKind: String, CaseIterable, Sendable {
         case .qwen3: return "qwen3-asr-0.6b"
         case .cohere: return "cohere-transcribe-q8"
         case .cohere2Nano: return CohereTranscribe2Adapter.Variant.nano.modelID
+        case .cohere2NanoANE: return "cohere-transcribe-2-nano-ane"
         case .cohere2: return CohereTranscribe2Adapter.Variant.large.modelID
         case .deepgram: return nil
         }
@@ -109,6 +119,11 @@ enum MeetingBackendFactory {
             return MeetingParakeetBackend()
         case .cohere2Nano:
             return MeetingCohere2Backend(variant: .nano)
+        case .cohere2NanoANE:
+            if #available(macOS 15, *) {
+                return MeetingCohereBackend(variant: .transcribe2NanoANE)
+            }
+            return MeetingParakeetBackend()
         case .cohere2:
             return MeetingCohere2Backend(variant: .large)
         case .deepgram:

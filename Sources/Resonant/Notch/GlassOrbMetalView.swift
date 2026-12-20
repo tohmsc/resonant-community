@@ -1,5 +1,7 @@
 import AppKit
 import Metal
+import Observation
+import os
 import QuartzCore
 import simd
 import SwiftUI
@@ -127,30 +129,58 @@ struct GlassOrbUniforms: Sendable {
     var causticAndOpacity: SIMD4<Float> // (caustic.rgb, opacity)
 }
 
+@MainActor
+@Observable
+private final class GlassOrbMetalPipelineStore {
+    var pipeline: GlassOrbMetalPipeline?
+    @ObservationIgnored var didAttemptPrewarm = false
+}
+
 /// Runtime-compiled Metal pipeline for the 3D Raymarched Apple Liquid Glass orb.
 @MainActor
 final class GlassOrbMetalPipeline {
-    static let shared: GlassOrbMetalPipeline? = {
+    private static let store = GlassOrbMetalPipelineStore()
+
+    static var shared: GlassOrbMetalPipeline? {
+        prewarmIfNeeded()
+        return store.pipeline
+    }
+
+    static func prewarmIfNeeded() {
+        guard !store.didAttemptPrewarm else { return }
+        store.didAttemptPrewarm = true
+
         guard let device = MTLCreateSystemDefaultDevice(),
-              let queue = device.makeCommandQueue(),
-              let library = try? compileLibrary(device: device),
-              let vertexFn = library.makeFunction(name: "glassOrbVertex"),
-              let fragmentFn = library.makeFunction(name: "glassOrbFragment") else {
-            return nil
+              let queue = device.makeCommandQueue() else {
+            return
         }
 
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.label = "Resonant.GlassOrb.Pipeline"
-        descriptor.vertexFunction = vertexFn
-        descriptor.fragmentFunction = fragmentFn
-        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
-        descriptor.colorAttachments[0].isBlendingEnabled = false
+        device.makeLibrary(source: shaderSource, options: nil) { library, _ in
+            guard let library,
+                  let vertexFn = library.makeFunction(name: "glassOrbVertex"),
+                  let fragmentFn = library.makeFunction(name: "glassOrbFragment") else {
+                return
+            }
 
-        guard let pipelineState = try? device.makeRenderPipelineState(descriptor: descriptor) else {
-            return nil
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.label = "Resonant.GlassOrb.Pipeline"
+            descriptor.vertexFunction = vertexFn
+            descriptor.fragmentFunction = fragmentFn
+            descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+            descriptor.colorAttachments[0].isBlendingEnabled = false
+
+            device.makeRenderPipelineState(descriptor: descriptor) { pipelineState, _ in
+                guard let pipelineState else { return }
+                Task { @MainActor in
+                    Self.store.pipeline = GlassOrbMetalPipeline(
+                        device: device,
+                        commandQueue: queue,
+                        pipelineState: pipelineState
+                    )
+                }
+            }
         }
-        return GlassOrbMetalPipeline(device: device, commandQueue: queue, pipelineState: pipelineState)
-    }()
+    }
 
     let device: MTLDevice
     let commandQueue: MTLCommandQueue
@@ -483,6 +513,7 @@ struct GlassOrbMetalView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: GlassOrbMetalNSView, context: Context) {
+        nsView.updatePipelineIfNeeded(GlassOrbMetalPipeline.shared)
         nsView.render(
             phase: phase,
             energy: energy,
@@ -501,8 +532,13 @@ struct GlassOrbMetalView: NSViewRepresentable {
 /// panel frame cadence without extra intermediate render targets.
 @MainActor
 final class GlassOrbMetalNSView: NSView {
-    private let pipeline: GlassOrbMetalPipeline?
+    private nonisolated static let maxInFlightPresentations = 2
+    private nonisolated static let inFlightResetTimeout: CFTimeInterval = 1.5
+
+    private var pipeline: GlassOrbMetalPipeline?
     private let metalLayer = CAMetalLayer()
+    private let inFlightPresentations = OSAllocatedUnfairLock<(count: Int, oldestTime: CFTimeInterval)>(initialState: (0, 0))
+    nonisolated(unsafe) private var occlusionObserver: NSObjectProtocol?
 
     private var animPhase: Double = 1.65
     private var voiceEnvelope = GlassOrbVoiceEnvelope()
@@ -521,8 +557,42 @@ final class GlassOrbMetalNSView: NSView {
         configureMetalLayer()
     }
 
+    deinit {
+        if let occlusionObserver {
+            NotificationCenter.default.removeObserver(occlusionObserver)
+            self.occlusionObserver = nil
+        }
+    }
+
     override func makeBackingLayer() -> CALayer {
         metalLayer
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let occlusionObserver {
+            NotificationCenter.default.removeObserver(occlusionObserver)
+            self.occlusionObserver = nil
+        }
+        guard let window else { return }
+        occlusionObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let window = self.window else { return }
+                if window.occlusionState.contains(.visible) {
+                    self.inFlightPresentations.withLock { state in
+                        if state.count >= Self.maxInFlightPresentations,
+                           CACurrentMediaTime() - state.oldestTime >= 0.25 {
+                            state = (0, 0)
+                        }
+                    }
+                    self.redrawForGeometryChange()
+                }
+            }
+        }
     }
 
     override func viewDidChangeBackingProperties() {
@@ -533,6 +603,17 @@ final class GlassOrbMetalNSView: NSView {
     override func layout() {
         super.layout()
         redrawForGeometryChange()
+    }
+
+    func updatePipelineIfNeeded(_ next: GlassOrbMetalPipeline?) {
+        guard let next, pipeline !== next else { return }
+        pipeline = next
+        if metalLayer.device !== next.device {
+            metalLayer.device = next.device
+        }
+        if let uniforms = lastUniforms {
+            drawFrame(uniforms: uniforms)
+        }
     }
 
     private func configureMetalLayer() {
@@ -641,7 +722,23 @@ final class GlassOrbMetalNSView: NSView {
     private func drawFrame(uniforms: GlassOrbUniforms) {
         guard let pipeline,
               metalLayer.drawableSize.width >= 1,
-              metalLayer.drawableSize.height >= 1,
+              metalLayer.drawableSize.height >= 1 else {
+            return
+        }
+        if let window, !window.occlusionState.contains(.visible) {
+            return
+        }
+        let now = CACurrentMediaTime()
+        let canDraw = inFlightPresentations.withLock { state -> Bool in
+            if state.count >= Self.maxInFlightPresentations {
+                if now - state.oldestTime < Self.inFlightResetTimeout {
+                    return false
+                }
+                state = (0, 0)
+            }
+            return true
+        }
+        guard canDraw,
               let drawable = metalLayer.nextDrawable(),
               let commandBuffer = pipeline.commandQueue.makeCommandBuffer() else {
             return
@@ -661,6 +758,29 @@ final class GlassOrbMetalNSView: NSView {
         encoder.setFragmentBytes(&copy, length: MemoryLayout<GlassOrbUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
+
+        let lock = inFlightPresentations
+        lock.withLock { state in
+            if state.count == 0 {
+                state.oldestTime = now
+            }
+            state.count += 1
+        }
+        let released = OSAllocatedUnfairLock(initialState: false)
+        drawable.addPresentedHandler { _ in
+            let shouldDecrement = released.withLock { alreadyReleased -> Bool in
+                guard !alreadyReleased else { return false }
+                alreadyReleased = true
+                return true
+            }
+            guard shouldDecrement else { return }
+            lock.withLock { state in
+                state.count = max(0, state.count - 1)
+                if state.count == 0 {
+                    state.oldestTime = 0
+                }
+            }
+        }
 
         commandBuffer.present(drawable)
         commandBuffer.commit()

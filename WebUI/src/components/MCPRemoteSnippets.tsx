@@ -3,30 +3,12 @@ import { Switch } from "@base-ui/react/switch";
 import { Tabs } from "@base-ui/react/tabs";
 import type { RemoteMCPStatus } from "../bridge";
 import { Icons } from "./Icons";
-
-interface CopyButtonProps {
-  copied: boolean;
-  label: string;
-  onCopy: () => void;
-}
-
-export function MCPRemoteCopyButton({ copied, label, onCopy }: CopyButtonProps) {
-  return (
-    <button
-      className="btn g sm mcp-copy"
-      type="button"
-      onClick={onCopy}
-      aria-label={label}
-      data-tip={copied ? "Copied" : label}
-    >
-      {copied ? <Icons.check /> : <Icons.copy />}
-      <span>{copied ? "Copied" : "Copy"}</span>
-    </button>
-  );
-}
+import { displaySecret, MCPRemoteApiKey } from "./MCPRemoteApiKey";
+import { MCPRemoteCopyButton } from "./MCPRemoteCopyButton";
 
 function SecretPathField({
   remote,
+  endpointReady = true,
   busy,
   showSecret,
   copiedKey,
@@ -34,22 +16,22 @@ function SecretPathField({
   onToggleSecretPath,
 }: {
   remote: RemoteMCPStatus;
+  endpointReady?: boolean;
   busy: boolean;
   showSecret: boolean;
   copiedKey: string | null;
   onCopy: (key: string, value: string) => void;
   onToggleSecretPath: (enabled: boolean) => void;
 }) {
-  const maskedUrl = `${remote.activeUrl.replace(/\/mcp$/, "")}/mcp/t/\u2022\u2022\u2022\u2022\u2022\u2022`;
   const secretUrl = remote.secretPathUrl;
 
   return (
     <div className="mcp-remote-secret-block">
       <div className="mcp-remote-field-head">
         <div>
-          <span className="mcp-remote-label">Secret-path URL (for apps without custom headers)</span>
+          <span className="mcp-remote-label">Secret-path URL, for apps that can’t send headers</span>
           <p className="mcp-remote-hint">
-            Anyone with this URL can query your vault without OAuth or an Authorization header.
+            Anyone with this URL can query your vault without OAuth or a header: your API key is part of it.
           </p>
         </div>
         <Switch.Root
@@ -62,9 +44,9 @@ function SecretPathField({
           <Switch.Thumb className="sw-th" />
         </Switch.Root>
       </div>
-      {remote.secretPathEnabled && secretUrl && (
+      {endpointReady && remote.secretPathEnabled && secretUrl && (
         <div className="mcp-remote-urlbox">
-          <code>{showSecret ? secretUrl : maskedUrl}</code>
+          <code>{displaySecret(secretUrl, remote.bearerToken, showSecret)}</code>
           <MCPRemoteCopyButton
             copied={copiedKey === "secret-url"}
             label="Copy secret-path URL"
@@ -76,9 +58,9 @@ function SecretPathField({
   );
 }
 
-interface CredentialsProps {
+interface AccessProps extends Omit<ClientsProps, "clients"> {
   remote: RemoteMCPStatus;
-  busy: boolean;
+  endpointReady?: boolean;
   copiedKey: string | null;
   onCopy: (key: string, value: string) => void;
   onRotateToken: () => void;
@@ -86,89 +68,78 @@ interface CredentialsProps {
   onToggleSecretPath: (enabled: boolean) => void;
 }
 
-export function MCPRemoteCredentials({
+/** Everything that lets a client in. One reveal switch covers every place the key appears. */
+export function MCPRemoteAccess({
   remote,
+  endpointReady = true,
   busy,
   copiedKey,
   onCopy,
   onRotateToken,
   onRotatePairingCode,
   onToggleSecretPath,
-}: CredentialsProps) {
-  const [showBearer, setShowBearer] = useState(false);
-  const maskedToken = `rmcp_${"\u2022".repeat(12)}${remote.bearerToken.slice(-6)}`;
+  onRevokeOne,
+  onRevokeAll,
+}: AccessProps) {
+  const [showKey, setShowKey] = useState(false);
 
   return (
-    <div className="mcp-remote-creds">
-      <div className="mcp-remote-field">
-        <div className="mcp-remote-field-head">
-          <span className="mcp-remote-label">Pairing code (for OAuth browser sign-in)</span>
+    <>
+      <MCPRemoteApiKey
+        remote={remote}
+        busy={busy}
+        revealed={showKey}
+        copiedKey={copiedKey}
+        onCopy={onCopy}
+        onToggleReveal={() => setShowKey((prev) => !prev)}
+        onRotateToken={onRotateToken}
+      />
+
+      {endpointReady && (
+        <MCPRemoteConnectSnippets remote={remote} showKey={showKey} copiedKey={copiedKey} onCopy={onCopy} />
+      )}
+
+      <div className="mcp-remote-field mcp-remote-secret-block">
+        <span className="mcp-remote-label">Pairing code, for apps that sign in through your browser (OAuth)</span>
+        <div className="mcp-remote-codebox">
+          <code className="mcp-remote-pairing">{remote.pairingCode}</code>
           <div className="mcp-remote-actions">
-            <MCPRemoteCopyButton
-              copied={copiedKey === "pairing"}
-              label="Copy pairing code"
-              onCopy={() => onCopy("pairing", remote.pairingCode)}
-            />
             <button
               className="btn g sm"
               type="button"
               disabled={busy}
               onClick={onRotatePairingCode}
+              aria-label="Rotate pairing code"
               data-tip="Generate a new pairing code"
             >
-              Rotate pairing code
-            </button>
-          </div>
-        </div>
-        <div className="mcp-remote-codebox">
-          <code>{remote.pairingCode}</code>
-        </div>
-      </div>
-
-      <div className="mcp-remote-field">
-        <div className="mcp-remote-field-head">
-          <span className="mcp-remote-label">Bearer token (for scripts and CLI headers)</span>
-          <div className="mcp-remote-actions">
-            <button
-              className="btn g sm"
-              type="button"
-              onClick={() => setShowBearer((prev) => !prev)}
-              aria-label={showBearer ? "Hide bearer token" : "Reveal bearer token"}
-              data-tip={showBearer ? "Hide token" : "Reveal token"}
-            >
-              {showBearer ? <Icons.eyeOff /> : <Icons.eye />}
-              <span>{showBearer ? "Hide" : "Reveal"}</span>
+              <Icons.refresh />
+              Rotate
             </button>
             <MCPRemoteCopyButton
-              copied={copiedKey === "bearer"}
-              label="Copy bearer token"
-              onCopy={() => onCopy("bearer", remote.bearerToken)}
+              copied={copiedKey === "pairing"}
+              label="Copy pairing code"
+              onCopy={() => onCopy("pairing", remote.pairingCode)}
             />
-            <button
-              className="btn g sm"
-              type="button"
-              disabled={busy}
-              onClick={onRotateToken}
-              data-tip="Invalidate old bearer token and issue a new one"
-            >
-              Rotate token
-            </button>
           </div>
         </div>
-        <div className="mcp-remote-codebox">
-          <code>{showBearer ? remote.bearerToken : maskedToken}</code>
-        </div>
+        <MCPRemoteClients
+          clients={remote.oauthClients}
+          busy={busy}
+          onRevokeOne={onRevokeOne}
+          onRevokeAll={onRevokeAll}
+        />
       </div>
 
       <SecretPathField
         remote={remote}
+        endpointReady={endpointReady}
         busy={busy}
-        showSecret={showBearer}
+        showSecret={showKey}
         copiedKey={copiedKey}
         onCopy={onCopy}
         onToggleSecretPath={onToggleSecretPath}
       />
-    </div>
+    </>
   );
 }
 
@@ -179,7 +150,7 @@ interface ClientsProps {
   onRevokeAll: () => void;
 }
 
-export function MCPRemoteClients({
+function MCPRemoteClients({
   clients,
   busy,
   onRevokeOne,
@@ -188,7 +159,7 @@ export function MCPRemoteClients({
   if (clients.length === 0) {
     return (
       <p className="mcp-remote-hint">
-        No cloud OAuth clients authorized yet. When an app connects via OAuth, approve it using the pairing code above.
+        No apps signed in yet. When one asks, enter this code to approve it.
       </p>
     );
   }
@@ -231,81 +202,107 @@ export function MCPRemoteClients({
   );
 }
 
-interface SnippetsProps {
-  remote: RemoteMCPStatus;
+interface SnippetProps {
+  id: string;
+  hint: string;
+  copyLabel: string;
+  value: string;
+  shown?: string;
   copiedKey: string | null;
   onCopy: (key: string, value: string) => void;
 }
 
-export function MCPRemoteConnectSnippets({
-  remote,
-  copiedKey,
-  onCopy,
-}: SnippetsProps) {
+function Snippet({ id, hint, copyLabel, value, shown = value, copiedKey, onCopy }: SnippetProps) {
   return (
-    <details className="mcp-manual mcp-remote-snippets">
-      <summary className="mcp-link">Connect cloud &amp; CLI clients</summary>
-      <div className="mcp-manual-body">
-        <Tabs.Root defaultValue="oauth" className="mcp-tabs">
-          <Tabs.List className="seg" aria-label="Remote MCP client setup">
-            <Tabs.Tab value="oauth" className="seg-btn">Claude.ai / ChatGPT</Tabs.Tab>
-            <Tabs.Tab value="claude" className="seg-btn">Claude Code</Tabs.Tab>
-            <Tabs.Tab value="codex" className="seg-btn">Codex</Tabs.Tab>
-            <Tabs.Tab value="json" className="seg-btn">HTTP JSON</Tabs.Tab>
-          </Tabs.List>
-
-          <Tabs.Panel value="oauth" className="mcp-tab-panel">
-            <p className="mcp-remote-hint">
-              Paste your Remote MCP URL into the connector field. When redirected to Resonant, enter pairing code <code>{remote.pairingCode}</code>.
-            </p>
-            <div className="mcp-code-head">
-              <span className="mcp-code-hint">MCP Server URL</span>
-              <MCPRemoteCopyButton
-                copied={copiedKey === "oauth-url"}
-                label="Copy remote MCP URL"
-                onCopy={() => onCopy("oauth-url", remote.activeUrl)}
-              />
-            </div>
-            <pre className="mcp-pre"><code>{remote.activeUrl}</code></pre>
-          </Tabs.Panel>
-
-          <Tabs.Panel value="claude" className="mcp-tab-panel">
-            <div className="mcp-code-head">
-              <span className="mcp-code-hint">Run anywhere (local or remote machine)</span>
-              <MCPRemoteCopyButton
-                copied={copiedKey === "claude-cli"}
-                label="Copy Claude Code command"
-                onCopy={() => onCopy("claude-cli", remote.claudeCliCommand)}
-              />
-            </div>
-            <pre className="mcp-pre"><code>{remote.claudeCliCommand}</code></pre>
-          </Tabs.Panel>
-
-          <Tabs.Panel value="codex" className="mcp-tab-panel">
-            <div className="mcp-code-head">
-              <span className="mcp-code-hint">Add URL to Codex CLI</span>
-              <MCPRemoteCopyButton
-                copied={copiedKey === "codex-cli"}
-                label="Copy Codex command"
-                onCopy={() => onCopy("codex-cli", remote.codexCliCommand)}
-              />
-            </div>
-            <pre className="mcp-pre"><code>{remote.codexCliCommand}</code></pre>
-          </Tabs.Panel>
-
-          <Tabs.Panel value="json" className="mcp-tab-panel">
-            <div className="mcp-code-head">
-              <span className="mcp-code-hint">Bearer auth config (Cursor, OpenClaw, n8n, custom agents)</span>
-              <MCPRemoteCopyButton
-                copied={copiedKey === "http-json"}
-                label="Copy HTTP JSON config"
-                onCopy={() => onCopy("http-json", remote.httpJsonConfig)}
-              />
-            </div>
-            <pre className="mcp-pre"><code>{remote.httpJsonConfig}</code></pre>
-          </Tabs.Panel>
-        </Tabs.Root>
+    <div>
+      <div className="mcp-code-head">
+        <span className="mcp-code-hint">{hint}</span>
+        <MCPRemoteCopyButton copied={copiedKey === id} label={copyLabel} onCopy={() => onCopy(id, value)} />
       </div>
-    </details>
+      <pre className="mcp-pre"><code>{shown}</code></pre>
+    </div>
+  );
+}
+
+interface SnippetsProps {
+  remote: RemoteMCPStatus;
+  showKey: boolean;
+  copiedKey: string | null;
+  onCopy: (key: string, value: string) => void;
+}
+
+function MCPRemoteConnectSnippets({ remote, showKey, copiedKey, onCopy }: SnippetsProps) {
+  const shown = (text: string) => displaySecret(text, remote.bearerToken, showKey);
+  const codexKeyCommand = `${remote.codexCliCommand} --bearer-token-env-var RESONANT_MCP_API_KEY`;
+
+  return (
+    <div className="mcp-remote-field mcp-remote-snippets">
+      <span className="mcp-remote-label">Connect an app</span>
+      <Tabs.Root defaultValue="claude" className="mcp-tabs">
+        <Tabs.List className="seg" aria-label="Remote MCP client setup">
+          <Tabs.Tab value="claude" className="seg-btn">Claude Code</Tabs.Tab>
+          <Tabs.Tab value="codex" className="seg-btn">Codex</Tabs.Tab>
+          <Tabs.Tab value="json" className="seg-btn">HTTP JSON</Tabs.Tab>
+          <Tabs.Tab value="oauth" className="seg-btn">Claude / ChatGPT</Tabs.Tab>
+        </Tabs.List>
+
+        <Tabs.Panel value="claude" className="mcp-tab-panel">
+          <Snippet
+            id="claude-cli"
+            hint="Run this on the computer you want to connect"
+            copyLabel="Copy Claude Code command"
+            value={remote.claudeCliCommand}
+            shown={shown(remote.claudeCliCommand)}
+            copiedKey={copiedKey}
+            onCopy={onCopy}
+          />
+          <p className="mcp-remote-hint">Your API key is included when you copy. <code>X-API-Key</code> works in place of <code>Authorization: Bearer</code>.</p>
+        </Tabs.Panel>
+
+        <Tabs.Panel value="codex" className="mcp-tab-panel">
+          <Snippet
+            id="codex-cli"
+            hint="Sign in through your browser with the pairing code"
+            copyLabel="Copy Codex command"
+            value={remote.codexCliCommand}
+            copiedKey={copiedKey}
+            onCopy={onCopy}
+          />
+          <Snippet
+            id="codex-key"
+            hint="Or use your API key, saved as RESONANT_MCP_API_KEY on that computer"
+            copyLabel="Copy Codex API key command"
+            value={codexKeyCommand}
+            copiedKey={copiedKey}
+            onCopy={onCopy}
+          />
+        </Tabs.Panel>
+
+        <Tabs.Panel value="json" className="mcp-tab-panel">
+          <Snippet
+            id="http-json"
+            hint="For Cursor, OpenClaw, n8n and custom agents"
+            copyLabel="Copy HTTP JSON config"
+            value={remote.httpJsonConfig}
+            shown={shown(remote.httpJsonConfig)}
+            copiedKey={copiedKey}
+            onCopy={onCopy}
+          />
+          <p className="mcp-remote-hint">Your API key is included when you copy. An app that asks for an API key header can send <code>X-API-Key</code> instead.</p>
+        </Tabs.Panel>
+
+        <Tabs.Panel value="oauth" className="mcp-tab-panel">
+          <Snippet
+            id="oauth-url"
+            hint="Paste this URL into the connector field"
+            copyLabel="Copy remote MCP URL"
+            value={remote.activeUrl}
+            copiedKey={copiedKey}
+            onCopy={onCopy}
+          />
+          <p className="mcp-remote-hint">When Resonant opens, enter pairing code <code>{remote.pairingCode}</code>. Apps in the cloud need one of the public internet options.</p>
+        </Tabs.Panel>
+      </Tabs.Root>
+    </div>
   );
 }

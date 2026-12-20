@@ -70,9 +70,9 @@ extension WebUIBridge {
         let p = try BridgeParams.decode(InsightsParams.self, from: params)
         let range = p.range.flatMap(InsightsTimeRange.init(rawValue:)) ?? .allTime
 
-        let dictations = appState.dataStore.fetch(
+        async let dictationsTask = appState.dataStore.fetchMappedInBackground(
             FetchDescriptor<DictationEntry>(sortBy: [SortDescriptor(\.date, order: .reverse)])
-        ).map {
+        ) {
             InsightsMetricsSnapshot.DictationSample(
                 appName: $0.appName,
                 bundleId: $0.bundleId,
@@ -82,9 +82,9 @@ extension WebUIBridge {
             )
         }
 
-        let memos = appState.dataStore.fetch(
+        async let memosTask = appState.dataStore.fetchMappedInBackground(
             FetchDescriptor<MemoEntry>(sortBy: [SortDescriptor(\.date, order: .reverse)])
-        ).map { memo in
+        ) { memo in
             let words = memo.text.split(whereSeparator: \.isWhitespace).count
             return InsightsMetricsSnapshot.MemoSample(
                 wordCount: words,
@@ -93,9 +93,9 @@ extension WebUIBridge {
             )
         }
 
-        let meetings = appState.dataStore.fetch(
+        async let meetingsTask = appState.dataStore.fetchMappedInBackground(
             FetchDescriptor<MeetingEntry>(sortBy: [SortDescriptor(\.startedAt, order: .reverse)])
-        ).map {
+        ) {
             InsightsMetricsSnapshot.MeetingSample(
                 appName: $0.detectedApp,
                 wordCount: $0.wordCount,
@@ -104,6 +104,8 @@ extension WebUIBridge {
                 isActive: $0.activeJSONLPath != nil
             )
         }
+
+        let (dictations, memos, meetings) = await (dictationsTask, memosTask, meetingsTask)
 
         let snapshot = InsightsMetricsSnapshot.build(
             dictations: dictations,

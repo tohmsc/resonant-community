@@ -1248,6 +1248,101 @@ final class DirectAICleanupGuardTests: XCTestCase {
         XCTAssertEqual(bareOutcome.cleanup.sanitizerRejectReason, "currency-changed")
     }
 
+    func testDirectAICleanupAcceptsImperativeDoAndRelativeWhichStatementsWithoutQuestionIntentLost() async {
+        let shortCheck = CloudProcessingSupport.sanitizePostProcessingOutput(
+            original: "Do the latest sync",
+            result: "Do the latest sync."
+        )
+        XCTAssertTrue(shortCheck.accepted, "Expected accepted, got \(shortCheck.reason ?? "nil")")
+
+        let imperativeRaw = "Do the latest sync across both sub folders and check the status"
+        let imperativeCleaned = "Do the latest sync across both subfolders and check the status."
+        let imperativeOutcome = await runDirectAI(raw: imperativeRaw, aiOutput: imperativeCleaned)
+        XCTAssertEqual(imperativeOutcome.cleanup.status, .accepted)
+        XCTAssertNil(imperativeOutcome.cleanup.sanitizerRejectReason)
+        XCTAssertEqual(
+            imperativeOutcome.text,
+            "Do the latest sync across both subfolders and check the status"
+        )
+
+        let whichRaw = "We should split the work. Which could be a decent ticket."
+        let whichCleaned = "We should split the work, which could be a decent ticket."
+        let whichOutcome = await runDirectAI(raw: whichRaw, aiOutput: whichCleaned)
+        XCTAssertEqual(whichOutcome.cleanup.status, .accepted)
+        XCTAssertEqual(whichOutcome.text, whichCleaned)
+
+        // Completed-action "Did it yesterday." / elliptical "Did that" must not trigger question-intent-lost.
+        let narrativeDid = await runDirectAI(
+            raw: "I sent the report. Did it yesterday.",
+            aiOutput: "I sent the report yesterday."
+        )
+        XCTAssertEqual(narrativeDid.cleanup.status, .accepted)
+        XCTAssertEqual(narrativeDid.text, "I sent the report yesterday.")
+
+        let ellipticalDid = await runDirectAI(
+            raw: "I finished the work. Did that",
+            aiOutput: "I finished the work and did that."
+        )
+        XCTAssertEqual(ellipticalDid.cleanup.status, .accepted)
+
+        // An earlier question must not append `?` onto a trailing bare-"do" imperative.
+        let mixedEcho = await runDirectAI(
+            raw: "Can you take a look? Do the latest sync",
+            aiOutput: "Can you take a look? Do the latest sync"
+        )
+        XCTAssertEqual(mixedEcho.cleanup.status, .accepted)
+        XCTAssertEqual(mixedEcho.text, "Can you take a look? Do the latest sync")
+    }
+
+    func testDirectAICleanupRejectsDroppingPluralDoLeadAndAnsweringWhichChoiceQuestions() async {
+        let pluralDoAssertion = await runDirectAI(
+            raw: "Do the tests still pass after the latest changes",
+            aiOutput: "The tests still pass after the latest changes."
+        )
+        XCTAssertEqual(pluralDoAssertion.cleanup.status, .fallbackLocal)
+        XCTAssertEqual(pluralDoAssertion.cleanup.sanitizerRejectReason, "question-intent-lost")
+
+        let pluralTheseAssertion = await runDirectAI(
+            raw: "Do these changes require approval",
+            aiOutput: "These changes require approval."
+        )
+        XCTAssertEqual(pluralTheseAssertion.cleanup.status, .fallbackLocal)
+        XCTAssertEqual(pluralTheseAssertion.cleanup.sanitizerRejectReason, "question-intent-lost")
+
+        let pluralBareNounAssertion = await runDirectAI(
+            raw: "Do customers need approval before shipping",
+            aiOutput: "Customers need approval before shipping."
+        )
+        XCTAssertEqual(pluralBareNounAssertion.cleanup.status, .fallbackLocal)
+        XCTAssertEqual(pluralBareNounAssertion.cleanup.sanitizerRejectReason, "question-intent-lost")
+
+        let lowercaseDoesNounAssertion = await runDirectAI(
+            raw: "Does shipping cost extra for international orders",
+            aiOutput: "Shipping costs extra for international orders."
+        )
+        XCTAssertEqual(lowercaseDoesNounAssertion.cleanup.status, .fallbackLocal)
+        XCTAssertEqual(lowercaseDoesNounAssertion.cleanup.sanitizerRejectReason, "question-intent-lost")
+
+        let explicitQuestionMarkDropped = await runDirectAI(
+            raw: "Do the tests still pass after the latest changes?",
+            aiOutput: "Do the tests still pass after the latest changes."
+        )
+        XCTAssertEqual(explicitQuestionMarkDropped.cleanup.status, .fallbackLocal)
+        XCTAssertEqual(explicitQuestionMarkDropped.cleanup.sanitizerRejectReason, "question-intent-lost")
+
+        let whichDoesItAnswered = await runDirectAI(
+            raw: "Which does it use by default, Wi-Fi or Bluetooth",
+            aiOutput: "It uses Wi-Fi by default"
+        )
+        XCTAssertEqual(whichDoesItAnswered.cleanup.status, .fallbackLocal)
+
+        let whichChoiceAnswered = await runDirectAI(
+            raw: "Which is faster, the train or the bus",
+            aiOutput: "The train is faster than the bus"
+        )
+        XCTAssertEqual(whichChoiceAnswered.cleanup.status, .fallbackLocal)
+    }
+
     func testDirectAICleanupFiltersPromptInputsRejectsLeaksAndPreservesNik() async {
         let hot = ContextExtractor.HotContext(
             appName: "Brave Browser",

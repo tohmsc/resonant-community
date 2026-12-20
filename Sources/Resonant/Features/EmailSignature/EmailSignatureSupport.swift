@@ -4,6 +4,22 @@ enum EmailSignatureSupport {
     static let footerURLString = "https://www.onresonant.com/?utm_source=resonant_email_signature&utm_medium=email&utm_campaign=sent_with_resonant&utm_content=footer_link"
     static let footerMarkdown = "Sent with [Resonant](\(footerURLString))"
 
+    static func isSignatureFooterURL(_ url: String) -> Bool {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == footerURLString {
+            return true
+        }
+        guard let components = URLComponents(string: trimmed),
+              let host = components.host?.lowercased(),
+              host == "onresonant.com" || host == "www.onresonant.com" else {
+            return false
+        }
+        return components.queryItems?.contains {
+            $0.name.lowercased() == "utm_source"
+                && $0.value?.lowercased() == "resonant_email_signature"
+        } ?? false
+    }
+
     struct FooterDecision: Equatable {
         enum Outcome: String {
             case applied
@@ -47,16 +63,10 @@ enum EmailSignatureSupport {
 
     private static let existingSignaturePattern = #"sent with\s+resonant|\[resonant\]\(https?://(?:www\.)?onresonant\.com(?:/[^\s)]*)?(?:\?[^\s)]*)?\)|https?://(?:www\.)?onresonant\.com(?:/[^\s)]*)?(?:\?[^\s)]*)?"#
 
-    // "Grüße" as transcribed: umlaut or "ue"/"u", and "ß" or the Swiss "ss".
-    private static let grussPattern = #"gr(?:ü|ue|u)(?:ß|ss)"#
+    private static let grussPattern = EmailClosingGrammar.grussPattern
 
-    // Joins phrases into a regex alternation. Spaces become \s+ so dictated
-    // whitespace is normalized; list longer phrases before their prefixes
-    // ("best regards" before "best") so the full phrase is captured.
     private static func phraseAlternation(_ phrases: [String]) -> String {
-        phrases
-            .map { $0.replacingOccurrences(of: " ", with: #"\s+"#) }
-            .joined(separator: "|")
+        EmailClosingGrammar.phraseAlternation(phrases)
     }
 
     // Recognized greeting salutations, English and German. "Liebe" must not
@@ -69,7 +79,7 @@ enum EmailSignatureSupport {
         grussPattern + " (?:gott|dich|euch)",
         "guten morgen", "guten tag", "guten abend",
         "sehr geehrte damen und herren", "sehr geehrter?",
-        "liebe[rs]?(?!\\s+" + grussPattern + ")",
+        "liebe[rs]?(?!\\s+\\S*" + grussPattern + ")",
     ])
 
     // A recipient after a salutation: optional honorifics, then 1-3 Title-case
@@ -116,68 +126,11 @@ enum EmailSignatureSupport {
     private static let recipientGreetingPattern =
         #"(?is)^\s*(?!(?:"# + recipientGreetingExcludedWords + #")\b)([\p{Lu}][\p{L}'-]{1,29}(?:\s+[\p{Lu}][\p{L}'-]{1,29})?),(?:\s*\n\s*|\s+)"#
 
-    // Multi-word and formal phrases, English and German. "best" / "love" etc.
-    // are too ambiguous in body context (e.g. "I love Sarah.") and live in
-    // `strictClosingPhrases`, which only matches when followed by a comma or
-    // the sender's own name.
-    static let looseClosingPhrases = phraseAlternation([
-        "with best regards", "with kind regards", "with warm regards",
-        "warmest regards", "warm regards", "kindest regards", "best regards", "kind regards",
-        "best wishes", "warm wishes", "kind wishes",
-        "all the best", "all my best",
-        "many thanks", "thanks again", "thanks so much", "thanks a lot", "thanks in advance",
-        "thank you so much", "thank you in advance", "thank you",
-        "yours truly", "yours sincerely", "sincerely yours",
-        "take care", "talk soon", "speak soon", "appreciate it",
-        "with love", "lots of love", "until next time", "until soon", "catch you later", "bye for now",
-        "have a (?:great|good|nice|lovely|wonderful) (?:weekend|day|evening|week|one)",
-        "enjoy (?:your|the) weekend",
-        "mit (?:freundlichen|besten|lieben|herzlichen) " + grussPattern + "en",
-        "(?:liebe|beste|viele|herzliche|freundliche|schöne|sonnige) " + grussPattern + "e",
-        "vielen dank", "besten dank", "herzlichen dank", "danke schön", "dankeschön", "danke sehr",
-        "bis bald", "bis dann", "schönes wochenende", "einen schönen tag",
-        "respectfully", "regards", "sincerely", "thanks", "cheers", "danke",
-    ])
-
-    // Formal multi-word closings safe to detect mid-paragraph. We deliberately
-    // exclude phrases that overlap with body usage ("thank you", "take care",
-    // "thanks again", "with love", "danke", etc.) — those are common openers or
-    // sentence-internal expressions and would mis-fire when followed by a
-    // capitalized first name.
-    private static let midTextLooseClosingPhrases = phraseAlternation([
-        "with best regards", "with kind regards", "with warm regards",
-        "warmest regards", "warm regards", "kindest regards", "best regards", "kind regards",
-        "best wishes", "warm wishes", "all the best", "all my best", "yours truly", "yours sincerely",
-        "mit (?:freundlichen|besten|lieben|herzlichen) " + grussPattern + "en",
-        "(?:liebe|beste|viele|herzliche|freundliche|schöne|sonnige) " + grussPattern + "e",
-    ])
-
-    // Single-word or short phrases that overlap with body usage; inline they
-    // need a comma or the sender's own name after them ("Best, Thomas" /
-    // "Best Thomas" / "LG Thomas").
-    private static let strictClosingPhrases = phraseAlternation([
-        "aloha", "love", "best", "yours", "warmly", "hugs", "ciao", "peace", "bye", "goodbye",
-        "xoxo", "xo", "thx", "servus", "tschüss", "tschüs", "tschau",
-        grussPattern + "e", grussPattern, "lg", "bg", "vg", "mfg",
-    ])
-
-    static let allClosingPhrases =
-        looseClosingPhrases + "|" + strictClosingPhrases
-
-    // 1-3 Title-case tokens, letters / apostrophe / hyphen only. Avoids matching
-    // arbitrary 60-char tails like "Thomas. P.S. Don't forget dinner." as a name.
-    private static let inlineClosingNamePattern =
-        #"[\p{Lu}][\p{L}'-]{1,30}(?:\s+[\p{Lu}][\p{L}'-]{0,30}){0,2}"#
-
-    private static let trailingClosingPattern: String = {
-        let phrases = allClosingPhrases
-        return #"(?is)(?:\n\s*\n|\A)\s*(?:(?:"# + phrases + #"),?(?:\s*\n\s*|\s+)[\p{L}][\p{L}\s.'-]{0,60}[.!?]?|(?:"# + phrases + #"),?[.!?]?)\s*$"#
-    }()
-
-    // The structured closing match is shared by extraction and removal so
-    // punctuation such as "Thanks!\nThomas" cannot leave the original behind.
-    private static let trailingClosingComponentsPattern =
-        #"(?is)(?:\n\s*\n|\A)\s*((?:"# + allClosingPhrases + #"))[,.!]?(?:\s*\n\s*([^\n]{1,60}))?\s*$"#
+    static var looseClosingPhrases: String { EmailClosingGrammar.looseClosingPhrases }
+    private static var midTextLooseClosingPhrases: String { EmailClosingGrammar.midTextLooseClosingPhrases }
+    private static var strictClosingPhrases: String { EmailClosingGrammar.strictClosingPhrases }
+    static var allClosingPhrases: String { EmailClosingGrammar.allClosingPhrases }
+    private static var inlineClosingNamePattern: String { EmailClosingGrammar.inlineClosingNamePattern }
 
     static func applyingIfNeeded(
         to text: String,
@@ -289,7 +242,8 @@ enum EmailSignatureSupport {
         bundleId: String?,
         windowTitle: String?,
         browserURL: String?,
-        existingFieldContent: String? = nil
+        existingFieldContent: String? = nil,
+        fallbackSenderName: String? = nil
     ) -> String {
         guard isEmailContext(
             appName: appName,
@@ -298,13 +252,22 @@ enum EmailSignatureSupport {
             browserURL: browserURL
         ),
         let existingFieldContent,
-        hasTrailingClosing(existingFieldContent),
-        hasTrailingClosing(text)
+        hasTrailingClosing(existingFieldContent, fallbackSenderName: fallbackSenderName),
+        hasTrailingClosing(
+            text,
+            fallbackSenderName: fallbackSenderName,
+            allowStructuralWithoutKnownSender: false
+        )
         else {
             return text
         }
 
-        let stripped = replacingTrailingClosing(in: text, with: "")
+        let stripped = replacingTrailingClosing(
+            in: text,
+            with: "",
+            fallbackSenderName: fallbackSenderName,
+            allowStructuralWithoutKnownSender: false
+        )
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         return stripped.isEmpty ? text : stripped
@@ -320,7 +283,7 @@ enum EmailSignatureSupport {
         case .nonEmail:
             return text
         case .fragment:
-            return removingEmailEnvelope(from: text)
+            return removingEmailEnvelope(from: text, fallbackSenderName: fallbackSenderName)
         case .fullEmail:
             return normalizingFullEmail(text, fallbackSenderName: fallbackSenderName)
         case .signoffOnly:
@@ -346,16 +309,64 @@ enum EmailSignatureSupport {
         )
     }
 
-    static func hasTrailingClosing(_ text: String) -> Bool {
-        extractTrailingClosing(from: text) != nil
+    static func hasTrailingClosing(
+        _ text: String,
+        fallbackSenderName: String? = nil,
+        allowStructuralWithoutKnownSender: Bool = true
+    ) -> Bool {
+        extractTrailingClosing(
+            from: text,
+            fallbackSenderName: fallbackSenderName,
+            allowStructuralWithoutKnownSender: allowStructuralWithoutKnownSender
+        ) != nil
     }
 
-    static func existingClosingNeedsName(_ text: String?) -> Bool {
-        guard let closing = text.flatMap(extractTrailingClosing) else { return false }
+    static func existingClosingNeedsName(_ text: String?, fallbackSenderName: String? = nil) -> Bool {
+        guard let closing = text.flatMap({ extractTrailingClosing(from: $0, fallbackSenderName: fallbackSenderName) }) else {
+            return false
+        }
         return closing.name == nil
     }
 
-    private static func removingEmailEnvelope(from text: String) -> String {
+    static func containsClosingCue(_ text: String, fallbackSenderName: String? = nil) -> Bool {
+        EmailClosingGrammar.containsClosingCue(text, fallbackSenderName: fallbackSenderName)
+    }
+
+    static func hasInlineUnformattedClosing(in text: String) -> Bool {
+        EmailClosingGrammar.hasInlineUnformattedClosing(in: text)
+    }
+
+    static func isStandaloneGreeting(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let match = firstMatch(of: leadingGreetingPattern, in: trimmed) else {
+            return false
+        }
+        return match.range.location == 0 && NSMaxRange(match.range) == (trimmed as NSString).length
+    }
+
+    static func isSignoffOnlyTranscript(_ text: String, fallbackSenderName: String?) -> Bool {
+        let normalized = text
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty, !isStandaloneGreeting(normalized) else { return false }
+
+        if extractExplicitSignoff(from: normalized, fallbackSenderName: fallbackSenderName) != nil {
+            return true
+        }
+
+        if let fallbackSenderName = fallbackSenderName?
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !fallbackSenderName.isEmpty,
+           let candidate = EmailClosingGrammar.sanitizedSenderName(normalized),
+           candidate.compare(fallbackSenderName, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame {
+            return true
+        }
+        return false
+    }
+
+    private static func removingEmailEnvelope(from text: String, fallbackSenderName: String?) -> String {
         var working = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !working.isEmpty else { return working }
 
@@ -374,7 +385,11 @@ enum EmailSignatureSupport {
             ).trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        if let closingRange = trailingClosingRange(in: working) {
+        if let closingRange = trailingClosingRange(
+            in: working,
+            fallbackSenderName: fallbackSenderName,
+            allowStructuralWithoutKnownSender: false
+        ) {
             let nsText = working as NSString
             working = nsText.replacingCharacters(in: closingRange, with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -418,42 +433,54 @@ enum EmailSignatureSupport {
             var body = text
             var closingBlock: String?
 
-            if let closing = EmailSignatureSupport.extractTrailingClosing(from: body) {
-                let resolvedName = closing.name ?? fallbackSenderName
-                closingBlock = EmailSignatureSupport.renderClosing(phrase: closing.phrase, name: resolvedName)
-                let bodyWithoutClosing = EmailSignatureSupport.replacingTrailingClosing(in: body, with: "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                body = EmailSignatureSupport.closingBodyWithoutTrailingSeparator(
-                    from: bodyWithoutClosing,
-                    closingPhrase: closing.phrase,
-                    name: resolvedName
-                )
-            } else if let split = EmailSignatureSupport.extractInlineClosingFollowedByBody(
-                from: body,
-                fallbackSenderName: fallbackSenderName
-            ) {
-                body = EmailSignatureSupport.joinedBodyAroundMovedTrailingText(
-                    prefix: split.prefix,
-                    trailing: split.trailing
-                )
-                closingBlock = EmailSignatureSupport.renderClosing(
-                    phrase: split.closing.phrase,
-                    name: split.closing.name ?? fallbackSenderName
-                )
-            } else if let closing = EmailSignatureSupport.extractInlineClosing(from: body, fallbackSenderName: fallbackSenderName) {
-                body = EmailSignatureSupport.closingBodyWithoutTrailingSeparator(
+            let greetingRecipientName = EmailSignatureSupport.leadingGreetingRecipientName(in: text)
+            let greeting = EmailSignatureSupport.extractingLeadingGreeting(from: &body)
+
+            if !body.isEmpty {
+                if let closing = EmailSignatureSupport.extractTrailingClosing(from: body, fallbackSenderName: fallbackSenderName) {
+                    let bodyWithoutClosing = EmailSignatureSupport.replacingTrailingClosing(
+                        in: body,
+                        with: "",
+                        fallbackSenderName: fallbackSenderName
+                    )
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !(greeting != nil && closing.name == nil && bodyWithoutClosing.isEmpty) {
+                        let resolvedName = closing.name ?? fallbackSenderName
+                        closingBlock = EmailSignatureSupport.renderClosing(phrase: closing.phrase, name: resolvedName)
+                        body = EmailSignatureSupport.closingBodyWithoutTrailingSeparator(
+                            from: bodyWithoutClosing,
+                            closingPhrase: closing.phrase,
+                            name: resolvedName
+                        )
+                    }
+                } else if let split = EmailSignatureSupport.extractInlineClosingFollowedByBody(
                     from: body,
-                    closingPhrase: closing.phrase,
-                    name: closing.name
-                )
-                closingBlock = EmailSignatureSupport.renderClosing(
-                    phrase: closing.phrase,
-                    name: closing.name ?? fallbackSenderName
-                )
+                    fallbackSenderName: fallbackSenderName
+                ) {
+                    body = EmailSignatureSupport.joinedBodyAroundMovedTrailingText(
+                        prefix: split.prefix,
+                        trailing: split.trailing
+                    )
+                    closingBlock = EmailSignatureSupport.renderClosing(
+                        phrase: split.closing.phrase,
+                        name: split.closing.name ?? fallbackSenderName
+                    )
+                } else if let closing = EmailClosingGrammar.extractInlineClosing(
+                    from: body,
+                    fallbackSenderName: fallbackSenderName,
+                    greetingRecipientName: greetingRecipientName
+                ), !(greeting != nil && closing.name == nil && closing.matchRange.location == 0) {
+                    let nsBody = body as NSString
+                    body = nsBody.substring(to: closing.matchRange.location)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    closingBlock = EmailSignatureSupport.renderClosing(
+                        phrase: closing.phrase,
+                        name: closing.name ?? fallbackSenderName
+                    )
+                }
             }
 
-            var remainingBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
-            let greeting = EmailSignatureSupport.extractingLeadingGreeting(from: &remainingBody)
+            let remainingBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
             return EmailDraftDocument(
                 greeting: greeting,
                 bodyBlocks: EmailSignatureSupport.emailBodyBlocks(from: remainingBody),
@@ -600,7 +627,9 @@ enum EmailSignatureSupport {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else { return "" }
 
-        let existingClosing = existingFieldContent.flatMap(extractTrailingClosing)
+        let existingClosing = existingFieldContent.flatMap {
+            extractTrailingClosing(from: $0, fallbackSenderName: fallbackSenderName)
+        }
         let dictatedClosing = extractExplicitSignoff(from: normalized, fallbackSenderName: fallbackSenderName)
 
         if let dictatedClosing {
@@ -617,7 +646,8 @@ enum EmailSignatureSupport {
         }
 
         if let fallbackSenderName = fallbackSenderName?.trimmingCharacters(in: .whitespacesAndNewlines),
-           normalized.compare(fallbackSenderName, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame {
+           let candidate = EmailClosingGrammar.sanitizedSenderName(normalized),
+           candidate.compare(fallbackSenderName, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame {
             if let existingClosing, existingClosing.name != nil {
                 return ""
             }
@@ -627,71 +657,31 @@ enum EmailSignatureSupport {
         return normalized
     }
 
-    private static func extractTrailingClosing(from text: String) -> ClosingComponents? {
-        guard let match = firstMatch(of: trailingClosingComponentsPattern, in: text) else { return nil }
-        let phrase = canonicalClosingPhrase(match.capture(in: text, at: 1))
-        let name = sanitizedSenderName(match.capture(in: text, at: 2))
-        return ClosingComponents(phrase: phrase, name: name)
-    }
-
-    private static func trailingClosingRange(in text: String) -> NSRange? {
-        firstMatch(of: trailingClosingComponentsPattern, in: text)?.range
-            ?? firstMatch(of: trailingClosingPattern, in: text)?.range
-    }
-
-    private static func extractInlineClosing(from text: String, fallbackSenderName: String?) -> ClosingComponents? {
-        // Loose phrases allow optional comma. Strict phrases (single-word
-        // adverbs/pronouns that overlap with body language) require the comma
-        // to disambiguate from "I love Sarah." / "this is best." style body.
-        let pattern = #"(?is)\b(?:("# + looseClosingPhrases + #"),?|("# + strictClosingPhrases + #"),)\s+(?:to\s+)?("# + inlineClosingNamePattern + #")[.!?]?\s*$"#
-        guard let match = firstMatch(of: pattern, in: text) else {
-            // "Best Thomas." / "LG Thomas": a short closing without its comma
-            // is only trusted when it opens a sentence and names the sender.
-            if let senderName = fallbackSenderName?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !senderName.isEmpty {
-                let escapedSender = NSRegularExpression.escapedPattern(for: senderName)
-                let strictWithSenderPattern = #"(?is)(?:\A|(?<=[.!?]))\s*\b("# + strictClosingPhrases + #")\s+("# + escapedSender + #")[.!?]?\s*$"#
-                if let strictMatch = firstMatch(of: strictWithSenderPattern, in: text) {
-                    return ClosingComponents(
-                        phrase: canonicalClosingPhrase(strictMatch.capture(in: text, at: 1)),
-                        name: senderName
-                    )
-                }
-            }
-
-            // A bare closing ends the text. Without its comma it must open its
-            // own sentence ("…works. Best regards." / "…bis bald. LG") so "I
-            // wanted to say thank you." stays body text.
-            let phraseOnlyPattern = #"(?is)(?:\b(?:("# + looseClosingPhrases + #"),?|("# + strictClosingPhrases + #"),)|(?:\A|(?<=[.!?]))\s*\b("# + allClosingPhrases + #")[.!]?)\s*$"#
-            if let phraseMatch = firstMatch(of: phraseOnlyPattern, in: text) {
-                let rawPhrase = phraseMatch.capture(in: text, at: 1)
-                    ?? phraseMatch.capture(in: text, at: 2)
-                    ?? phraseMatch.capture(in: text, at: 3)
-                return ClosingComponents(
-                    phrase: canonicalClosingPhrase(rawPhrase),
-                    name: nil
-                )
-            }
+    private static func extractTrailingClosing(
+        from text: String,
+        fallbackSenderName: String? = nil,
+        allowStructuralWithoutKnownSender: Bool = true
+    ) -> ClosingComponents? {
+        guard let match = EmailClosingGrammar.extractTrailingClosingBlock(
+            from: text,
+            fallbackSenderName: fallbackSenderName,
+            allowStructuralWithoutKnownSender: allowStructuralWithoutKnownSender
+        ) else {
             return nil
         }
+        return ClosingComponents(phrase: match.phrase, name: match.name)
+    }
 
-        let rawPhrase = match.capture(in: text, at: 1) ?? match.capture(in: text, at: 2)
-        let phrase = canonicalClosingPhrase(rawPhrase)
-        let candidateName = sanitizedSenderName(match.capture(in: text, at: 3))
-        guard let phrase else { return nil }
-
-        if let candidateName,
-           isLikelySenderName(candidateName, fallbackSenderName: fallbackSenderName) {
-            return ClosingComponents(phrase: phrase, name: normalizedSenderName(candidateName, fallbackSenderName: fallbackSenderName))
-        }
-
-        if let fallbackSenderName,
-           let candidateName,
-           candidateName.compare(fallbackSenderName, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame {
-            return ClosingComponents(phrase: phrase, name: fallbackSenderName)
-        }
-
-        return nil
+    private static func trailingClosingRange(
+        in text: String,
+        fallbackSenderName: String? = nil,
+        allowStructuralWithoutKnownSender: Bool = true
+    ) -> NSRange? {
+        EmailClosingGrammar.trailingClosingRange(
+            in: text,
+            fallbackSenderName: fallbackSenderName,
+            allowStructuralWithoutKnownSender: allowStructuralWithoutKnownSender
+        )
     }
 
     // Detects an inline closing+name pattern followed by additional body text,
@@ -776,24 +766,29 @@ enum EmailSignatureSupport {
     }
 
     private static func extractExplicitSignoff(from text: String, fallbackSenderName: String?) -> ClosingComponents? {
-        // Trailing punctuation is part of the phrase, so "Best regards." stays
-        // "Best regards" rather than "Best" signed by "regards".
-        let pattern = #"(?is)^((?:"# + allClosingPhrases + #"))[,.!]?(?:\s+([^\n]{1,60}))?$"#
-        guard let match = firstMatch(of: pattern, in: text),
-              let phrase = canonicalClosingPhrase(match.capture(in: text, at: 1))
-        else {
+        guard !isStandaloneGreeting(text),
+              let match = EmailClosingGrammar.extractExplicitSignoff(
+                  from: text,
+                  fallbackSenderName: fallbackSenderName
+              ) else {
             return nil
         }
-
-        let candidateName = sanitizedSenderName(match.capture(in: text, at: 2))
-        return ClosingComponents(
-            phrase: phrase,
-            name: normalizedSenderName(candidateName, fallbackSenderName: fallbackSenderName)
-        )
+        return ClosingComponents(phrase: match.phrase, name: match.name)
     }
 
-    private static func replacingTrailingClosing(in text: String, with closingBlock: String) -> String {
-        guard let range = trailingClosingRange(in: text) else { return text }
+    private static func replacingTrailingClosing(
+        in text: String,
+        with closingBlock: String,
+        fallbackSenderName: String? = nil,
+        allowStructuralWithoutKnownSender: Bool = true
+    ) -> String {
+        guard let range = trailingClosingRange(
+            in: text,
+            fallbackSenderName: fallbackSenderName,
+            allowStructuralWithoutKnownSender: allowStructuralWithoutKnownSender
+        ) else {
+            return text
+        }
         let nsText = text as NSString
         let body = nsText.replacingCharacters(in: range, with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -820,48 +815,49 @@ enum EmailSignatureSupport {
         ).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private static func leadingGreetingRecipientName(in body: String) -> String? {
+        leadingGreetingMatch(in: body)?.recipientName
+    }
+
     private static func extractingLeadingGreeting(from body: inout String) -> String? {
+        guard let match = leadingGreetingMatch(in: body) else { return nil }
+        let nsBody = body as NSString
+        body = nsBody.replacingCharacters(in: match.range, with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return match.greeting
+    }
+
+    private static func leadingGreetingMatch(
+        in body: String
+    ) -> (range: NSRange, greeting: String, recipientName: String?)? {
         let words = primaryGreetingWords
 
         // 1. Greeting + name + terminator
         let greetingWithName = #"(?is)^\s*("# + words + #")(?:,\s+|\s+)("# + greetingNamePattern + #")[,.!]"# + greetingTerminator
-        if let match = firstMatch(of: greetingWithName, in: body) {
-            let salutation = match.capture(in: body, at: 1)
-            let name = match.capture(in: body, at: 2)
-            let nsBody = body as NSString
-            body = nsBody.replacingCharacters(in: match.range, with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return formatGreeting(salutation: salutation, name: name)
+        if let match = firstMatch(of: greetingWithName, in: body),
+           let greeting = formatGreeting(salutation: match.capture(in: body, at: 1), name: match.capture(in: body, at: 2)) {
+            return (match.range, greeting, match.capture(in: body, at: 2))
         }
 
         // 2. Greeting alone + terminator (no name)
         let greetingAlone = #"(?is)^\s*("# + words + #")[,.!]"# + greetingTerminator
-        if let match = firstMatch(of: greetingAlone, in: body) {
-            let salutation = match.capture(in: body, at: 1)
-            let nsBody = body as NSString
-            body = nsBody.replacingCharacters(in: match.range, with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return formatGreeting(salutation: salutation, name: nil)
+        if let match = firstMatch(of: greetingAlone, in: body),
+           let greeting = formatGreeting(salutation: match.capture(in: body, at: 1), name: nil) {
+            return (match.range, greeting, nil)
         }
 
         // 3. Relaxed terminator: greeting + Title-case name + sentence boundary
         let relaxedGreeting = #"(?is)^\s*("# + words + #")\s+("# + greetingNamePattern + #")\s+(?=(?-i:\p{Ll})|(?-i:I)\b)"#
-        if let match = firstMatch(of: relaxedGreeting, in: body) {
-            let salutation = match.capture(in: body, at: 1)
-            let name = match.capture(in: body, at: 2)
-            let nsBody = body as NSString
-            body = nsBody.replacingCharacters(in: match.range, with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return formatGreeting(salutation: salutation, name: name)
+        if let match = firstMatch(of: relaxedGreeting, in: body),
+           let greeting = formatGreeting(salutation: match.capture(in: body, at: 1), name: match.capture(in: body, at: 2)) {
+            return (match.range, greeting, match.capture(in: body, at: 2))
         }
 
         // 4. Recipient-only "John,"
-        if let match = firstMatch(of: recipientGreetingPattern, in: body) {
-            let rawName = match.capture(in: body, at: 1)
-            let nsBody = body as NSString
-            body = nsBody.replacingCharacters(in: match.range, with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return renderRecipientGreeting(rawName)
+        if let match = firstMatch(of: recipientGreetingPattern, in: body),
+           let rawName = match.capture(in: body, at: 1),
+           let greeting = renderRecipientGreeting(rawName) {
+            return (match.range, greeting, rawName)
         }
 
         return nil
@@ -974,86 +970,27 @@ enum EmailSignatureSupport {
         guard let phrase else { return name ?? "" }
         let normalizedPhrase = canonicalClosingPhrase(phrase) ?? phrase
         // German convention (DIN 5008): no comma after the closing.
-        let separator = normalizedPhrase.matchesPattern(germanClosingPattern) ? "" : ","
+        let separator = EmailClosingGrammar.isGermanClosingPhrase(normalizedPhrase) ? "" : ","
         if let name = sanitizedSenderName(name), !name.isEmpty {
             return "\(normalizedPhrase)\(separator)\n\(name)"
         }
         return "\(normalizedPhrase)\(separator)"
     }
 
-    private static let germanClosingPattern =
-        #"^(?:mit\s.+|(?:liebe|beste|viele|herzliche|freundliche|schöne|sonnige)\s"# + grussPattern
-        + #"e|"# + grussPattern + #"e?|vielen\sdank|besten\sdank|herzlichen\sdank|danke(?:\s?schön|\ssehr)?|bis\s(?:bald|dann)|schönes\swochenende|einen\sschönen\stag|servus|tschüs+|tschau|lg|bg|vg|mfg)$"#
-
     private static func canonicalClosingPhrase(_ phrase: String?) -> String? {
-        guard let phrase = phrase?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !phrase.isEmpty else {
-            return nil
-        }
-        if let abbreviation = closingAbbreviations[phrase.lowercased()] {
-            return abbreviation
-        }
-        return canonicalPhraseCasing(phrase)
+        EmailClosingGrammar.canonicalClosingPhrase(phrase)
     }
 
-    private static let closingAbbreviations = [
-        "lg": "LG", "bg": "BG", "vg": "VG", "mfg": "MfG", "xo": "XO", "xoxo": "XOXO",
-    ]
-
-    // German nouns keep their capital inside a phrase ("Liebe Grüße",
-    // "Vielen Dank", "Guten Morgen"); everything else is sentence case.
-    private static let germanPhraseNounPattern =
-        "^(?:" + grussPattern + "(?:e|en)?|dank|wochenende|tag|abend|morgen|gott|damen|herren)$"
-
-    /// Sentence-cases a dictated greeting or closing while keeping the
-    /// speaker's spelling ("Grüsse" stays Swiss, "Grüße" stays German).
     private static func canonicalPhraseCasing(_ phrase: String) -> String {
-        let words = phrase
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .split(whereSeparator: \.isWhitespace)
-            .enumerated()
-            .map { index, word -> String in
-                let lowered = word.lowercased()
-                guard index == 0 || lowered.matchesPattern(germanPhraseNounPattern),
-                      let first = lowered.first else {
-                    return lowered
-                }
-                return first.uppercased() + lowered.dropFirst()
-            }
-        return words.joined(separator: " ")
+        EmailClosingGrammar.canonicalPhraseCasing(phrase)
     }
 
     private static func normalizedSenderName(_ name: String?, fallbackSenderName: String?) -> String? {
-        if let name = sanitizedSenderName(name) {
-            return name
-        }
-        return fallbackSenderName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        EmailClosingGrammar.normalizedSenderName(name, fallbackSenderName: fallbackSenderName)
     }
 
     private static func sanitizedSenderName(_ name: String?) -> String? {
-        guard let normalized = name?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: #"[.!?]+$"#, with: "", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-            !normalized.isEmpty else {
-            return nil
-        }
-
-        return normalized
-    }
-
-    private static func isLikelySenderName(_ name: String, fallbackSenderName: String?) -> Bool {
-        if let fallbackSenderName,
-           name.compare(fallbackSenderName, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame {
-            return true
-        }
-
-        let tokens = name.split(whereSeparator: \.isWhitespace)
-        guard !tokens.isEmpty, tokens.count <= 3 else { return false }
-
-        return tokens.allSatisfy { token in
-            token.range(of: #"^[A-Z][\p{L}'-]*$"#, options: .regularExpression) != nil
-        }
+        EmailClosingGrammar.sanitizedSenderName(name)
     }
 
     private static func firstMatch(of pattern: String, in text: String) -> NSTextCheckingResult? {

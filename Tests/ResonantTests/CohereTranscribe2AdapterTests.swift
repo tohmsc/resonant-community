@@ -496,7 +496,12 @@ final class CohereTranscribe2AdapterTests: XCTestCase {
         XCTAssertEqual(nanoANE.variant.repo, .cohereTranscribe2NanoCoreml)
         XCTAssertFalse(nanoANE.variant.needsRootVocabWorkaround)
         XCTAssertEqual(nanoANE.supportedLanguageCodes.count, 14)
-        XCTAssertEqual(nanoANE.downloadSizeBytes, 530_000_000)
+        XCTAssertEqual(nanoANE.downloadSizeBytes, ModelFileManifest.cohereTranscribe2NanoANE.totalBytes)
+        XCTAssertTrue(nanoANE.description.contains(ModelFileManifest.cohereTranscribe2NanoANE.approximateSizeText))
+        XCTAssertEqual(
+            CohereTranscribeAdapter.repoDirectory(for: .transcribe2NanoANE).appendingPathComponent("q8", isDirectory: true),
+            CohereTranscribeAdapter.modelDirectory(for: .transcribe2NanoANE)
+        )
 
         // Legacy 03-2026 always resolves to a concrete language (no auto-detect).
         XCTAssertEqual(
@@ -715,5 +720,45 @@ final class CohereTranscribe2AdapterTests: XCTestCase {
             trailingQuietBurst[index] = 0.002
         }
         XCTAssertFalse(CohereTranscribe2Adapter.isSilentAudio(trailingQuietBurst))
+    }
+
+    @MainActor
+    func testMeetingBackendCohere2NanoANEAndWordAlignment() {
+        XCTAssertEqual(MeetingBackendKind.cohere2NanoANE.displayName, "Cohere Transcribe 2 Nano (ANE)")
+        XCTAssertEqual(MeetingBackendKind.cohere2NanoANE.sharedDictationModelID, "cohere-transcribe-2-nano-ane")
+        XCTAssertEqual(
+            MeetingBackendDownloader.downloadSizeText(.cohere2NanoANE),
+            ModelFileManifest.cohereTranscribe2NanoANE.approximateSizeText
+        )
+        XCTAssertEqual(WebUIBridge.meetingBackendMaker(.cohere2NanoANE), "cohere")
+        XCTAssertFalse(WebUIBridge.meetingBackendDescription(.cohere2NanoANE).isEmpty)
+        XCTAssertFalse(ProGating.isProOnlyMeetingBackend(.cohere2NanoANE))
+
+        if #available(macOS 15, *) {
+            #if arch(arm64)
+            XCTAssertTrue(MeetingBackendKind.cohere2NanoANE.isAvailable)
+            XCTAssertNil(MeetingBackendKind.cohere2NanoANE.unavailability)
+            #endif
+            let backend = MeetingBackendFactory.make(.cohere2NanoANE)
+            XCTAssertEqual(backend.displayName, "Cohere Transcribe 2 Nano (ANE)")
+
+            let timings = [
+                WordTiming(word: "hello", startTime: 0.5, endTime: 0.9),
+                WordTiming(word: "world", startTime: 1.0, endTime: 1.4),
+            ]
+            let aligned = MeetingCohereBackend.alignedWords(
+                from: timings,
+                text: "Hello world",
+                leadingOffset: 0.2,
+                rawDuration: 1.1
+            )
+            XCTAssertEqual(aligned.count, 2)
+            XCTAssertEqual(aligned[0].text, "Hello")
+            XCTAssertEqual(aligned[0].startOffset, 0.3, accuracy: 0.001)
+            XCTAssertEqual(aligned[0].endOffset, 0.7, accuracy: 0.001)
+            XCTAssertEqual(aligned[1].text, "world")
+            XCTAssertEqual(aligned[1].startOffset, 0.8, accuracy: 0.001)
+            XCTAssertEqual(aligned[1].endOffset, 1.1, accuracy: 0.001)
+        }
     }
 }

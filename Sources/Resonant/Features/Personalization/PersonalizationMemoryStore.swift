@@ -139,13 +139,15 @@ final class PersonalizationMemoryStore {
 
     /// Exemplar-eligible correction event held in memory so `snapshot(for:)`
     /// can stay synchronous instead of fetching SwiftData per dictation.
-    private struct EditExemplarRecord: Sendable, Equatable {
+    struct EditExemplarRecord: Sendable, Equatable {
         var eventID: UUID
         var surfaceKind: String?
         var appScope: String?
+        var surface: SurfaceDescriptor? = nil
         var exemplar: DictationEditExemplar
         var recordedAt: Date
         var review: JevExemplarReview? = nil
+        var corrections: [StoredCorrectionPair] = []
     }
 
     private let log = Logger.resonant("PersonalizationMemory")
@@ -157,36 +159,56 @@ final class PersonalizationMemoryStore {
     /// Defaults to the current schema marker; injectable only so migration
     /// behavior can be exercised without constructing an old SwiftData store.
     private let newFormatPreferenceReconciliationVersion: Int
-    /// AppState wires this to the dictionary store so a casing rule learned
-    /// after its dictionary counterpart was suppressed starts suppressed too.
-    /// Existing records are deliberately left alone here: restoring one in
-    /// settings is an explicit override until another suppression event fires.
+    /// Wired by AppState to dictionary suppression so suppressed terms stay excluded.
     var dictionaryCasingSuppressionProvider: ((_ preferredValue: String) -> Bool)?
+    var dictionaryPairSuppressionProvider: ((_ spoken: String, _ written: String) -> Bool)?
+    var dictionarySuppressionUnverifiedProvider: (() -> Bool)?
     var onRecognitionBiasTermsChanged: RecognitionBiasTermsObserver?
     var onFormatHabitActivated: (@MainActor (FormatHabitActivation) -> Void)?
-    private var dataStore: DataStore?
+    var onEditExemplarLearned: (@MainActor (EditExemplarActivation) -> Void)?
+    var onPersonalizationMemoryCleared: (@MainActor () -> Void)?
+    var formatHabitActivationSequence: UInt64 = 0
+    var dataStore: DataStore?
+    private var suppressEntityObserver = false
     private var entitiesByKey: [String: EntityRecord] = [:] {
-        didSet { onRecognitionBiasTermsChanged?() }
+        didSet {
+            guard !suppressEntityObserver else { return }
+            onRecognitionBiasTermsChanged?()
+        }
     }
     private(set) var stylesByKey: [String: StyleRecord] = [:]
-    private(set) var formatPreferencesByKey: [String: FormatPreferenceRecord] = [:]
+    var cachedActiveFormatPreferencesByCategory: [FormatCorrectionCategory: [FormatPreferenceRecord]] = [:]
+    var formatPreferencesByKey: [String: FormatPreferenceRecord] = [:] {
+        didSet { cachedActiveFormatPreferencesByCategory.removeAll() }
+    }
+    private(set) var isFormatPreferenceSuppressionUnverified = false
+
+    private func batchMutateEntities(_ body: () -> Bool) {
+        suppressEntityObserver = true
+        let didChange = body()
+        suppressEntityObserver = false
+        if didChange {
+            onRecognitionBiasTermsChanged?()
+        }
+    }
     /// Newest-first ring of exemplar-eligible edits, seeded from the persisted
     /// correction-event log at setup.
-    private var recentEditExemplars: [EditExemplarRecord] = []
+    var recentEditExemplars: [EditExemplarRecord] = []
+    var pendingFilteredExemplarNotices: [UUID: String?] = [:]
     var exemplarReviewMode: () -> JevExemplarReviewMode = { .off }
     var exemplarReviewer: ((DictationEditExemplar, String) async -> JevExemplarReview?)?
-    private var exemplarReviewTasks: [UUID: Task<Void, Never>] = [:]
+    var exemplarReviewTasks: [UUID: Task<Void, Never>] = [:]
     private var exemplarReviewGeneration = UUID()
     private var isExemplarReviewSuspended = false
     private var formatPreferenceTouchCounter: UInt64 = 0
     private var dirtyEntityIDs: Set<UUID> = []
     private var dirtyStyleIDs: Set<UUID> = []
-    private var dirtyFormatPreferenceIDs: Set<UUID> = []
+    var dirtyFormatPreferenceIDs: Set<UUID> = []
 
     nonisolated static let maxSnapshotEntities = 24
     private static let maxSnapshotBiasTerms = 20
     private static let maxSnapshotEditExemplars = 3
-    private static let maxEditExemplarBufferCount = 60
+    static let maxEditExemplarBufferCount = 60
     private static let maxFormatPreferences = 200
     private static let formatPreferenceReward = 0.14
     private static let formatPreferencePenalty = 0.22
@@ -219,8 +241,10 @@ final class PersonalizationMemoryStore {
     private static let maxScreenSightingRecords = 300
     private static let entitySaveDebounce: Duration = .milliseconds(500)
     private var saveTask: Task<Void, Never>?
+    private var persistenceTail: Task<Void, Never>?
+    private var persistenceTailID: UUID?
     private var pendingDeletionTasks: [UUID: Task<Void, Never>] = [:]
-    private var isWorkspaceWriteSuspended = false
+    var isWorkspaceWriteSuspended = false
     private var activeMutationCount = 0
     private var mutationDrainWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -235,23 +259,111 @@ final class PersonalizationMemoryStore {
     }
 
     func setup(store: DataStore) {
-        exemplarReviewGeneration = UUID()
+        prepareForSetup(store: store)
+        let entityModels = store.fetch(FetchDescriptor<LearnedContextEntity>())
+        let styleModels = store.fetch(FetchDescriptor<LearnedStyleProfile>())
+        let formatModels: [LearnedFormatPreference]
+        let formatPreferencesVerified: Bool
+        do {
+            formatModels = try store.fetchChecked(
+                FetchDescriptor<LearnedFormatPreference>(),
+                operation: "personalization_memory_format_preferences_setup"
+            )
+            formatPreferencesVerified = true
+        } catch {
+            formatModels = []
+            formatPreferencesVerified = false
+        }
+
+        var eventDescriptor = FetchDescriptor<DictationCorrectionEvent>(
+            predicate: #Predicate { $0.hadCorrection == true },
+            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
+        )
+        eventDescriptor.fetchLimit = Self.maxEditExemplarBufferCount * 4
+        let editExemplars = Array(
+            store.fetch(eventDescriptor)
+                .compactMap(Self.editExemplarRecord(from:))
+                .prefix(Self.maxEditExemplarBufferCount)
+        )
+        applyLoadedState(
+            entities: entityModels.map { Self.record(from: $0) },
+            styles: styleModels.map { Self.record(from: $0) },
+            formatPreferences: formatModels.compactMap { Self.record(from: $0) },
+            editExemplars: editExemplars,
+            formatPreferencesVerified: formatPreferencesVerified
+        )
+    }
+
+    private static func fetchFormatPreferencesChecked(
+        store: DataStore
+    ) async -> (records: [FormatPreferenceRecord?], verified: Bool) {
+        do {
+            let loaded = try await store.fetchMappedInBackgroundChecked(
+                FetchDescriptor<LearnedFormatPreference>(),
+                operation: "personalization_memory_format_preferences_setup_async"
+            ) {
+                Self.record(from: $0)
+            }
+            return (loaded, true)
+        } catch {
+            return ([], false)
+        }
+    }
+
+    func setupAsync(store: DataStore) async {
+        let generation = prepareForSetup(store: store)
+        // Fail closed while an async reload is in flight so concurrent reads
+        // cannot serve unverified casing preferences or suppressed exemplars.
+        isFormatPreferenceSuppressionUnverified = true
+        var eventDescriptor = FetchDescriptor<DictationCorrectionEvent>(
+            predicate: #Predicate { $0.hadCorrection == true },
+            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
+        )
+        eventDescriptor.fetchLimit = Self.maxEditExemplarBufferCount * 4
+
+        async let entitiesTask = store.fetchMappedInBackground(FetchDescriptor<LearnedContextEntity>()) {
+            Self.record(from: $0)
+        }
+        async let stylesTask = store.fetchMappedInBackground(FetchDescriptor<LearnedStyleProfile>()) {
+            Self.record(from: $0)
+        }
+        async let formatOutcomeTask = Self.fetchFormatPreferencesChecked(store: store)
+        async let exemplarsTask = store.fetchMappedInBackground(eventDescriptor) {
+            Self.editExemplarRecord(from: $0)
+        }
+
+        let (entities, styles, formatOutcome, exemplars) = await (entitiesTask, stylesTask, formatOutcomeTask, exemplarsTask)
+        guard !Task.isCancelled, exemplarReviewGeneration == generation else { return }
+
+        applyLoadedState(
+            entities: entities,
+            styles: styles,
+            formatPreferences: formatOutcome.records.compactMap { $0 },
+            editExemplars: Array(exemplars.compactMap { $0 }.prefix(Self.maxEditExemplarBufferCount)),
+            formatPreferencesVerified: formatOutcome.verified
+        )
+    }
+
+    @discardableResult
+    private func prepareForSetup(store: DataStore) -> UUID {
+        let generation = UUID()
+        exemplarReviewGeneration = generation
         exemplarReviewTasks.values.forEach { $0.cancel() }
         exemplarReviewTasks.removeAll()
         dataStore = store
-        let entityModels = store.fetch(FetchDescriptor<LearnedContextEntity>())
-        let styleModels = store.fetch(FetchDescriptor<LearnedStyleProfile>())
-        let formatModels = store.fetch(FetchDescriptor<LearnedFormatPreference>())
+        return generation
+    }
 
-        entitiesByKey = Self.reconciledEntitiesByKey(
-            from: entityModels.map { Self.record(from: $0) }
-        )
-        stylesByKey = Self.reconciledStylesByKey(
-            from: styleModels.map { Self.record(from: $0) }
-        )
-        formatPreferencesByKey = Self.reconciledFormatPreferencesByKey(
-            from: formatModels.compactMap { Self.record(from: $0) }
-        )
+    private func applyLoadedState(
+        entities: [EntityRecord],
+        styles: [StyleRecord],
+        formatPreferences: [FormatPreferenceRecord],
+        editExemplars: [EditExemplarRecord],
+        formatPreferencesVerified: Bool = true
+    ) {
+        entitiesByKey = Self.reconciledEntitiesByKey(from: entities)
+        stylesByKey = Self.reconciledStylesByKey(from: styles)
+        formatPreferencesByKey = Self.reconciledFormatPreferencesByKey(from: formatPreferences)
         // Seed monotonic touch order from persisted recency so prune ties resolve
         // deterministically after a reload.
         formatPreferenceTouchCounter = 0
@@ -261,37 +373,50 @@ final class PersonalizationMemoryStore {
             formatPreferenceTouchCounter += 1
             formatPreferencesByKey[key]?.touchSequence = formatPreferenceTouchCounter
         }
-        var eventDescriptor = FetchDescriptor<DictationCorrectionEvent>(
-            predicate: #Predicate { $0.hadCorrection == true },
-            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
-        )
-        eventDescriptor.fetchLimit = Self.maxEditExemplarBufferCount * 4
-        recentEditExemplars = Array(
-            store.fetch(eventDescriptor)
-                .compactMap { event -> EditExemplarRecord? in
-                    guard let exemplar = DictationEditExemplarFilter.candidate(
-                        original: event.pastedTextPreview,
-                        edited: event.editedTextPreview
-                    ) else { return nil }
-                    return EditExemplarRecord(
-                        eventID: event.id,
-                        surfaceKind: event.surfaceKind,
-                        appScope: Self.normalizedOptional(event.bundleId),
-                        exemplar: exemplar,
-                        recordedAt: event.timestamp,
-                        review: JevExemplarReview.decode(event.jevReviewJSON)
-                    )
-                }
-                .prefix(Self.maxEditExemplarBufferCount)
-        )
+        cachedActiveFormatPreferencesByCategory.removeAll()
+        isFormatPreferenceSuppressionUnverified = !formatPreferencesVerified
+        recentEditExemplars = editExemplars
         dirtyEntityIDs.removeAll()
         dirtyStyleIDs.removeAll()
         dirtyFormatPreferenceIDs.removeAll()
     }
 
+    private nonisolated static func editExemplarRecord(from event: DictationCorrectionEvent) -> EditExemplarRecord? {
+        guard let exemplar = EditExemplarSemanticGuard.verifiedCandidate(
+            original: event.pastedTextPreview,
+            edited: event.editedTextPreview
+        ) else { return nil }
+        let restoredSurface: SurfaceDescriptor? = WritingStyleRuleEngine.hasNonEmptyMetadata([
+            event.appName,
+            event.bundleId,
+            event.windowTitle,
+            event.browserURL,
+        ])
+            ? SurfaceClassifier.classify(
+                appName: event.appName,
+                bundleId: event.bundleId,
+                windowTitle: event.windowTitle,
+                browserURL: event.browserURL
+            )
+            : nil
+        if let restoredSurface, !Self.isSurfaceEligibleForEditExemplar(restoredSurface) {
+            return nil
+        }
+        return EditExemplarRecord(
+            eventID: event.id,
+            surfaceKind: event.surfaceKind,
+            appScope: Self.normalizedOptional(event.bundleId),
+            surface: restoredSurface,
+            exemplar: exemplar,
+            recordedAt: event.timestamp,
+            review: JevExemplarReview.decode(event.jevReviewJSON),
+            corrections: event.corrections
+        )
+    }
+
     func snapshot(for surface: SurfaceDescriptor) -> PersonalizationMemorySnapshot {
         let rankedEntities = Self.rankedEligibleEntities(
-            from: Array(entitiesByKey.values),
+            from: filteredEntitiesForBias(Array(entitiesByKey.values)),
             for: surface,
             limit: Self.maxSnapshotEntities
         ).map { contextEntity(from: $0, surface: surface) }
@@ -310,11 +435,9 @@ final class PersonalizationMemoryStore {
     /// Recent same-surface edit exemplars, same-app first. These ride the
     /// personalization profile, so holdout users automatically get none.
     private func editExemplars(for surface: SurfaceDescriptor) -> [DictationEditExemplar] {
-        let kind = surface.kind.rawValue
         let bundleId = Self.normalizedOptional(surface.bundleId)
         return recentEditExemplars
-            .filter { $0.surfaceKind == kind }
-            .filter { exemplarReviewMode() != .filter || $0.review?.acceptsStyleExample == true }
+            .filter { isEditExemplarEligibleForSnapshot($0, for: surface) }
             .sorted { lhs, rhs in
                 let lhsSameApp = lhs.appScope != nil && lhs.appScope == bundleId
                 let rhsSameApp = rhs.appScope != nil && rhs.appScope == bundleId
@@ -337,7 +460,7 @@ final class PersonalizationMemoryStore {
     }
 
     func dashboardSnapshot() async -> PersonalizationDashboardSnapshot {
-        let entityRecords = entitiesByKey.values
+        let entityRecords = filteredEntitiesForBias(Array(entitiesByKey.values))
             .sorted { lhs, rhs in
                 if lhs.isSuppressed != rhs.isSuppressed {
                     return !lhs.isSuppressed
@@ -412,7 +535,7 @@ final class PersonalizationMemoryStore {
     }
 
     func controlsSnapshot() async -> PersonalizationControlsSnapshot {
-        let entityRecords = entitiesByKey.values
+        let entityRecords = filteredEntitiesForBias(Array(entitiesByKey.values))
             .sorted { lhs, rhs in
                 if lhs.isSuppressed != rhs.isSuppressed {
                     return !lhs.isSuppressed
@@ -558,11 +681,19 @@ final class PersonalizationMemoryStore {
     }
 
     func setFormatPreferenceSuppressed(id: UUID, isSuppressed: Bool) async {
-        guard beginMutation() else { return }
+        _ = await applyFormatPreferenceSuppression(id: id, isSuppressed: isSuppressed)
+    }
+
+    @discardableResult
+    func applyFormatPreferenceSuppression(
+        id: UUID,
+        isSuppressed: Bool
+    ) async -> (appliedTouchSequence: UInt64, persisted: Bool)? {
+        guard beginMutation() else { return nil }
         defer { endMutation() }
         guard let key = formatPreferencesByKey.first(where: { $0.value.id == id })?.key,
               var record = formatPreferencesByKey[key]
-        else { return }
+        else { return nil }
         record.isSuppressed = isSuppressed
         record.suppressionReconciliationVersion = !isSuppressed && record.category == .wordCasing
             ? Self.explicitWordCasingRestoreVersion
@@ -572,7 +703,8 @@ final class PersonalizationMemoryStore {
         record.touchSequence = formatPreferenceTouchCounter
         formatPreferencesByKey[key] = record
         dirtyFormatPreferenceIDs.insert(record.id)
-        await saveChanges()
+        let persisted = await saveChangesConfirmingPersistence()
+        return (record.touchSequence, persisted)
     }
 
     func clearCorrectionEvents() async {
@@ -580,6 +712,7 @@ final class PersonalizationMemoryStore {
         defer { endMutation() }
         await cancelExemplarReviews()
         recentEditExemplars.removeAll()
+        pendingFilteredExemplarNotices.removeAll()
         guard let dataStore else { return }
         _ = await dataStore.performBackgroundWrite { context in
             for event in (try? context.fetch(FetchDescriptor<DictationCorrectionEvent>())) ?? [] {
@@ -590,33 +723,34 @@ final class PersonalizationMemoryStore {
     }
 
     func clearPersonalizationMemory() async {
-        await quiesceForWorkspaceClear()
+        _ = await clearPersonalizationMemoryConfirmingPersistence()
+    }
+
+    func clearWorkspaceData() {
         entitiesByKey.removeAll()
         stylesByKey.removeAll()
         formatPreferencesByKey.removeAll()
+        cachedActiveFormatPreferencesByCategory.removeAll()
+        isFormatPreferenceSuppressionUnverified = false
+        formatPreferenceTouchCounter = 0
         recentEditExemplars.removeAll()
+        pendingFilteredExemplarNotices.removeAll()
         dirtyEntityIDs.removeAll()
         dirtyStyleIDs.removeAll()
         dirtyFormatPreferenceIDs.removeAll()
+        onPersonalizationMemoryCleared?()
+    }
 
-        if let dataStore {
-            _ = await dataStore.performBackgroundWrite { context in
-                for entity in (try? context.fetch(FetchDescriptor<LearnedContextEntity>())) ?? [] {
-                    context.delete(entity)
-                }
-                for profile in (try? context.fetch(FetchDescriptor<LearnedStyleProfile>())) ?? [] {
-                    context.delete(profile)
-                }
-                for preference in (try? context.fetch(FetchDescriptor<LearnedFormatPreference>())) ?? [] {
-                    context.delete(preference)
-                }
-                for event in (try? context.fetch(FetchDescriptor<DictationCorrectionEvent>())) ?? [] {
-                    context.delete(event)
-                }
-                return true
-            }
+    @discardableResult
+    func clearPersonalizationMemoryConfirmingPersistence() async -> Bool {
+        await quiesceForWorkspaceClear()
+        guard await deletePersistedPersonalizationRecords() else {
+            resumeAfterWorkspaceClear()
+            return false
         }
         isWorkspaceWriteSuspended = false
+        clearWorkspaceData()
+        return true
     }
 
     /// Cancels and joins every deferred persistence operation without mutating
@@ -626,14 +760,16 @@ final class PersonalizationMemoryStore {
         await cancelExemplarReviews()
         let deferredSave = saveTask
         let deletions = Array(pendingDeletionTasks.values)
+        let queuedTail = persistenceTail
         deferredSave?.cancel()
         deletions.forEach { $0.cancel() }
         saveTask = nil
         pendingDeletionTasks.removeAll()
-        await deferredSave?.value
+        _ = await deferredSave?.value
         for deletion in deletions {
             await deletion.value
         }
+        _ = await queuedTail?.value
         await waitForActiveMutations()
     }
 
@@ -988,35 +1124,44 @@ final class PersonalizationMemoryStore {
                 return lhs.value.lastSeenAt < rhs.value.lastSeenAt
             }
             .prefix(overflow)
-        for (key, record) in victims {
-            entitiesByKey.removeValue(forKey: key)
-            dirtyEntityIDs.remove(record.id)
-            enqueueEntityDeletion(id: record.id)
+        var victimIDs: [UUID] = []
+        victimIDs.reserveCapacity(overflow)
+        batchMutateEntities {
+            for (key, record) in victims {
+                entitiesByKey.removeValue(forKey: key)
+                dirtyEntityIDs.remove(record.id)
+                victimIDs.append(record.id)
+            }
+            return !victimIDs.isEmpty
         }
+        enqueueEntityDeletions(ids: victimIDs)
     }
 
-    private func enqueueEntityDeletion(id: UUID) {
-        guard !isWorkspaceWriteSuspended else { return }
+    private func enqueueEntityDeletions(ids: [UUID]) {
+        guard !ids.isEmpty, !isWorkspaceWriteSuspended else { return }
         guard let dataStore else { return }
         let operationID = UUID()
-        let pendingSave = saveTask
-        let task = Task { [weak self, dataStore] in
-            // Sequence behind any in-flight debounced save: its snapshot may
-            // still hold this record, and an unordered upsert after this
-            // delete would resurrect the row at next launch.
-            _ = await pendingSave?.value
-            guard !Task.isCancelled else { return }
+        let task = enqueueSerializedPersistence { [weak self, dataStore] in
+            defer { self?.pendingDeletionTasks.removeValue(forKey: operationID) }
+            guard let strongSelf = self, !Task.isCancelled, strongSelf.beginMutation() else { return }
+            defer { strongSelf.endMutation() }
             _ = await dataStore.performBackgroundWrite { context in
-                var descriptor = FetchDescriptor<LearnedContextEntity>(
-                    predicate: #Predicate { $0.id == id }
-                )
-                descriptor.fetchLimit = 1
-                if let model = try? context.fetch(descriptor).first {
-                    context.delete(model)
+                if ids.count == 1, let singleID = ids.first {
+                    var descriptor = FetchDescriptor<LearnedContextEntity>(
+                        predicate: #Predicate { $0.id == singleID }
+                    )
+                    descriptor.fetchLimit = 1
+                    if let model = try? context.fetch(descriptor).first {
+                        context.delete(model)
+                    }
+                } else if let models = try? context.fetch(FetchDescriptor<LearnedContextEntity>()) {
+                    let idSet = Set(ids)
+                    for model in models where idSet.contains(model.id) {
+                        context.delete(model)
+                    }
                 }
                 return true
             }
-            self?.pendingDeletionTasks.removeValue(forKey: operationID)
         }
         pendingDeletionTasks[operationID] = task
     }
@@ -1251,7 +1396,7 @@ final class PersonalizationMemoryStore {
             activeFormatPreferences(category: .urlExpansionRevert).map(\.scopeKey)
         )
         preferences.preferredPhoneStyle = preferredPhoneStyle()
-        preferences.learnedWordCasings = learnedWordCasings()
+        preferences.learnedWordCasings = learnedWordCasings(for: surface)
         return preferences
     }
 
@@ -1261,7 +1406,7 @@ final class PersonalizationMemoryStore {
     /// names and custom terms qualify.
     func recognitionBiasTerms(limit: Int = 20) -> [String] {
         var seen = Set<String>()
-        return entitiesByKey.values
+        return filteredEntitiesForBias(Array(entitiesByKey.values))
             .filter { record in
                 Self.entityEligibility(from: record, scopeMatches: true)
                     .isRecognitionEligible
@@ -1284,15 +1429,14 @@ final class PersonalizationMemoryStore {
     /// Lowercased token → preferred casing, covering learned word casings and
     /// the learned email casing. Capped so the pipeline never scans an
     /// unbounded map per dictation.
-    private func learnedWordCasings(limit: Int = 24) -> [String: String] {
+    private func learnedWordCasings(for surface: SurfaceDescriptor, limit: Int = 24) -> [String: String] {
         var casings: [String: String] = [:]
-        let ranked = activeFormatPreferences(category: .wordCasing)
-            .sorted { $0.confidence > $1.confidence }
+        let ranked = resolvedCasingPreferences(category: .wordCasing, for: surface)
             .prefix(limit)
         for record in ranked {
             casings[record.preferredValue.lowercased()] = record.preferredValue
         }
-        if let email = preferredEmailCasing() {
+        if let email = preferredEmailCasing(for: surface) {
             casings[email.lowercased()] = email
         }
         return casings
@@ -1375,7 +1519,7 @@ final class PersonalizationMemoryStore {
         if changed { await saveChanges() }
     }
 
-    private nonisolated static func isCaseOnlyPair(spoken: String, written: String) -> Bool {
+    nonisolated static func isCaseOnlyPair(spoken: String, written: String) -> Bool {
         let spoken = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
         let written = written.trimmingCharacters(in: .whitespacesAndNewlines)
         return !spoken.isEmpty
@@ -1425,7 +1569,7 @@ final class PersonalizationMemoryStore {
         pruneFormatPreferencesIfNeeded()
         scheduleSave()
         log.debug("Recorded \(signals.count) format preference signal(s)")
-        activated.forEach { onFormatHabitActivated?($0) }
+        activated.forEach(emitFormatHabitActivated)
     }
 
     /// Source-compatible fail-closed adapter for callers missing permissions.
@@ -1443,10 +1587,23 @@ final class PersonalizationMemoryStore {
     }
 
     func reinforceFormatPreference(signal: FormatCorrectionSignal, scopeKey: String) {
+        if isFormatPreferenceSuppressionUnverified {
+            return
+        }
+        if signal.category == .wordCasing,
+           scopeKey == FormatCorrectionClassifier.globalScope,
+           dictionarySuppressionUnverifiedProvider?() == true {
+            return
+        }
         let category = signal.category
         let key = Self.formatPreferenceKey(category: category, scopeKey: scopeKey, preferredValue: signal.observedValue)
         formatPreferenceTouchCounter += 1
         if var record = formatPreferencesByKey[key] {
+            if record.isSuppressed,
+               category == .wordCasing || category == .emailCasing,
+               record.preferredValue != signal.observedValue {
+                return
+            }
             record.positiveCount += 1
             record.confidence = Self.clampFormatConfidence(record.confidence + Self.formatPreferenceReward)
             record.preferredValue = signal.observedValue
@@ -1480,6 +1637,14 @@ final class PersonalizationMemoryStore {
     /// A signal contradicts a sibling preference in the same (category, scope)
     /// that expressed a *different* preferred value — decay it.
     func decayConflictingFormatPreferences(signal: FormatCorrectionSignal, scopeKey: String) {
+        if isFormatPreferenceSuppressionUnverified {
+            return
+        }
+        if signal.category == .wordCasing,
+           scopeKey == FormatCorrectionClassifier.globalScope,
+           dictionarySuppressionUnverifiedProvider?() == true {
+            return
+        }
         for (key, var record) in formatPreferencesByKey {
             guard record.category == signal.category, record.scopeKey == scopeKey else { continue }
             guard record.preferredValue.caseInsensitiveCompare(signal.observedValue) != .orderedSame else { continue }
@@ -1509,11 +1674,14 @@ final class PersonalizationMemoryStore {
             return lhs.value.confidence < rhs.value.confidence
         }
         let dropCount = formatPreferencesByKey.count - Self.maxFormatPreferences
+        var victimIDs: [UUID] = []
+        victimIDs.reserveCapacity(dropCount)
         for (key, record) in ordered.prefix(dropCount) {
             formatPreferencesByKey.removeValue(forKey: key)
             dirtyFormatPreferenceIDs.remove(record.id)
-            enqueueFormatPreferenceDeletion(id: record.id)
+            victimIDs.append(record.id)
         }
+        enqueueFormatPreferenceDeletions(ids: victimIDs)
     }
 
     /// True when the user has consistently reverted an auto-expanded domain for
@@ -1529,24 +1697,20 @@ final class PersonalizationMemoryStore {
         bestActiveFormatPreference(category: .phoneStyle)?.preferredValue
     }
 
-    func preferredEmailCasing() -> String? {
-        bestActiveFormatPreference(category: .emailCasing)?.preferredValue
+    func preferredEmailCasing(for surface: SurfaceDescriptor? = nil) -> String? {
+        resolvedCasingPreferences(category: .emailCasing, for: surface).first?.preferredValue
     }
 
-    func preferredWordCasing(for word: String) -> String? {
+    func preferredWordCasing(for word: String, surface: SurfaceDescriptor? = nil) -> String? {
         let normalized = word.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalized.isEmpty else { return nil }
-        return activeFormatPreferences(category: .wordCasing)
+        return resolvedCasingPreferences(category: .wordCasing, for: surface)
             .first { $0.preferredValue.lowercased() == normalized }?
             .preferredValue
     }
 
     private func activeFormatPreferences(category: FormatCorrectionCategory) -> [FormatPreferenceRecord] {
-        Self.rankedFormatPreferences(
-            from: Array(formatPreferencesByKey.values),
-            category: category,
-            includeSuppressed: false
-        )
+        resolveActiveFormatPreferences(category: category)
     }
 
     private func bestActiveFormatPreference(category: FormatCorrectionCategory) -> FormatPreferenceRecord? {
@@ -1596,23 +1760,31 @@ final class PersonalizationMemoryStore {
         )
     }
 
-    private func enqueueFormatPreferenceDeletion(id: UUID) {
-        guard !isWorkspaceWriteSuspended else { return }
+    private func enqueueFormatPreferenceDeletions(ids: [UUID]) {
+        guard !ids.isEmpty, !isWorkspaceWriteSuspended else { return }
         guard let dataStore else { return }
         let operationID = UUID()
-        let task = Task { [weak self, dataStore] in
-            guard !Task.isCancelled else { return }
+        let task = enqueueSerializedPersistence { [weak self, dataStore] in
+            defer { self?.pendingDeletionTasks.removeValue(forKey: operationID) }
+            guard let strongSelf = self, !Task.isCancelled, strongSelf.beginMutation() else { return }
+            defer { strongSelf.endMutation() }
             _ = await dataStore.performBackgroundWrite { context in
-                var descriptor = FetchDescriptor<LearnedFormatPreference>(
-                    predicate: #Predicate { $0.id == id }
-                )
-                descriptor.fetchLimit = 1
-                if let model = try? context.fetch(descriptor).first {
-                    context.delete(model)
+                if ids.count == 1, let singleID = ids.first {
+                    var descriptor = FetchDescriptor<LearnedFormatPreference>(
+                        predicate: #Predicate { $0.id == singleID }
+                    )
+                    descriptor.fetchLimit = 1
+                    if let model = try? context.fetch(descriptor).first {
+                        context.delete(model)
+                    }
+                } else if let models = try? context.fetch(FetchDescriptor<LearnedFormatPreference>()) {
+                    let idSet = Set(ids)
+                    for model in models where idSet.contains(model.id) {
+                        context.delete(model)
+                    }
                 }
                 return true
             }
-            self?.pendingDeletionTasks.removeValue(forKey: operationID)
         }
         pendingDeletionTasks[operationID] = task
     }
@@ -1626,8 +1798,27 @@ final class PersonalizationMemoryStore {
         wasEdited: Bool,
         capabilities: LearningCapabilities
     ) async {
-        guard capabilities.allowsCorrectionDerivedMutations else { return }
-        guard beginMutation() else { return }
+        _ = await recordCorrectionEventReturningExemplar(
+            pastedText: pastedText,
+            editedText: editedText,
+            rawTranscript: rawTranscript,
+            corrections: corrections,
+            context: context,
+            wasEdited: wasEdited,
+            capabilities: capabilities
+        )
+    }
+
+    func recordCorrectionEventReturningExemplar(
+        pastedText: String,
+        editedText: String,
+        rawTranscript: String?,
+        corrections: [StoredCorrectionPair],
+        context: CorrectionObservationContext,
+        wasEdited: Bool,
+        capabilities: LearningCapabilities
+    ) async -> RecordedEditExemplarInfo? {
+        guard capabilities.allowsCorrectionDerivedMutations, beginMutation() else { return nil }
         defer { endMutation() }
 
         let surface = context.surface
@@ -1645,51 +1836,45 @@ final class PersonalizationMemoryStore {
             corrections: corrections,
             hadCorrection: wasEdited
         )
-
-        if wasEdited,
-           let exemplar = DictationEditExemplarFilter.candidate(
-               original: event.pastedTextPreview,
-               edited: event.editedTextPreview
-           ) {
-            recentEditExemplars.insert(
-                EditExemplarRecord(
-                    eventID: event.id,
-                    surfaceKind: event.surfaceKind,
-                    appScope: Self.normalizedOptional(surface.bundleId),
-                    exemplar: exemplar,
-                    recordedAt: event.timestamp
-                ),
-                at: 0
-            )
-            if recentEditExemplars.count > Self.maxEditExemplarBufferCount {
-                recentEditExemplars.removeLast(recentEditExemplars.count - Self.maxEditExemplarBufferCount)
-            }
-        }
-
-        if let dataStore {
-            _ = await dataStore.performBackgroundWrite { modelContext in
-                modelContext.insert(Self.model(from: event))
-                return true
-            }
-        }
+        let recorded = appendEditExemplarIfEligible(
+            eventID: event.id,
+            pasted: event.pastedTextPreview,
+            edited: event.editedTextPreview,
+            surface: surface,
+            timestamp: event.timestamp,
+            wasEdited: wasEdited,
+            corrections: event.corrections
+        )
+        guard await persistCorrectionEventOrRollBack(event) else { return nil }
         scheduleExemplarReview(eventID: event.id)
+        return recorded
     }
 
     private func scheduleExemplarReview(eventID: UUID) {
         let mode = exemplarReviewMode()
         guard mode != .off, !isWorkspaceWriteSuspended, !isExemplarReviewSuspended,
-              exemplarReviewTasks.count < 2, let reviewer = exemplarReviewer,
+              exemplarReviewTasks.count < 2, exemplarReviewer != nil,
               let record = recentEditExemplars.first(where: { $0.eventID == eventID }),
-              let safe = JevExemplarReview.sanitizedInput(record.exemplar) else { return }
+              !isEditExemplarSuppressed(record),
+              JevExemplarReview.sanitizedInput(record.exemplar) != nil else { return }
         let generation = exemplarReviewGeneration
         exemplarReviewTasks[eventID] = Task { [weak self] in
-            let review = await reviewer(safe, record.surfaceKind ?? "unknown")
             guard let self else { return }
-            defer { self.exemplarReviewTasks.removeValue(forKey: eventID) }
+            defer { self.finishExemplarReviewTask(eventID: eventID) }
             guard !Task.isCancelled, self.exemplarReviewGeneration == generation,
                   self.exemplarReviewMode() == mode, !self.isWorkspaceWriteSuspended,
+                  !self.isExemplarReviewSuspended,
+                  let reviewer = self.exemplarReviewer,
+                  let liveRecord = self.recentEditExemplars.first(where: { $0.eventID == eventID }),
+                  !self.isEditExemplarSuppressed(liveRecord),
+                  let safe = JevExemplarReview.sanitizedInput(liveRecord.exemplar) else { return }
+            let review = await reviewer(safe, liveRecord.surfaceKind ?? "unknown")
+            guard !Task.isCancelled, self.exemplarReviewGeneration == generation,
+                  self.exemplarReviewMode() == mode, !self.isWorkspaceWriteSuspended,
+                  !self.isExemplarReviewSuspended,
                   let review,
-                  let index = self.recentEditExemplars.firstIndex(where: { $0.eventID == eventID }) else { return }
+                  let index = self.recentEditExemplars.firstIndex(where: { $0.eventID == eventID }),
+                  !self.isEditExemplarSuppressed(self.recentEditExemplars[index]) else { return }
             self.recentEditExemplars[index].review = review
             if let dataStore = self.dataStore {
                 _ = await dataStore.performBackgroundWrite { context in
@@ -1703,6 +1888,12 @@ final class PersonalizationMemoryStore {
                     return true
                 }
             }
+            guard !Task.isCancelled, self.exemplarReviewGeneration == generation,
+                  self.exemplarReviewMode() == mode, !self.isWorkspaceWriteSuspended,
+                  !self.isExemplarReviewSuspended,
+                  let latest = self.recentEditExemplars.first(where: { $0.eventID == eventID }),
+                  !self.isEditExemplarSuppressed(latest) else { return }
+            self.notifyFilteredExemplarIfApproved(eventID: eventID, review: review)
         }
     }
 
@@ -1721,35 +1912,20 @@ final class PersonalizationMemoryStore {
         for task in Array(exemplarReviewTasks.values) { await task.value }
     }
 
-    /// Source-compatible fail-closed adapter for callers missing permissions.
-    func recordCorrectionEvent(
-        pastedText: String,
-        editedText: String,
-        rawTranscript: String?,
-        corrections: [StoredCorrectionPair],
-        context: CorrectionObservationContext,
-        wasEdited: Bool
-    ) async {
-        await recordCorrectionEvent(
-            pastedText: pastedText,
-            editedText: editedText,
-            rawTranscript: rawTranscript,
-            corrections: corrections,
-            context: context,
-            wasEdited: wasEdited,
-            capabilities: .none
-        )
+    func saveChanges() async {
+        _ = await saveChangesConfirmingPersistence()
     }
 
-    func saveChanges() async {
-        guard beginMutation() else { return }
+    @discardableResult
+    func saveChangesConfirmingPersistence() async -> Bool {
+        guard beginMutation() else { return false }
         defer { endMutation() }
         let deferredSave = saveTask
         deferredSave?.cancel()
         saveTask = nil
-        await deferredSave?.value
-        guard !isWorkspaceWriteSuspended else { return }
-        await persistDirtyRecords()
+        _ = await deferredSave?.value
+        guard !isWorkspaceWriteSuspended else { return false }
+        return await persistDirtyRecordsConfirming()
     }
 
     private func updateEntity(id: UUID, mutate: (inout EntityRecord) -> Void) {
@@ -1876,13 +2052,15 @@ final class PersonalizationMemoryStore {
     ) -> [EntityRecord] {
         let cappedLimit = max(0, limit)
         guard cappedLimit > 0 else { return [] }
+        let scored: [(record: EntityRecord, score: Double)] = records.compactMap { record in
+            guard isEntityEligible(record, for: surface) else { return nil }
+            return (record, entityScore(record, for: surface, now: now))
+        }
         return Array(
-            records
-                .filter { isEntityEligible($0, for: surface) }
-                .sorted { lhs, rhs in
-                    entityScore(lhs, for: surface, now: now) > entityScore(rhs, for: surface, now: now)
-                }
+            scored
+                .sorted { $0.score > $1.score }
                 .prefix(cappedLimit)
+                .map(\.record)
         )
     }
 
@@ -1896,41 +2074,37 @@ final class PersonalizationMemoryStore {
     ) -> [EntityRecord] {
         let cappedLimit = max(0, limit)
         guard cappedLimit > 0 else { return [] }
+        let scored: [(record: EntityRecord, score: Double)] = records.compactMap { record in
+            guard isEntityEligible(
+                record,
+                appBundleId: appBundleId,
+                surfaceKind: surfaceKind,
+                includeSuppressed: includeSuppressed
+            ) else { return nil }
+            let score = entityScore(
+                record,
+                surfaceKind: surfaceKind,
+                appBundleId: appBundleId,
+                now: now
+            )
+            return (record, score)
+        }
         return Array(
-            records
-                .filter {
-                    isEntityEligible(
-                        $0,
-                        appBundleId: appBundleId,
-                        surfaceKind: surfaceKind,
-                        includeSuppressed: includeSuppressed
-                    )
-                }
+            scored
                 .sorted { lhs, rhs in
-                    if lhs.isSuppressed != rhs.isSuppressed {
-                        return !lhs.isSuppressed
+                    if lhs.record.isSuppressed != rhs.record.isSuppressed {
+                        return !lhs.record.isSuppressed
                     }
-                    let lhsScore = entityScore(
-                        lhs,
-                        surfaceKind: surfaceKind,
-                        appBundleId: appBundleId,
-                        now: now
-                    )
-                    let rhsScore = entityScore(
-                        rhs,
-                        surfaceKind: surfaceKind,
-                        appBundleId: appBundleId,
-                        now: now
-                    )
-                    if lhsScore != rhsScore {
-                        return lhsScore > rhsScore
+                    if lhs.score != rhs.score {
+                        return lhs.score > rhs.score
                     }
-                    if lhs.lastSeenAt != rhs.lastSeenAt {
-                        return lhs.lastSeenAt > rhs.lastSeenAt
+                    if lhs.record.lastSeenAt != rhs.record.lastSeenAt {
+                        return lhs.record.lastSeenAt > rhs.record.lastSeenAt
                     }
-                    return lhs.value.localizedCaseInsensitiveCompare(rhs.value) == .orderedAscending
+                    return lhs.record.value.localizedCaseInsensitiveCompare(rhs.record.value) == .orderedAscending
                 }
                 .prefix(cappedLimit)
+                .map(\.record)
         )
     }
 
@@ -2180,13 +2354,49 @@ final class PersonalizationMemoryStore {
         }
     }
 
+    @discardableResult
+    private func enqueueSerializedPersistence(
+        _ operation: @escaping @MainActor () async -> Void
+    ) -> Task<Void, Never> {
+        let previous = persistenceTail
+        let taskID = UUID()
+        let task = Task { @MainActor [weak self] in
+            _ = await previous?.value
+            await operation()
+            if let self, self.persistenceTailID == taskID {
+                self.persistenceTail = nil
+                self.persistenceTailID = nil
+            }
+        }
+        persistenceTail = task
+        persistenceTailID = taskID
+        return task
+    }
+
     private func persistDirtyRecords() async {
-        guard !isWorkspaceWriteSuspended else { return }
-        guard let dataStore else { return }
+        _ = await persistDirtyRecordsConfirming()
+    }
+
+    private func persistDirtyRecordsConfirming() async -> Bool {
+        guard beginMutation() else { return false }
+        defer { endMutation() }
+        let resultLock = OSAllocatedUnfairLock(initialState: false)
+        let task = enqueueSerializedPersistence { [weak self] in
+            guard let self else { return }
+            let ok = await self.performDirtyRecordsWrite()
+            resultLock.withLock { $0 = ok }
+        }
+        await task.value
+        return resultLock.withLock { $0 }
+    }
+
+    private func performDirtyRecordsWrite() async -> Bool {
+        guard !isWorkspaceWriteSuspended else { return false }
+        guard let dataStore else { return true }
         let entityIDs = dirtyEntityIDs
         let styleIDs = dirtyStyleIDs
         let formatIDs = dirtyFormatPreferenceIDs
-        guard !entityIDs.isEmpty || !styleIDs.isEmpty || !formatIDs.isEmpty else { return }
+        guard !entityIDs.isEmpty || !styleIDs.isEmpty || !formatIDs.isEmpty else { return true }
 
         let entitySnapshots = entitiesByKey.values.filter { entityIDs.contains($0.id) }
         let styleSnapshots = stylesByKey.values.filter { styleIDs.contains($0.id) }
@@ -2196,39 +2406,75 @@ final class PersonalizationMemoryStore {
         dirtyFormatPreferenceIDs.subtract(formatIDs)
 
         let saved = await dataStore.performBackgroundWrite { context in
+            let existingEntities: [UUID: LearnedContextEntity]? = if entitySnapshots.count > 1,
+                let models = try? context.fetch(FetchDescriptor<LearnedContextEntity>()) {
+                Dictionary(models.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            } else {
+                nil
+            }
             for snapshot in entitySnapshots {
-                let id = snapshot.id
-                var descriptor = FetchDescriptor<LearnedContextEntity>(
-                    predicate: #Predicate { $0.id == id }
-                )
-                descriptor.fetchLimit = 1
-                if let model = try? context.fetch(descriptor).first {
+                let model: LearnedContextEntity?
+                if let existingEntities {
+                    model = existingEntities[snapshot.id]
+                } else {
+                    let id = snapshot.id
+                    var descriptor = FetchDescriptor<LearnedContextEntity>(
+                        predicate: #Predicate { $0.id == id }
+                    )
+                    descriptor.fetchLimit = 1
+                    model = try? context.fetch(descriptor).first
+                }
+                if let model {
                     Self.apply(snapshot, to: model)
                 } else {
                     context.insert(Self.model(from: snapshot))
                 }
             }
 
+            let existingStyles: [UUID: LearnedStyleProfile]? = if styleSnapshots.count > 1,
+                let models = try? context.fetch(FetchDescriptor<LearnedStyleProfile>()) {
+                Dictionary(models.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            } else {
+                nil
+            }
             for snapshot in styleSnapshots {
-                let id = snapshot.id
-                var descriptor = FetchDescriptor<LearnedStyleProfile>(
-                    predicate: #Predicate { $0.id == id }
-                )
-                descriptor.fetchLimit = 1
-                if let model = try? context.fetch(descriptor).first {
+                let model: LearnedStyleProfile?
+                if let existingStyles {
+                    model = existingStyles[snapshot.id]
+                } else {
+                    let id = snapshot.id
+                    var descriptor = FetchDescriptor<LearnedStyleProfile>(
+                        predicate: #Predicate { $0.id == id }
+                    )
+                    descriptor.fetchLimit = 1
+                    model = try? context.fetch(descriptor).first
+                }
+                if let model {
                     Self.apply(snapshot, to: model)
                 } else {
                     context.insert(Self.model(from: snapshot))
                 }
             }
 
+            let existingFormats: [UUID: LearnedFormatPreference]? = if formatSnapshots.count > 1,
+                let models = try? context.fetch(FetchDescriptor<LearnedFormatPreference>()) {
+                Dictionary(models.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            } else {
+                nil
+            }
             for snapshot in formatSnapshots {
-                let id = snapshot.id
-                var descriptor = FetchDescriptor<LearnedFormatPreference>(
-                    predicate: #Predicate { $0.id == id }
-                )
-                descriptor.fetchLimit = 1
-                if let model = try? context.fetch(descriptor).first {
+                let model: LearnedFormatPreference?
+                if let existingFormats {
+                    model = existingFormats[snapshot.id]
+                } else {
+                    let id = snapshot.id
+                    var descriptor = FetchDescriptor<LearnedFormatPreference>(
+                        predicate: #Predicate { $0.id == id }
+                    )
+                    descriptor.fetchLimit = 1
+                    model = try? context.fetch(descriptor).first
+                }
+                if let model {
                     Self.apply(snapshot, to: model)
                 } else {
                     context.insert(Self.model(from: snapshot))
@@ -2242,15 +2488,16 @@ final class PersonalizationMemoryStore {
             dirtyStyleIDs.formUnion(styleIDs)
             dirtyFormatPreferenceIDs.formUnion(formatIDs)
         }
+        return saved
     }
 
-    private func beginMutation() -> Bool {
+    func beginMutation() -> Bool {
         guard !isWorkspaceWriteSuspended else { return false }
         activeMutationCount += 1
         return true
     }
 
-    private func endMutation() {
+    func endMutation() {
         precondition(activeMutationCount > 0)
         activeMutationCount -= 1
         guard activeMutationCount == 0 else { return }
@@ -2266,7 +2513,7 @@ final class PersonalizationMemoryStore {
         }
     }
 
-    private struct DictationCorrectionEventSnapshot: Sendable {
+    struct DictationCorrectionEventSnapshot: Sendable {
         var id: UUID
         var timestamp: Date
         var appName: String?
@@ -2284,13 +2531,19 @@ final class PersonalizationMemoryStore {
     // MARK: - Record conversion
 
     nonisolated static func record(from model: LearnedContextEntity) -> EntityRecord {
-        EntityRecord(
+        let type = ContextEntityType(rawValue: model.type) ?? .customTerm
+        let aliases = decodeJSONStringArray(model.aliasesJSON)
+        let decodedSpokenForms = decodeJSONStringArray(model.spokenFormsJSON)
+        let spokenForms = decodedSpokenForms.isEmpty && !aliases.isEmpty
+            ? Self.spokenForms(for: model.value, type: type, aliases: aliases)
+            : decodedSpokenForms
+        return EntityRecord(
             id: model.id,
-            type: ContextEntityType(rawValue: model.type) ?? .customTerm,
+            type: type,
             value: model.value,
             normalizedValue: model.normalizedValue,
-            aliases: decodeJSONStringArray(model.aliasesJSON),
-            spokenForms: decodeJSONStringArray(model.spokenFormsJSON),
+            aliases: aliases,
+            spokenForms: spokenForms,
             appScope: model.appScope,
             siteScope: model.siteScope,
             surfaceKind: model.surfaceKind,
@@ -2542,7 +2795,7 @@ final class PersonalizationMemoryStore {
         model.lastSeenAt = record.lastSeenAt
     }
 
-    private nonisolated static func model(from event: DictationCorrectionEventSnapshot) -> DictationCorrectionEvent {
+    nonisolated static func model(from event: DictationCorrectionEventSnapshot) -> DictationCorrectionEvent {
         let correctionsJSON: String?
         if event.corrections.isEmpty {
             correctionsJSON = nil
@@ -2904,7 +3157,7 @@ final class PersonalizationMemoryStore {
         )
     }
 
-    private nonisolated static func styleKey(for surface: SurfaceDescriptor) -> String {
+    nonisolated static func styleKey(for surface: SurfaceDescriptor) -> String {
         let scope = scope(for: surface)
         return [
             surface.kind.rawValue,
@@ -3032,7 +3285,7 @@ final class PersonalizationMemoryStore {
         return min(max(base + positiveBoost - negativePenalty, 0.10), 0.96)
     }
 
-    private nonisolated static func spokenForms(
+    nonisolated static func spokenForms(
         for value: String,
         type: ContextEntityType,
         aliases: [String]

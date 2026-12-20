@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import { call, type DictationIndicatorStyle, type FullSettings, type MeetingIndicatorStyle } from "../bridge";
+import { GLASS_CIRCLE_STATES, GlassCirclePreview } from "../components/GlassCirclePreview";
 import { IndicatorClip } from "../components/IndicatorClip";
 import { Icons } from "../components/Icons";
 import { announceSettingsChanged } from "../hotkeys";
@@ -25,7 +26,10 @@ import {
 import {
   BottomPillOptions,
   DictationWireframe,
+  GLASS_CIRCLE_COPY,
   GlassOrbOptionsPanel,
+  GlassShapeIcon,
+  RESET_CIRCLE_POSITION,
   indicatorStylePatch,
   resolvedIndicatorStyle,
   resolvedOrbOptions,
@@ -37,7 +41,7 @@ import { SettingsHead } from "./Settings";
 import { SettingsAdvanced, SettingsRow, SettingsSection, SettingsToggleRow } from "../components/SettingsLayout";
 import { LegacyOverlayControls } from "./settings/LegacyOverlayControls";
 import { revealAnchor } from "../settingsNav";
-import { isWindowsPlatform, localizeCopy } from "../platform";
+import { byPlatform, isWindowsPlatform, localizeCopy } from "../platform";
 import "./indicator-museum.css";
 
 /** Placard copy on Windows: the Dock is the taskbar, the menu bar is the tray. Mac: unchanged. */
@@ -94,7 +98,8 @@ export function IndicatorsScreen({
       if (!res || moved.current) return;
       setState(initialMuseumState(
         { dictation: resolvedIndicatorStyle(res), meetings: resolvedMeetingIndicatorStyle(res) },
-        initialAnchor,
+        // The shape choice sits with the Bottom Pill when every indicator is on offer.
+        initialAnchor === "sec-glass-form" ? "bottomPill" : initialAnchor,
       ));
     });
   }, [load, initialAnchor]);
@@ -132,25 +137,42 @@ export function IndicatorsScreen({
     meetings: resolvedMeetingIndicatorStyle(s),
   };
   const wing = state.wing;
+  const onWindows = isWindowsPlatform();
   // This version offers one indicator per wing: the Glass pill and its meeting tab.
   // The others are parked in code, so there is nothing to step through or pick.
   const glassOnly = s?.glassOnlyIndicators === true;
   const list = glassOnly ? [wing === "dictation" ? "bottomPill" : "screenEdge"] : exhibitsIn(wing);
   const index = glassOnly ? 0 : wrapIndex(state.index[wing], list.length);
   const id = glassOnly ? list[0] : currentExhibit(state);
-  const placard = glassOnly ? glassOnlyPlacard(wing) : placardFor(wing, id, hasNotch);
+  const layout = resolvedPillLayout(s);
+  // The Glass Circle: the same indicator as one floating circle (dictation-only on Windows,
+  // and on macOS it only hosts meetings while dictation uses the Glass Bottom Pill).
+  const circleOn = Boolean(s?.glassCircleEnabled);
+  const sharedMeetingGlass = !onWindows && id === "screenEdge" && (glassOnly || (inUse.dictation === "bottomPill" && layout === "glass"));
+  const isCircleActive = circleOn && (
+    wing === "dictation"
+      ? (glassOnly || (id === "bottomPill" && layout === "glass"))
+      : sharedMeetingGlass
+  );
+  const placard = glassOnly || isCircleActive
+    ? glassOnlyPlacard(wing, { glassCircle: isCircleActive })
+    : placardFor(wing, id, hasNotch);
   const current = id === inUse[wing];
   const nameAt = (i: number) => placardFor(wing, list[wrapIndex(i, list.length)], hasNotch).name;
 
-  // What the stage shows: the Glass pill with its state chips, one filmed
-  // exhibit, or (on Windows, or a layout with no clip) the wireframe.
+  // What the stage shows: the Glass pill with its state chips, the Glass Circle
+  // with its own, one filmed exhibit, or (on Windows, or a layout with no clip) the wireframe.
   const clips = clipsAvailable();
-  const layout = resolvedPillLayout(s);
-  const glassPill = clips && (glassOnly || layout === "glass") &&
-    (wing === "dictation" ? id === "bottomPill" : id === "screenEdge");
+  const glassPill = clips && !isCircleActive && (
+    wing === "dictation"
+      ? (glassOnly || (id === "bottomPill" && layout === "glass"))
+      : sharedMeetingGlass
+  );
+  const circleStates = onWindows ? GLASS_CIRCLE_STATES.filter((c) => c.id !== "meeting") : GLASS_CIRCLE_STATES;
   const chip = GLASS_PILL_CHIPS.find((c) => c.id === chipId) ?? GLASS_PILL_CHIPS[0];
   const chipClips = chip.clips.map((c) => (c === "listening" && s?.glassPillClearGlass ? "clear-glass" : c));
-  const clipId = !clips ? null
+  const circle = circleStates.find((c) => c.id === chipId) ?? circleStates[0];
+  const clipId = !clips || isCircleActive ? null
     : glassPill ? chipClips[step % chipClips.length]
     : exhibitClipId(wing, id, layout);
   const clip = clipFor(clipId);
@@ -192,14 +214,38 @@ export function IndicatorsScreen({
 
   const use = () => {
     if (current || !s) return;
-    if (wing === "dictation") void update(indicatorStylePatch(id as DictationIndicatorStyle));
-    else void update({ meetingIndicatorStyle: id as MeetingIndicatorStyle });
+    if (wing === "dictation") {
+      void update({
+        ...indicatorStylePatch(id as DictationIndicatorStyle),
+        ...(circleOn && id !== "bottomPill" ? { glassCircleEnabled: false } : {}),
+      });
+    } else {
+      void update({ meetingIndicatorStyle: id as MeetingIndicatorStyle });
+    }
     setAnnounce(`${placard.name} is now in use for ${WING_LABEL[wing].toLowerCase()}.`);
   };
 
+  const setCircle = (on: boolean) => {
+    if (!s || on === Boolean(s.glassCircleEnabled)) return;
+    void update({ glassCircleEnabled: on });
+    setAnnounce(on ? "Glass Circle is now in use." : "Glass Pill is now in use.");
+  };
+
+  const willEnableLabsTelemetry = !circleOn && !s?.extendedTelemetryEnabled && s?.analyticsEnabled !== false && !s?.hipaaMode;
+
   const controls = glassOnly ? null :
     wing === "dictation" && id === "bottomPill" ? (
-      <BottomPillOptions layout={layout} disabled={!s} onChange={(p: OptionsPatch) => void update(p)} />
+      <BottomPillOptions
+        layout={layout}
+        disabled={!s}
+        onChange={(p: OptionsPatch) => void update(p)}
+        glassCircle={circleOn}
+        hideWhenIdle={Boolean(s?.glassCircleHideWhenIdle)}
+        positionPinned={Boolean(s?.glassCirclePositionPinned)}
+        isAtHome={s?.isGlassCircleAtHome !== false}
+        willEnableLabsTelemetry={willEnableLabsTelemetry}
+        onCircleChange={(p) => void update(p)}
+      />
     ) : wing === "dictation" && id === "glassOrb" ? (
       <GlassOrbOptionsPanel options={resolvedOrbOptions(s)} disabled={!s} onChange={(p: OptionsPatch) => void update(p)} />
     ) : null;
@@ -262,8 +308,13 @@ export function IndicatorsScreen({
             data-clip={clip ? clip.id : undefined}
             style={{ "--dir": dir } as CSSProperties}
           >
-            <div className="mu-desk" key={`${wing}:${id}`} data-placement={clip?.placement}>
-              {clip ? (
+            <div className="mu-desk" key={`${wing}:${id}:${isCircleActive ? "circle" : "pill"}`} data-placement={clip?.placement}>
+              {isCircleActive ? (
+                <>
+                  <GlassCirclePreview state={circle.id} clear={Boolean(s?.glassPillClearGlass)} />
+                  <span className="mu-scale">{byPlatform("Shown at 3×", "Shown at 1.7×")}</span>
+                </>
+              ) : clip ? (
                 <IndicatorClip id={clip.id} />
               ) : (
                 <span className="mu-wire">
@@ -296,6 +347,24 @@ export function IndicatorsScreen({
           </button>}
         </div>
 
+        {isCircleActive && (
+          <div className="mu-states">
+            <div className="mu-chips" role="group" aria-label="Glass Circle states">
+              {circleStates.map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  className="mu-state"
+                  aria-pressed={c.id === circle.id}
+                  onClick={() => setChipId(c.id)}
+                >
+                  {c.label}
+                </button>
+              ))}
+            </div>
+            <p className="mu-caption">{circle.caption}</p>
+          </div>
+        )}
         {(glassPill || clip) && (
           <div className="mu-states">
             {glassPill && (
@@ -317,7 +386,7 @@ export function IndicatorsScreen({
           </div>
         )}
 
-        <div className="mu-placard" key={`p:${wing}:${id}`}>
+        <div className="mu-placard" key={`p:${wing}:${id}:${isCircleActive ? "circle" : "pill"}`}>
           <div className="mu-placard-head">
             <div className="mu-placard-title">
               {!glassOnly && <span className="eyebrow">
@@ -344,7 +413,7 @@ export function IndicatorsScreen({
             <div><dt>Microphone</dt><dd>{placard.mic}</dd></div>
           </dl>
 
-          {controls && <div className="mu-controls">{controls}</div>}
+          {controls && <div className="mu-controls" id={id === "bottomPill" ? "sec-glass-form" : undefined}>{controls}</div>}
           {(placard.note || notchHiddenNote) && (
             <p className="mu-note">{notchHiddenNote ?? placard.note}</p>
           )}
@@ -379,6 +448,56 @@ export function IndicatorsScreen({
       </div>
       <p className="mu-hint">Use ← and → to walk the wing.</p>
       </SettingsSection>}
+
+      {glassOnly && (!onWindows || wing === "dictation") && (
+        <SettingsSection id="sec-glass-form" title="Glass shape">
+          <SettingsRow title="Indicator shape" description={placardText("A bar above the Dock, or one small circle you can drag anywhere.")}>
+            <div className="set-seg mu-shape" role="group" aria-label="Indicator shape">
+              <button type="button" className="set-seg-btn" aria-pressed={!circleOn} onClick={() => setCircle(false)}>
+                <GlassShapeIcon shape="capsule" />
+                Glass Pill
+              </button>
+              <button type="button" className="set-seg-btn" aria-pressed={circleOn} onClick={() => setCircle(true)}>
+                <GlassShapeIcon shape="circle" />
+                Glass Circle
+                <span className="mdl-tag beta">Beta</span>
+              </button>
+            </div>
+          </SettingsRow>
+          {circleOn && (
+            <div className="mu-circle-rows set-flush">
+              <div>
+                <SettingsToggleRow
+                  {...GLASS_CIRCLE_COPY.hide}
+                  checked={Boolean(s.glassCircleHideWhenIdle)}
+                  onChange={(v) => void update({ glassCircleHideWhenIdle: v })}
+                />
+                <SettingsToggleRow
+                  {...GLASS_CIRCLE_COPY.pin}
+                  checked={Boolean(s.glassCirclePositionPinned)}
+                  onChange={(v) => void update({ glassCirclePositionPinned: v })}
+                />
+                <SettingsRow
+                  title="Position"
+                  description={byPlatform("Send the circle back to the bottom center of the screen.", "Send the circle back to the top center of the screen.")}
+                >
+                  <button
+                    type="button"
+                    className="btn s sm"
+                    disabled={s.isGlassCircleAtHome !== false}
+                    onClick={() => void update(RESET_CIRCLE_POSITION)}
+                  >
+                    {s.isGlassCircleAtHome === false ? "Reset position" : "At default spot"}
+                  </button>
+                </SettingsRow>
+              </div>
+            </div>
+          )}
+          {willEnableLabsTelemetry && (
+            <p className="mu-note">Glass Circle is in Beta. Turning it on turns on Labs telemetry: anonymous flag usage, never your words or audio.</p>
+          )}
+        </SettingsSection>
+      )}
 
       <SettingsSection id="sec-live-preview" title="While you speak">
         <SettingsToggleRow
@@ -435,7 +554,7 @@ export function IndicatorsScreen({
       {glassOnly && (
         <SettingsSection
           title="Other indicators"
-          description="Top Notch, Glass Orb, Caret Dot, Bezel Slit, and other indicator styles live in Labs."
+          description="Top Notch, Glass Orb, Caret Dot, Bezel Slit, and classic pill layouts live in Labs."
         >
           <SettingsRow
             title={

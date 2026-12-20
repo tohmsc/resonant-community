@@ -6,9 +6,15 @@ struct SetupDeepLink: Equatable, Sendable {
 }
 
 enum SetupDeepLinkParser {
-    static func parse(_ url: URL) -> SetupDeepLink? {
+    static func parse(
+        _ url: URL,
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) -> SetupDeepLink? {
         guard let scheme = url.scheme?.lowercased(),
-              scheme == "resonantmac" || scheme == "resonantmac-dev",
+              scheme == "resonantmac"
+                || scheme == "resonantmac-dev"
+                || scheme == "resonant-community"
+                || scheme == "resonant-community-dev",
               url.host?.lowercased() == "setup",
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let items = components.queryItems
@@ -30,6 +36,8 @@ enum SetupDeepLinkParser {
                 return nil
             }
             resolvedServer = validated
+        } else if AppEnvironment.isCommunityDistribution(infoDictionary: infoDictionary) {
+            return nil
         } else {
             resolvedServer = SelfHostEndpointConfig.defaultServerURL
         }

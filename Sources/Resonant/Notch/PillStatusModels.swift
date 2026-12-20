@@ -98,6 +98,7 @@ struct PillModelStatus: Equatable, Sendable {
         case downloadingForNext(
             modelID: String,
             modelName: String,
+            isLoading: Bool,
             progress: Double?,
             currentModelName: String?
         )

@@ -193,7 +193,7 @@
 .ai-act-meta small { font-size: 11.5px; color: var(--ink-3); }
 .ai-act-timer {
   flex: none;
-  font: 500 11.5px/1 var(--mono);
+  font: 500 11.5px/1 var(--sans);
   font-variant-numeric: tabular-nums;
   color: var(--ink-3);
 }

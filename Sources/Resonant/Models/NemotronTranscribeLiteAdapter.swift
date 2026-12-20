@@ -21,6 +21,14 @@ final class NemotronTranscribeLiteAdapter: Transcriber, @unchecked Sendable {
 
     private let lock = NSLock()
     private var manager: NemotronTranscribeLiteManager?
+    private var holdsSharedRef = false
+    private var loadGeneration: UInt64 = 0
+
+    deinit {
+        if lock.withLock({ holdsSharedRef }) {
+            Task { await MeetingSharedModelStore.shared.releaseNemotron35Lite() }
+        }
+    }
 
     var isLoaded: Bool {
         lock.withLock { manager != nil }
@@ -71,12 +79,36 @@ final class NemotronTranscribeLiteAdapter: Transcriber, @unchecked Sendable {
     func load() async throws {
         guard !isLoaded else { return }
         guard isDownloaded else { throw TranscriberError.notDownloaded }
-        let loaded = try await Task.detached(priority: .userInitiated) {
-            let models = try NemotronTranscribeLiteModels.load(from: Self.modelDirectory())
-            return NemotronTranscribeLiteManager(models: models)
-        }.value
-        try await Self.warmUp(loaded)
-        lock.withLock { manager = loaded }
+        let generation = lock.withLock { loadGeneration }
+        let loaded = try await MeetingSharedModelStore.shared.acquireNemotron35Lite()
+        var ownsAcquisition = true
+        do {
+            try await Self.warmUp(loaded)
+            let shouldRelease: Bool = lock.withLock {
+                guard self.loadGeneration == generation,
+                      !AppTerminationGate.isTerminating,
+                      self.manager == nil else {
+                    return true
+                }
+                self.manager = loaded
+                self.holdsSharedRef = true
+                return false
+            }
+            if shouldRelease {
+                ownsAcquisition = false
+                await MeetingSharedModelStore.shared.releaseNemotron35Lite()
+                if !isLoaded {
+                    throw CancellationError()
+                }
+            } else {
+                ownsAcquisition = false
+            }
+        } catch {
+            if ownsAcquisition {
+                await MeetingSharedModelStore.shared.releaseNemotron35Lite()
+            }
+            throw error
+        }
     }
 
     private static func warmUp(_ manager: NemotronTranscribeLiteManager) async throws {
@@ -113,10 +145,18 @@ final class NemotronTranscribeLiteAdapter: Transcriber, @unchecked Sendable {
     }
 
     func unload() {
-        let releaseHandle = lock.withLock {
-            TranscriberAudioSupport.detachForOffMainRelease(&manager)
+        let (releaseHandle, shouldRelease) = lock.withLock {
+            () -> (TranscriberAudioSupport.OffMainReleaseHandle?, Bool) in
+            loadGeneration &+= 1
+            let handle = TranscriberAudioSupport.detachForOffMainRelease(&manager)
+            let held = holdsSharedRef
+            holdsSharedRef = false
+            return (handle, held)
         }
         TranscriberAudioSupport.releaseOffMain(releaseHandle)
+        if shouldRelease {
+            Task { await MeetingSharedModelStore.shared.releaseNemotron35Lite() }
+        }
     }
 
     func purgeDownloadedModel() {

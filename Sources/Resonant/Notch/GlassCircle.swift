@@ -417,6 +417,10 @@ struct GlassCircleVoiceRingModel: Equatable, Sendable {
     private var history: [HistorySample] = []
     private(set) var isSleepingInMeetingSilence = false
 
+    var isAtRest: Bool {
+        lastTime == nil && silentSince == nil && history.isEmpty && !isSleepingInMeetingSilence
+    }
+
     static func angle(for index: Int) -> Double {
         -Double.pi / 2 + Double(index) * (2 * Double.pi / Double(tickCount))
     }
@@ -871,10 +875,11 @@ enum GlassCircleMenuContent: Equatable {
         micFallback: Bool,
         holdHint: String?,
         meetingShortcut: String?,
-        isFullMenu: Bool
+        isFullMenu: Bool,
+        micNoisy: Bool = false
     )
     case models([GlassPillModelOption])
-    case mics([MicSwitcherOption], pendingName: String?)
+    case mics([MicSwitcherOption], pendingName: String?, isNoisy: Bool = false, reservesNoteSpace: Bool = false)
     case meetingMenu(
         isPaused: Bool,
         isNotesOpen: Bool,
@@ -887,18 +892,20 @@ enum GlassCircleMenuContent: Equatable {
     case meetingSaved(wordCount: Int)
     case modelReady(modelName: String)
     case words(String, isHint: Bool)
+    /// The room is too loud to hear you over: out for a moment by itself.
+    case noise
     /// Something Resonant just remembered, on one quiet row.
     case whisper(GlassPillWhisper)
     case issue(GlassPillIssue)
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         switch (lhs, rhs) {
-        case let (.root(a1, b1, c1, d1, e1, f1, g1), .root(a2, b2, c2, d2, e2, f2, g2)):
-            return a1 == a2 && b1 == b2 && c1 == c2 && d1 == d2 && e1 == e2 && f1 == f2 && g1 == g2
+        case let (.root(a1, b1, c1, d1, e1, f1, g1, n1), .root(a2, b2, c2, d2, e2, f2, g2, n2)):
+            return a1 == a2 && b1 == b2 && c1 == c2 && d1 == d2 && e1 == e2 && f1 == f2 && g1 == g2 && n1 == n2
         case (.models(let a), .models(let b)):
             return a == b
-        case let (.mics(a1, p1), .mics(a2, p2)):
-            return a1 == a2 && p1 == p2
+        case let (.mics(a1, p1, n1, r1), .mics(a2, p2, n2, r2)):
+            return a1 == a2 && p1 == p2 && n1 == n2 && r1 == r2
         case let (.meetingMenu(p1, n1, l1, m1), .meetingMenu(p2, n2, l2, m2)):
             return p1 == p2 && n1 == n2 && l1 == l2 && m1 === m2
         case let (.meetingMics(o1, l1), .meetingMics(o2, l2)):
@@ -913,6 +920,8 @@ enum GlassCircleMenuContent: Equatable {
             return a == b
         case let (.words(a1, h1), .words(a2, h2)):
             return a1 == a2 && h1 == h2
+        case (.noise, .noise):
+            return true
         case (.whisper(let a), .whisper(let b)):
             return a == b
         case (.issue(let a), .issue(let b)):
@@ -924,7 +933,7 @@ enum GlassCircleMenuContent: Equatable {
 
     var isCentred: Bool {
         switch self {
-        case .words, .whisper, .issue, .meetingBanner, .meetingStarting, .meetingSaved, .modelReady:
+        case .words, .noise, .whisper, .issue, .meetingBanner, .meetingStarting, .meetingSaved, .modelReady:
             return true
         case .root, .models, .mics, .meetingMenu, .meetingMics:
             return false
@@ -940,7 +949,7 @@ enum GlassCircleMenuContent: Equatable {
             return issue.isInteractive
         case .whisper(let whisper):
             return !whisper.whisper.actions(hovered: true).isEmpty
-        case .meetingBanner, .modelReady, .words:
+        case .meetingBanner, .modelReady, .words, .noise:
             return false
         }
     }
@@ -957,16 +966,18 @@ enum GlassCircleMenuContent: Equatable {
     var size: CGSize {
         let width = GlassPillMenuGeometry.width
         switch self {
-        case .root(_, _, _, _, _, _, let isFullMenu):
+        case .root(_, _, _, _, _, _, let isFullMenu, _):
             return isFullMenu ? GlassCircleMetrics.fullMenuSize : GlassCircleMetrics.rootMenuSize
         case .models(let options):
             return CGSize(width: width, height: GlassPillMenuGeometry.menuHeight(rows: options.count))
-        case .mics(let options, let pendingName):
+        case .mics(let options, let pendingName, let isNoisy, let reservesNoteSpace):
+            let reservesSpace = reservesNoteSpace || pendingName != nil || isNoisy
+            let rows = GlassPillMenuContent.visibleMicOptions(options, hasNote: reservesSpace).count
             return CGSize(
                 width: width,
                 height: GlassPillMenuGeometry.menuHeight(
-                    rows: options.count,
-                    extra: pendingName == nil ? 0 : GlassPillMenuContent.noteHeight
+                    rows: rows,
+                    extra: reservesSpace ? GlassPillMenuContent.noteHeight : 0
                 )
             )
         case .meetingMenu:
@@ -1002,6 +1013,8 @@ enum GlassCircleMenuContent: Equatable {
             return CGSize(width: w, height: GlassPillMetrics.height)
         case .words(let text, _):
             return GlassPillMenuContent.wordsSize(text)
+        case .noise:
+            return RecordingNoiseLayout.dropSize
         case .whisper(let whisper):
             return whisper.size
         case .issue(let issue):
@@ -1292,6 +1305,7 @@ final class GlassCirclePresentationModel {
     var vendor: SpeechModelVendor = .unknown
     var micName: String = "Default Mic"
     var micFallback: Bool = false
+    var noiseWarningPhase: RecordingNoiseWarning.Phase = .clear
     var meetingShortcut: String? = nil
     var isLocked: Bool = false
     var holdHint: String? = nil
@@ -1324,7 +1338,29 @@ final class GlassCirclePresentationModel {
     var circleFrameOnScreen: CGRect = CGRect(x: 703, y: 21, width: 34, height: 34)
 
     // Interactive visuals
-    var dropMode: GlassCircleDropMode = .none
+    var dropMode: GlassCircleDropMode = .none {
+        didSet { if dropMode != .mics { micNoiseLatch = .unset } }
+    }
+    private enum CircleMicNoiseLatch {
+        case unset
+        case quiet
+        case noisy
+    }
+    @ObservationIgnored private var micNoiseLatch: CircleMicNoiseLatch = .unset
+
+    /// Latches Circle's mic-menu footer allocation for one open `.mics` session.
+    func micMenuReservesNoiseSpace(liveIsNoisy: Bool) -> Bool {
+        guard dropMode == .mics else { return false }
+        switch micNoiseLatch {
+        case .unset:
+            micNoiseLatch = liveIsNoisy ? .noisy : .quiet
+            return liveIsNoisy
+        case .quiet:
+            return false
+        case .noisy:
+            return true
+        }
+    }
     var isHovered: Bool = false
     var isHoverDropRequested: Bool = false
     var hoverChangedAt: Date? = nil
@@ -1339,6 +1375,7 @@ final class GlassCirclePresentationModel {
     var isInkDimmed: Bool = false
     var resetScaleOverride: CGFloat? = nil
     var resetOpacityOverride: Double? = nil
+    var isMeetingRingSleepingInSilence: Bool = false
 
     // Lifecycle transition timestamps (seconds since reference date)
     var processingChangedAt: TimeInterval? = nil
@@ -1364,6 +1401,9 @@ final class GlassCirclePresentationModel {
     var meetingSavedAt: TimeInterval? = nil
     var meetingBannerActiveUntil: TimeInterval? = nil
     var meetingBannerDismissed: Bool = false
+
+    @ObservationIgnored private var clockSettleTask: Task<Void, Never>?
+    @ObservationIgnored private var meetingSilenceWakeGeneration: UInt64 = 0
 
     let hoverModel = GlassCircleHoverModel()
 
@@ -1436,6 +1476,125 @@ final class GlassCirclePresentationModel {
         )
     }
 
+    func setPointerProximity(offset: CGPoint?, distance: CGFloat) {
+        if pointerOffsetFromCenterInPanel != offset {
+            pointerOffsetFromCenterInPanel = offset
+        }
+        if pointerDistanceFromCenter != distance {
+            pointerDistanceFromCenter = distance
+        }
+    }
+
+    func setHoverDropRequestedIfChanged(_ requested: Bool) {
+        if isHoverDropRequested != requested {
+            isHoverDropRequested = requested
+        }
+    }
+
+    func setDropModeIfChanged(_ mode: GlassCircleDropMode) {
+        if dropMode != mode {
+            dropMode = mode
+        }
+    }
+
+    func cancelClockSettleTask() {
+        clockSettleTask?.cancel()
+        clockSettleTask = nil
+        cancelMeetingSilenceWake()
+    }
+
+    func cancelMeetingSilenceWake() {
+        meetingSilenceWakeGeneration &+= 1
+    }
+
+    func armMeetingSilenceWake(meter: MeetingLiveAudioMeter) {
+        meetingSilenceWakeGeneration &+= 1
+        let expectedGeneration = meetingSilenceWakeGeneration
+        guard isMeetingRingSleepingInSilence else { return }
+
+        func armObservation() {
+            guard isMeetingRingSleepingInSilence,
+                  meetingSilenceWakeGeneration == expectedGeneration else { return }
+            withObservationTracking {
+                let mic = Double(meter.micLevel)
+                let sys = Double(meter.systemLevel)
+                if max(mic, sys) > 0.015 {
+                    isMeetingRingSleepingInSilence = false
+                }
+            } onChange: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.meetingSilenceWakeGeneration == expectedGeneration else { return }
+                    let mic = Double(meter.micLevel)
+                    let sys = Double(meter.systemLevel)
+                    if max(mic, sys) > 0.015 {
+                        self.isMeetingRingSleepingInSilence = false
+                    } else if self.isMeetingRingSleepingInSilence {
+                        armObservation()
+                    }
+                }
+            }
+        }
+        armObservation()
+    }
+
+    func scheduleClockSettleIfNeeded(nowRef: TimeInterval = Date.timeIntervalSinceReferenceDate) {
+        clockSettleTask?.cancel()
+        clockSettleTask = nil
+
+        var earliestExpiry: TimeInterval?
+        func consider(start: TimeInterval?, duration: TimeInterval) {
+            guard let start else { return }
+            let expiry = start + duration
+            if earliestExpiry == nil || expiry < earliestExpiry! {
+                earliestExpiry = expiry
+            }
+        }
+
+        consider(start: hoverChangedAt?.timeIntervalSinceReferenceDate, duration: 0.25)
+        consider(start: latchChangedAt, duration: 0.42)
+        consider(start: dictationDoneAt, duration: 1.32)
+        consider(start: dictationPulseIntoMeetingAt, duration: 0.27)
+        consider(start: downloadFinishedAt, duration: 0.32)
+        consider(start: meetingSavedAt, duration: 1.22)
+        consider(start: meetingIgnitionAt, duration: 1.20)
+        consider(start: whisperAbsorbedAt, duration: GlassCircleMetrics.whisperRippleDuration + 0.07)
+
+        guard let earliestExpiry else { return }
+        let waitSeconds = max(0.01, earliestExpiry - nowRef)
+        clockSettleTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(waitSeconds))
+            guard let self, !Task.isCancelled else { return }
+            self.clockSettleTask = nil
+            let now = Date.timeIntervalSinceReferenceDate
+            if let hoverAt = self.hoverChangedAt, now - hoverAt.timeIntervalSinceReferenceDate >= 0.24 {
+                self.hoverFromGather = self.isHovered ? 0.0 : 1.0
+                self.hoverChangedAt = nil
+            }
+            if let latchAt = self.latchChangedAt, now - latchAt >= 0.40 {
+                self.latchChangedAt = nil
+            }
+            if let doneAt = self.dictationDoneAt, now - doneAt >= 1.30 {
+                self.dictationDoneAt = nil
+            }
+            if let pulseAt = self.dictationPulseIntoMeetingAt, now - pulseAt >= 0.25 {
+                self.dictationPulseIntoMeetingAt = nil
+            }
+            if let dlAt = self.downloadFinishedAt, now - dlAt >= 0.30 {
+                self.downloadFinishedAt = nil
+            }
+            if let savedAt = self.meetingSavedAt, now - savedAt >= 1.20 {
+                self.meetingSavedAt = nil
+            }
+            if let ignitedAt = self.meetingIgnitionAt, now - ignitedAt >= 1.18 {
+                self.meetingIgnitionAt = nil
+            }
+            if let whisperAt = self.whisperAbsorbedAt, now - whisperAt >= GlassCircleMetrics.whisperRippleDuration + 0.05 {
+                self.whisperAbsorbedAt = nil
+            }
+            self.scheduleClockSettleIfNeeded(nowRef: now)
+        }
+    }
+
     func syncHoverMark(to hovering: Bool) {
         guard isHovered != hovering else { return }
         let now = Date()
@@ -1454,6 +1613,7 @@ final class GlassCirclePresentationModel {
         }
         isHovered = hovering
         hoverChangedAt = now
+        scheduleClockSettleIfNeeded(nowRef: now.timeIntervalSinceReferenceDate)
     }
 
     func currentMarkGather(at date: Date, reduceMotion: Bool) -> Double {
@@ -1474,21 +1634,30 @@ final class GlassCirclePresentationModel {
     }
 
     func shouldAnimateCircleClock(at time: TimeInterval) -> Bool {
-        if isDragging || isPressing || hoverChangedAt != nil { return true }
+        if isDragging || isPressing { return true }
+        if let hoverChangedAt, time - hoverChangedAt.timeIntervalSinceReferenceDate < 0.25 {
+            return true
+        }
         switch renderedState {
-        case .recording, .processing, .done, .command(.listening), .command(.thinking):
+        case .recording, .processing, .command(.listening), .command(.thinking):
             return true
-        case .command(.result):
-            return true
+        case .done, .command(.result):
+            if let dictationDoneAt, time - dictationDoneAt < 1.3 {
+                return true
+            }
         default:
             break
         }
-        if modelDownloadState != nil { return true }
+        if let dl = modelDownloadState, dl.progress == nil { return true }
         if meetingPhase == .detecting { return true }
         if let meetingState {
             switch meetingState {
             case .starting, .saving: return true
-            case .recording(_, let isPaused, _, _): return !isPaused
+            case .recording(_, let isPaused, _, _):
+                if isPaused { return false }
+                if let ignitedAt = meetingIgnitionAt, time - ignitedAt < 1.15 { return true }
+                if let pulseAt = dictationPulseIntoMeetingAt, time - pulseAt < 0.25 { return true }
+                return !isMeetingRingSleepingInSilence
             case .saved:
                 if let meetingSavedAt, time - meetingSavedAt < 1.2 { return true }
                 return false
@@ -1503,6 +1672,30 @@ final class GlassCirclePresentationModel {
         return false
     }
 
+    func circleClockInterval(at time: TimeInterval) -> TimeInterval {
+        // 60 fps for active dictation/transitions; 30 fps for steady meeting recording; scaled under load.
+        let baseInterval: TimeInterval
+        let isDictationActive: Bool = switch renderedState {
+        case .recording, .processing, .command(.listening), .command(.thinking): true
+        default: false
+        }
+        if isDictationActive
+            || isDragging
+            || isPressing
+            || (hoverChangedAt.map { time - $0.timeIntervalSinceReferenceDate < 0.25 } ?? false)
+            || (latchChangedAt.map { time - $0 < 0.4 } ?? false)
+            || (dictationDoneAt.map { time - $0 < 1.3 } ?? false)
+            || (dictationPulseIntoMeetingAt.map { time - $0 < 0.25 } ?? false)
+            || (meetingIgnitionAt.map { time - $0 < 1.15 } ?? false)
+            || (whisperAbsorbedAt.map { time - $0 < GlassCircleMetrics.whisperRippleDuration + 0.05 } ?? false)
+        {
+            baseInterval = 1.0 / 60.0
+        } else {
+            baseInterval = 1.0 / 30.0
+        }
+        return SystemLoadMonitor.shared.level.animationInterval(baseInterval)
+    }
+
     func rootMenuContent(isFullMenu: Bool) -> GlassCircleMenuContent {
         let isListening: Bool = switch renderedState {
         case .recording, .command(.listening): true
@@ -1515,7 +1708,8 @@ final class GlassCirclePresentationModel {
             micFallback: micFallback,
             holdHint: isListening ? holdHint : nil,
             meetingShortcut: meetingShortcut,
-            isFullMenu: isFullMenu
+            isFullMenu: isFullMenu,
+            micNoisy: noiseWarningPhase != .clear
         )
     }
 
@@ -1532,7 +1726,10 @@ final class GlassCirclePresentationModel {
             return opts.isEmpty ? rootMenuContent(isFullMenu: false) : .models(opts)
         case .mics:
             let opts = GlassPillMenuProvider.dictationMicOptions(appState: appState)
-            return opts.isEmpty ? rootMenuContent(isFullMenu: false) : .mics(opts, pendingName: pendingMicName)
+            guard !opts.isEmpty else { return rootMenuContent(isFullMenu: false) }
+            let liveNoisy = noiseWarningPhase != .clear
+            let reserves = micMenuReservesNoiseSpace(liveIsNoisy: liveNoisy)
+            return .mics(opts, pendingName: pendingMicName, isNoisy: reserves && liveNoisy, reservesNoteSpace: reserves)
         case .meetingMenu:
             guard case .recording(_, let isPaused, _, _) = meetingState else { return nil }
             return .meetingMenu(
@@ -1584,6 +1781,7 @@ final class GlassCirclePresentationModel {
             if let dl = modelDownloadState {
                 let fallbackSolution: GlassPillIssue.Solution? = (
                     appState.meetingBackendDownloader.activeKind == nil
+                        && appState.modelRegistry.stagedDownloadModelID == nil
                         ? appState.fallbackDictationModelOption().map {
                             GlassPillIssue.Solution(label: "Use \($0.name)", fix: .switchModel(id: $0.id, retryPendingAudio: false))
                         }
@@ -1657,6 +1855,9 @@ final class GlassCirclePresentationModel {
            !words.isEmpty {
             return .words(BottomDictationPill.streamingTail(words), isHint: false)
         }
+        if isListening, noiseWarningPhase == .announcing {
+            return .noise
+        }
         return nil
     }
 
@@ -1671,45 +1872,54 @@ final class GlassCirclePresentationModel {
 
     func refreshResolvedDropGeometry() {
         let content = visibleDropContent
-        guard let content else {
-            resolvedDropGeometry = ResolvedDropGeometry(
+        let nextGeometry: ResolvedDropGeometry
+        if let content {
+            let resolvedEdge = effectiveEdge(for: content)
+            let placement = GlassCircleDropLayout.placement(
+                menuSize: content.size,
+                centred: content.isCentred,
+                lean: lean,
+                circleFrameOnScreen: circleFrameOnScreen,
+                visibleFrame: visibleFrame
+            )
+            let targetRect = GlassCircleDropLayout.panelTopLeftRect(
+                forRisingTarget: placement.target,
+                edge: resolvedEdge
+            )
+            nextGeometry = ResolvedDropGeometry(
+                content: content,
+                placement: placement,
+                edge: resolvedEdge,
+                targetRectInPanelTopLeft: targetRect
+            )
+        } else {
+            nextGeometry = ResolvedDropGeometry(
                 content: nil,
                 placement: nil,
                 edge: edge,
                 targetRectInPanelTopLeft: nil
             )
-            return
         }
-        let resolvedEdge = effectiveEdge(for: content)
-        let placement = GlassCircleDropLayout.placement(
-            menuSize: content.size,
-            centred: content.isCentred,
-            lean: lean,
-            circleFrameOnScreen: circleFrameOnScreen,
-            visibleFrame: visibleFrame
-        )
-        let targetRect = GlassCircleDropLayout.panelTopLeftRect(
-            forRisingTarget: placement.target,
-            edge: resolvedEdge
-        )
-        resolvedDropGeometry = ResolvedDropGeometry(
-            content: content,
-            placement: placement,
-            edge: resolvedEdge,
-            targetRectInPanelTopLeft: targetRect
-        )
+        if resolvedDropGeometry != nextGeometry {
+            resolvedDropGeometry = nextGeometry
+        }
     }
 
     func clearResolvedDrop() {
-        resolvedDesiredDrop = nil
+        if resolvedDesiredDrop != nil {
+            resolvedDesiredDrop = nil
+        }
         refreshResolvedDropGeometry()
     }
 
     func syncHoverLifecycle(appState: AppState, reduceMotion: Bool) {
         hoverModel.reduceMotion = reduceMotion
         let desired = desiredDropContent(appState: appState)
-        resolvedDesiredDrop = desired
-        refreshResolvedDropGeometry()
+        let desiredChanged = resolvedDesiredDrop != desired
+        if desiredChanged {
+            resolvedDesiredDrop = desired
+            refreshResolvedDropGeometry()
+        }
         let pinned = hoverModel.isPinned
             || dropMode == .fullMenu
             || (isMeetingMenuPinned && meetingState?.isCapturing == true)
@@ -1774,13 +1984,15 @@ struct GlassCircleMenuView: View {
             let micFallback,
             let holdHint,
             let meetingShortcut,
-            let isFullMenu
+            let isFullMenu,
+            let micNoisy
         ):
             rootMenuBody(
                 modelName: modelName,
                 vendor: vendor,
                 micName: micName,
                 micFallback: micFallback,
+                micNoisy: micNoisy,
                 holdHint: holdHint,
                 meetingShortcut: meetingShortcut,
                 isFullMenu: isFullMenu,
@@ -1798,9 +2010,9 @@ struct GlassCircleMenuView: View {
                 onDismissIssue: onDismissIssue
             )
 
-        case .mics(let options, let pendingName):
+        case .mics(let options, let pendingName, let isNoisy, let reservesNoteSpace):
             GlassPillMenuView(
-                content: .mics(options, pendingName: pendingName),
+                content: .mics(options, pendingName: pendingName, isNoisy: isNoisy, reservesNoteSpace: reservesNoteSpace),
                 liveAudioMeter: liveAudioMeter,
                 mirroredOverride: mirrored,
                 onPickModel: onPickModel,
@@ -1890,6 +2102,11 @@ struct GlassCircleMenuView: View {
                 .glassPillMaterialise(reveal, centreY: GlassPillMetrics.height / 2)
                 .mask { GlassPillWipe(reveal: reveal) }
 
+        case .noise:
+            GlassPillNoiseNotice()
+                .glassPillMaterialise(reveal, centreY: GlassPillMetrics.height / 2)
+                .mask { GlassPillWipe(reveal: reveal) }
+
         case .whisper(let whisper):
             GlassPillWhisperRow(whisper: whisper, onAction: onWhisperAction)
                 .glassPillMaterialise(reveal, centreY: GlassPillMetrics.height / 2)
@@ -1913,6 +2130,7 @@ struct GlassCircleMenuView: View {
         vendor: SpeechModelVendor,
         micName: String,
         micFallback: Bool,
+        micNoisy: Bool,
         holdHint: String?,
         meetingShortcut: String?,
         isFullMenu: Bool,
@@ -1930,7 +2148,7 @@ struct GlassCircleMenuView: View {
             if edge == .below {
                 modelMenuRow(modelName: modelName, vendor: vendor, mirrored: mirrored, iconOpacity: reveal.carrying ? 0 : 1)
                     .glassPillMaterialise(reveal, centreY: pad + 0.5 * rowHeight)
-                micMenuRow(micName: micName, micFallback: micFallback, mirrored: mirrored)
+                micMenuRow(micName: micName, micFallback: micFallback, micNoisy: micNoisy, mirrored: mirrored)
                     .glassPillMaterialise(reveal, centreY: pad + 1.5 * rowHeight)
                 thirdRootRow(holdHint: holdHint, meetingShortcut: meetingShortcut, mirrored: mirrored)
                     .glassPillMaterialise(reveal, centreY: pad + 2.5 * rowHeight)
@@ -1949,14 +2167,14 @@ struct GlassCircleMenuView: View {
                     let base = pad + 1 * rowHeight + 9
                     thirdRootRow(holdHint: holdHint, meetingShortcut: meetingShortcut, mirrored: mirrored)
                         .glassPillMaterialise(reveal, centreY: base + 0.5 * rowHeight)
-                    micMenuRow(micName: micName, micFallback: micFallback, mirrored: mirrored)
+                    micMenuRow(micName: micName, micFallback: micFallback, micNoisy: micNoisy, mirrored: mirrored)
                         .glassPillMaterialise(reveal, centreY: base + 1.5 * rowHeight)
                     modelMenuRow(modelName: modelName, vendor: vendor, mirrored: mirrored, iconOpacity: reveal.carrying ? 0 : 1)
                         .glassPillMaterialise(reveal, centreY: base + 2.5 * rowHeight)
                 } else {
                     thirdRootRow(holdHint: holdHint, meetingShortcut: meetingShortcut, mirrored: mirrored)
                         .glassPillMaterialise(reveal, centreY: pad + 0.5 * rowHeight)
-                    micMenuRow(micName: micName, micFallback: micFallback, mirrored: mirrored)
+                    micMenuRow(micName: micName, micFallback: micFallback, micNoisy: micNoisy, mirrored: mirrored)
                         .glassPillMaterialise(reveal, centreY: pad + 1.5 * rowHeight)
                     modelMenuRow(modelName: modelName, vendor: vendor, mirrored: mirrored, iconOpacity: reveal.carrying ? 0 : 1)
                         .glassPillMaterialise(reveal, centreY: pad + 2.5 * rowHeight)
@@ -2005,17 +2223,23 @@ struct GlassCircleMenuView: View {
     private func micMenuRow(
         micName: String,
         micFallback: Bool,
+        micNoisy: Bool,
         mirrored: Bool
     ) -> some View {
         GlassCircleInteractiveRow(
             title: MicLabelFormatter.compactName(micName, maxCharacters: 22),
+            accessibilityLabelOverride: micNoisy ? "\(micName). \(RecordingNoiseCopy.title)" : nil,
             trailingChevron: true,
             mirrored: mirrored,
             action: onOpenMics
         ) {
-            Image(systemName: micFallback ? "mic.badge.xmark" : "mic")
-                .font(.system(size: Self.micIconSize, weight: .medium))
-                .foregroundStyle(micFallback ? palette.warning : palette.micSelected)
+            RecordingNoiseGlyph(
+                symbolName: micFallback ? "mic.badge.xmark" : "mic",
+                ink: micFallback ? palette.warning : palette.micSelected,
+                tint: palette.warning,
+                isNoisy: micNoisy && !micFallback
+            )
+            .font(.system(size: Self.micIconSize, weight: .medium))
         }
     }
 
@@ -2196,6 +2420,7 @@ struct GlassCircleMenuView: View {
 private struct GlassCircleInteractiveRow<Icon: View>: View {
     let title: String
     var detail: String? = nil
+    var accessibilityLabelOverride: String? = nil
     var trailingChevron: Bool = false
     var isEnabled: Bool = true
     var mirrored: Bool = false
@@ -2256,8 +2481,18 @@ private struct GlassCircleInteractiveRow<Icon: View>: View {
         }
         .clickableCursor()
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(detail.map { "\(title), \($0)" } ?? title)
+        .accessibilityLabel(resolvedAccessibilityLabel)
         .accessibilityAddTraits(.isButton)
+    }
+
+    private var resolvedAccessibilityLabel: String {
+        if let accessibilityLabelOverride {
+            return accessibilityLabelOverride
+        }
+        if let detail {
+            return "\(title), \(detail)"
+        }
+        return title
     }
 
     private var iconSlot: some View {
@@ -2364,6 +2599,85 @@ struct GlassCircleWellMarkSurface: View {
     }
 }
 
+@MainActor
+private final class GlassCircleVoiceRingController {
+    var model = GlassCircleVoiceRingModel()
+    private var lastStepTime: TimeInterval = 0
+
+    func stepIfNeeded(
+        isDictation: Bool,
+        isMeetingRec: Bool,
+        level: Double,
+        time: TimeInterval,
+        steady: Bool
+    ) {
+        guard isDictation || isMeetingRec else {
+            if lastStepTime != 0 || !model.isAtRest {
+                lastStepTime = 0
+                model.reset(toSilent: true)
+            }
+            return
+        }
+        let minStep: TimeInterval = isDictation ? (1.0 / 64.0) : (1.0 / 32.0)
+        guard lastStepTime == 0 || (time - lastStepTime) >= minStep else { return }
+        lastStepTime = time
+        model.step(
+            level: level,
+            time: time,
+            steady: steady,
+            isMeeting: !isDictation && isMeetingRec
+        )
+    }
+}
+
+private struct RGBA {
+    let r: Double
+    let g: Double
+    let b: Double
+    let a: Double
+
+    init(r: Double, g: Double, b: Double, a: Double) {
+        self.r = r
+        self.g = g
+        self.b = b
+        self.a = a
+    }
+
+    init(_ color: Color) {
+        let resolved = NSColor(color).usingColorSpace(.sRGB) ?? NSColor(color)
+        var rr: CGFloat = 0
+        var gg: CGFloat = 0
+        var bb: CGFloat = 0
+        var aa: CGFloat = 1
+        resolved.getRed(&rr, green: &gg, blue: &bb, alpha: &aa)
+        self.r = Double(rr)
+        self.g = Double(gg)
+        self.b = Double(bb)
+        self.a = Double(aa)
+    }
+
+    func mixing(toward other: RGBA, fraction: Double) -> RGBA {
+        let t = min(max(fraction, 0), 1)
+        return RGBA(
+            r: r + (other.r - r) * t,
+            g: g + (other.g - g) * t,
+            b: b + (other.b - b) * t,
+            a: a + (other.a - a) * t
+        )
+    }
+
+    func blended(toward other: RGBA, fraction: Double, alphaScale: Double = 1.0) -> Color {
+        let mixed = mixing(toward: other, fraction: fraction)
+        return Color(
+            .sRGB,
+            red: mixed.r,
+            green: mixed.g,
+            blue: mixed.b,
+            opacity: mixed.a * alphaScale
+        )
+    }
+}
+
 /// Interactive Glass Circle face: 34 pt glass circle, 21 pt recessed well, 13.75 pt track, pointer sheen.
 struct GlassCircleView: View {
     let presentation: GlassCirclePresentationModel
@@ -2373,8 +2687,7 @@ struct GlassCircleView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var ringModel = GlassCircleVoiceRingModel()
-    @State private var lastRingStepTime: TimeInterval = 0
+    @State private var ringController = GlassCircleVoiceRingController()
 
     var body: some View {
         let palette = GlassPillPalette.resolve(surfaceStyle: presentation.surfaceStyle, colorScheme: colorScheme)
@@ -2486,9 +2799,16 @@ struct GlassCircleView: View {
         }
         .onAppear {
             presentation.syncHoverLifecycle(appState: appState, reduceMotion: reduceMotion)
+            syncMeetingSilenceWakeMonitor()
         }
         .onChange(of: reduceMotion) { _, rm in
             presentation.hoverModel.reduceMotion = rm
+        }
+        .onChange(of: presentation.isMeetingRingSleepingInSilence) { _, _ in
+            syncMeetingSilenceWakeMonitor()
+        }
+        .onDisappear {
+            presentation.cancelMeetingSilenceWake()
         }
         .environment(\.glassPillPalette, palette)
     }
@@ -2561,23 +2881,27 @@ struct GlassCircleView: View {
     private func circleInterior(palette: GlassPillPalette, carriesSource: Bool) -> some View {
         let nowRef = Date.timeIntervalSinceReferenceDate
         let animate = presentation.shouldAnimateCircleClock(at: nowRef)
+        let interval = presentation.circleClockInterval(at: nowRef)
         let markSourceOpacity = presentation.hoverModel.sourceOpacity(carriesSource: carriesSource)
         let inkAlpha = presentation.isInkDimmed && !presentation.hasActiveWorkOrOverlay ? 0.62 : 1.0
 
-        TimelineView(.animation(paused: !animate)) { context in
-            let time = context.date.timeIntervalSinceReferenceDate
-            let date = context.date
-            ZStack {
-                wellChrome(palette: palette)
+        ZStack {
+            wellChrome(palette: palette)
 
-                trackLayer(time: time, palette: palette)
-                    .opacity(inkAlpha)
-                    .animation(reduceMotion ? .linear(duration: 0.09) : .easeOut(duration: presentation.isInkDimmed ? 0.24 : 0.09), value: presentation.isInkDimmed)
+            TimelineView(.animation(minimumInterval: interval, paused: !animate)) { context in
+                let time = context.date.timeIntervalSinceReferenceDate
+                let date = context.date
+                ZStack {
+                    trackLayer(time: time, palette: palette)
+                        .opacity(inkAlpha)
+                        .animation(reduceMotion ? .linear(duration: 0.09) : .easeOut(duration: presentation.isInkDimmed ? 0.24 : 0.09), value: presentation.isInkDimmed)
 
-                wellContent(date: date, time: time, palette: palette, sourceOpacity: markSourceOpacity, inkAlpha: inkAlpha)
+                    wellContent(date: date, time: time, palette: palette, sourceOpacity: markSourceOpacity, inkAlpha: inkAlpha)
+                }
+                .frame(width: GlassCircleMetrics.diameter, height: GlassCircleMetrics.diameter)
             }
-            .frame(width: GlassCircleMetrics.diameter, height: GlassCircleMetrics.diameter)
         }
+        .frame(width: GlassCircleMetrics.diameter, height: GlassCircleMetrics.diameter)
     }
 
     private func wellChrome(palette: GlassPillPalette) -> some View {
@@ -2608,7 +2932,32 @@ struct GlassCircleView: View {
         let isProcessing = isProcessingPhase(presentation.renderedState)
         let isDone = isDonePhase(presentation.renderedState)
 
+        let isDictation = isListeningPhase(presentation.renderedState)
+        let isMeetingRec: Bool = {
+            if case .recording(_, let isPaused, _, _) = presentation.meetingState {
+                return !isPaused
+            }
+            return false
+        }()
+        let sampleLevel = currentTickLevelSample()
+        let isSteady = reduceMotion
+
         Canvas { graphics, size in
+            ringController.stepIfNeeded(
+                isDictation: isDictation,
+                isMeetingRec: isMeetingRec,
+                level: sampleLevel,
+                time: time,
+                steady: isSteady
+            )
+            let isRingSleeping = !isDictation && isMeetingRec && ringController.model.isSleepingInMeetingSilence
+            if presentation.isMeetingRingSleepingInSilence != isRingSleeping {
+                Task { @MainActor in
+                    if presentation.isMeetingRingSleepingInSilence != isRingSleeping {
+                        presentation.isMeetingRingSleepingInSilence = isRingSleeping
+                    }
+                }
+            }
             let mid = CGPoint(x: size.width / 2, y: size.height / 2)
 
             // 0. A memory whisper landing back in the well: one ink ring,
@@ -2821,10 +3170,6 @@ struct GlassCircleView: View {
             }
         }
         .frame(width: GlassCircleMetrics.diameter, height: GlassCircleMetrics.diameter)
-        .onChange(of: currentTickLevelSample()) { _, _ in }
-        .task(id: tickDriverKey()) {
-            await runVoiceRingLoop()
-        }
     }
 
     private func healthWarningColorIfNeeded(_ meetingState: GlassPillMeetingState, palette: GlassPillPalette) -> Color? {
@@ -2852,20 +3197,6 @@ struct GlassCircleView: View {
         hasWarning: Bool,
         revealPerTick: (Int) -> Double
     ) {
-        if hasWarning {
-            for index in 0..<GlassCircleVoiceRingModel.tickCount {
-                let vis = revealPerTick(index)
-                guard vis > 0.002 else { continue }
-                let a = GlassCircleVoiceRingModel.angle(for: index)
-                let p = CGPoint(
-                    x: mid.x + CGFloat(cos(a)) * GlassCircleMetrics.trackRadius,
-                    y: mid.y + CGFloat(sin(a)) * GlassCircleMetrics.trackRadius
-                )
-                let r = GlassCircleMetrics.tickMinLength / 2 * CGFloat(vis)
-                graphics.fill(Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)), with: .color(palette.warning.opacity(vis)))
-            }
-            return
-        }
         if isPaused {
             for index in 0..<GlassCircleVoiceRingModel.tickCount {
                 let vis = revealPerTick(index)
@@ -2883,14 +3214,21 @@ struct GlassCircleView: View {
         let meter = appState.meetingRecorderManager?.liveAudioMeter
         let mic = Double(meter?.micLevel ?? 0)
         let sys = Double(meter?.systemLevel ?? 0)
-        let accent = (sys > mic && sys > 0.02)
-            ? GlassPillMeetingColors.systemAccent
-            : GlassPillMeetingColors.micAccent
+        // A live warning keeps the ticks moving and only tints their tips
+        // amber: still recording, one side needs a look.
+        let accent: Color = if hasWarning {
+            palette.warning
+        } else if sys > mic && sys > 0.02 {
+            GlassPillMeetingColors.systemAccent
+        } else {
+            GlassPillMeetingColors.micAccent
+        }
         drawVoiceTicks(
             in: &graphics,
             mid: mid,
             palette: palette,
             tipAccent: accent,
+            restingAccentMix: hasWarning ? 0.38 : 0,
             collapse: 0,
             revealPerTick: revealPerTick
         )
@@ -2901,14 +3239,21 @@ struct GlassCircleView: View {
         mid: CGPoint,
         palette: GlassPillPalette,
         tipAccent: Color,
+        restingAccentMix: Double = 0,
         collapse: Double,
         revealPerTick: (Int) -> Double
     ) {
         let width = GlassCircleMetrics.tickWidth
+        let restBaseRGBA = RGBA(palette.restingBar(opacity: 0.34))
+        let restRGBA = restingAccentMix > 0
+            ? restBaseRGBA.mixing(toward: RGBA(tipAccent), fraction: restingAccentMix)
+            : restBaseRGBA
+        let barRGBA = RGBA(palette.bar)
+        let ring = ringController.model
         for index in 0..<GlassCircleVoiceRingModel.tickCount {
             let vis = revealPerTick(index)
             guard vis > 0.002 else { continue }
-            let length = ringModel.lengths[index]
+            let length = ring.lengths[index]
             let geom = GlassCircleVoiceRingModel.collapsedGeometry(
                 index: index,
                 length: length,
@@ -2919,13 +3264,8 @@ struct GlassCircleView: View {
             let opacity = geom.opacity * vis
             guard opacity > 0.002 else { continue }
 
-            let baseColor = Color(
-                nsColor: NSColor(palette.restingBar(opacity: 0.34)).blended(
-                    withFraction: CGFloat(quarter),
-                    of: NSColor(palette.bar)
-                ) ?? NSColor(palette.bar)
-            )
-            let tint = collapse < 0.01 ? ringModel.tintAmounts[index] : 0
+            let baseColor = restRGBA.blended(toward: barRGBA, fraction: quarter, alphaScale: opacity)
+            let tint = collapse < 0.01 ? ring.tintAmounts[index] : 0
             let drawLength = geom.length * CGFloat(vis)
 
             var ctx = graphics
@@ -2938,7 +3278,7 @@ struct GlassCircleView: View {
                 height: width
             )
             let shape = Path(roundedRect: tickRect, cornerRadius: width / 2)
-            ctx.fill(shape, with: .color(baseColor.opacity(opacity)))
+            ctx.fill(shape, with: .color(baseColor))
             if tint > 0.01 && drawLength > width {
                 // Outer 2 pt tip tint in maker/speaker color.
                 let innerWidth = max(0, drawLength - 2)
@@ -3313,9 +3653,7 @@ struct GlassCircleView: View {
     private func blendedColor(_ from: Color, to: Color, fraction: Double) -> Color {
         guard fraction > 0.001 else { return from }
         guard fraction < 0.999 else { return to }
-        let c1 = NSColor(from)
-        let c2 = NSColor(to)
-        return Color(nsColor: c1.blended(withFraction: CGFloat(fraction), of: c2) ?? c2)
+        return RGBA(from).blended(toward: RGBA(to), fraction: fraction)
     }
 
     // MARK: - Active Drop Actions
@@ -3347,7 +3685,7 @@ struct GlassCircleView: View {
             onPickMic: { option in
                 let options: [MicSwitcherOption]
                 switch content {
-                case .mics(let o, _): options = o
+                case .mics(let o, _, _, _): options = o
                 case .meetingMics(let o, _): options = o
                 default: return
                 }
@@ -3444,60 +3782,27 @@ struct GlassCircleView: View {
         )
     }
 
-    // MARK: - Voice Ring Timer Loop
-
-    private func tickDriverKey() -> String {
-        let listening = isListeningPhase(presentation.renderedState)
-        let processing = isProcessingPhase(presentation.renderedState)
-        let meetingRec: Bool = {
-            if case .recording(_, let isPaused, let healthWarning, _) = presentation.meetingState {
-                return !isPaused && healthWarning == nil
-            }
-            return false
-        }()
-        return "\(listening):\(processing):\(meetingRec):\(reduceMotion)"
-    }
+    // MARK: - Voice Ring Sampling & Meeting Silence Wake
 
     private func currentTickLevelSample() -> Double {
         if isListeningPhase(presentation.renderedState) {
             return Double(coordinator.audioLevel)
         }
-        if case .recording(_, let isPaused, let healthWarning, _) = presentation.meetingState,
-           !isPaused, healthWarning == nil,
+        if case .recording(_, let isPaused, _, _) = presentation.meetingState,
+           !isPaused,
            let meter = appState.meetingRecorderManager?.liveAudioMeter {
             return max(Double(meter.micLevel), Double(meter.systemLevel))
         }
         return 0
     }
 
-    private func runVoiceRingLoop() async {
-        let isDictation = isListeningPhase(presentation.renderedState)
-        let isMeetingRec: Bool = {
-            if case .recording(_, let isPaused, let healthWarning, _) = presentation.meetingState {
-                return !isPaused && healthWarning == nil
-            }
-            return false
-        }()
-        guard isDictation || isMeetingRec else {
-            ringModel.reset(toSilent: true)
+    private func syncMeetingSilenceWakeMonitor() {
+        guard presentation.isMeetingRingSleepingInSilence,
+              let meter = appState.meetingRecorderManager?.liveAudioMeter else {
+            presentation.cancelMeetingSilenceWake()
             return
         }
-        // Spec §3.1: 60 fps for dictation, 30 fps for meetings.
-        let intervalMs = isDictation ? 16 : 33
-        while !Task.isCancelled {
-            let now = Date.timeIntervalSinceReferenceDate
-            let level = currentTickLevelSample()
-            if now != lastRingStepTime {
-                lastRingStepTime = now
-                ringModel.step(
-                    level: level,
-                    time: now,
-                    steady: reduceMotion,
-                    isMeeting: !isDictation && isMeetingRec
-                )
-            }
-            try? await Task.sleep(for: .milliseconds(intervalMs))
-        }
+        presentation.armMeetingSilenceWake(meter: meter)
     }
 
     private func isListeningPhase(_ state: NotchOverlayState) -> Bool {

@@ -7,6 +7,7 @@ import type { FeedItem, HomeSnapshot, LiveMeeting, MeetingEvent, MeetingsToday }
 import {
   buildFeedGroups,
   formatFeedTime,
+  formatTodayFeedDate,
   localDayKey,
   rowHoverMeta,
   upcomingEventsForToday,
@@ -131,6 +132,22 @@ describe("homeFeed pure grouping and upcoming helpers", () => {
     expect(groups[2]?.groupMeetingsAtTop).toBe(false); // dictations-only day
   });
 
+  it("does not set groupMeetingsAtTop when Today has upcoming calendar events and dictations but zero recorded meetings", () => {
+    const items: FeedItem[] = [
+      makeItem({ id: "t-dict", kind: "dictation", date: localIso(0, 9, 50) }),
+    ];
+    const events: MeetingEvent[] = [
+      makeEvent({ id: "ev-next", title: "Upcoming Sync", start: localIso(0, 11, 0), end: localIso(0, 11, 30) }),
+    ];
+
+    const groups = buildFeedGroups({ items, events, live: null, nowMs: NOW_MS, groupHomeMeetings: true });
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.upcomingEvents.map((e) => e.id)).toEqual(["ev-next"]);
+    expect(groups[0]?.meetings).toEqual([]);
+    expect(groups[0]?.otherItems.map((i) => i.id)).toEqual(["t-dict"]);
+    expect(groups[0]?.groupMeetingsAtTop).toBe(false);
+  });
+
   it("excludes past events, non-today events, and deduplicates already recorded meetings", () => {
     const todayMeetings: FeedItem[] = [
       makeItem({ id: "M-REC-1", kind: "meeting", date: localIso(0, 9, 0) }),
@@ -228,28 +245,28 @@ describe("homeFeed pure grouping and upcoming helpers", () => {
 
     expect(
       rowHoverMeta({ kind: "meeting", durationText: "30m", wordCount: 4100, where: "Zoom", botName: null }),
-    ).toEqual({ text: "30m · 4,100 words", mono: true });
+    ).toEqual({ text: "30m · 4,100 words", tabular: true });
     expect(rowHoverMeta({ kind: "meeting", durationText: "", wordCount: null, where: null, botName: null })).toBeNull();
     expect(rowHoverMeta({ kind: "memo", durationText: "2:14", wordCount: 310, where: null, botName: null })).toEqual({
       text: "2:14 · 310 words",
-      mono: true,
+      tabular: true,
     });
     expect(rowHoverMeta({ kind: "memo", durationText: "", wordCount: null, where: null, botName: null })).toEqual({
       text: "Memo",
-      mono: false,
+      tabular: false,
     });
     expect(
       rowHoverMeta({ kind: "command", durationText: "8s", wordCount: 17, where: "Terminal", botName: "Claude Code" }),
-    ).toEqual({ text: "Claude Code", mono: false });
+    ).toEqual({ text: "Claude Code", tabular: false });
     expect(
       rowHoverMeta({ kind: "command", durationText: "", wordCount: null, where: null, botName: null }),
-    ).toEqual({ text: "Command", mono: false });
+    ).toEqual({ text: "Command", tabular: false });
     expect(
       rowHoverMeta({ kind: "dictation", durationText: "9s", wordCount: 21, where: "Slack", botName: null }),
-    ).toEqual({ text: "Slack", mono: false });
+    ).toEqual({ text: "Slack", tabular: false });
     expect(
       rowHoverMeta({ kind: "dictation", durationText: "", wordCount: null, where: null, botName: null }),
-    ).toEqual({ text: "Dictation", mono: false });
+    ).toEqual({ text: "Dictation", tabular: false });
   });
 
   it("disables upcoming injection and meeting hoisting when groupHomeMeetings is false, and merges out-of-order day items", () => {
@@ -289,6 +306,8 @@ describe("Homepage All view DOM integration", () => {
     items: FeedItem[];
     events: MeetingEvent[];
     live?: LiveMeeting | null;
+    recordError?: string | null;
+    liveRef?: { set: (next: LiveMeeting | null) => void };
   }) {
     const rpcCalls: { method: string; params: Record<string, unknown> | null }[] = [];
     const snapshot: HomeSnapshot = {
@@ -317,9 +336,11 @@ describe("Homepage All view DOM integration", () => {
       isRecording: false,
       recordingStartedAt: null,
     };
+    const hiddenEventIds = new Set<string>();
+    const syncTodayEvents = () => opts.events.filter((ev) => !hiddenEventIds.has(ev.id));
     let currentToday: MeetingsToday = {
       calendarAccess: true,
-      events: opts.events,
+      events: syncTodayEvents(),
       live: opts.live ?? null,
     };
 
@@ -334,9 +355,26 @@ describe("Homepage All view DOM integration", () => {
                 return JSON.stringify(snapshot);
               case "meetings.today":
                 return JSON.stringify(currentToday);
+              case "meetings.setEventHidden": {
+                const eventId = String(msg.params?.eventId ?? "");
+                const hidden = msg.params?.hidden === true;
+                if (eventId) {
+                  if (hidden) hiddenEventIds.add(eventId);
+                  else hiddenEventIds.delete(eventId);
+                }
+                currentToday = {
+                  ...currentToday,
+                  events: syncTodayEvents(),
+                };
+                queueMicrotask(() => window.__resonantPush?.("meeting.changed", null));
+                return JSON.stringify(currentToday);
+              }
               case "meetings.join":
                 return JSON.stringify({ ok: true });
               case "meetings.record":
+                if (opts.recordError) {
+                  throw new Error(opts.recordError);
+                }
                 currentToday = {
                   ...currentToday,
                   live: {
@@ -348,6 +386,64 @@ describe("Homepage All view DOM integration", () => {
                   },
                 };
                 return JSON.stringify(currentToday);
+              case "meetings.continue":
+                return JSON.stringify(currentToday);
+              case "calendar.state":
+              case "calendar.connect":
+                return JSON.stringify({
+                  status: "authorized",
+                  eventsToday: currentToday.events.length,
+                  accounts: [],
+                });
+              case "templates.list":
+              case "meetings.recipes":
+              case "webhooks.deliveries":
+                return JSON.stringify([]);
+              case "voice.status":
+                return JSON.stringify({
+                  voiceprintCount: 0,
+                  hasVoiceProfile: false,
+                  learningEnabled: false,
+                  mergeSuggestionCount: 0,
+                  isSaving: false,
+                });
+              case "voice.mergeSuggestions":
+                return JSON.stringify({
+                  suggestions: [],
+                  voiceprints: [],
+                  contactsAuthorized: false,
+                });
+              case "localSync.status":
+                return JSON.stringify({
+                  enabled: false,
+                  isRunning: false,
+                  serviceName: "Resonant Mac",
+                  listeningPort: 0,
+                  pairedDevices: [],
+                  activePairing: null,
+                  lastSyncedAt: null,
+                  lastSummary: null,
+                  lastError: null,
+                  pendingTranscriptions: 0,
+                  isTranscribingMobileAudio: false,
+                });
+              case "appleNotes.status":
+                return JSON.stringify({
+                  enabled: false,
+                  folderName: "Resonant Meetings",
+                  accountName: "",
+                  includeTranscript: true,
+                  availableAccounts: [],
+                  permissionStatus: "authorized",
+                  isSyncing: false,
+                  progressCompleted: 0,
+                  progressTotal: 0,
+                  syncedCount: 0,
+                  totalCount: 0,
+                  lastSyncedAt: null,
+                  lastSummary: null,
+                  lastError: null,
+                });
               case "settings.full":
                 return JSON.stringify({
                   hotkeyTrigger: "fn",
@@ -355,6 +451,17 @@ describe("Homepage All view DOM integration", () => {
                   hotkeyMode: "hold",
                   hotkeyShortcutsLegend: [],
                   aiCommandsEnabled: true,
+                  availableMics: [],
+                  templates: [],
+                  calendarAuthorized: true,
+                  meetingRecordingEnabled: true,
+                  meetingJoinPromptEnabled: true,
+                  meetingAutoStartEnabled: false,
+                  meetingAutoStopEnabled: true,
+                  meetingUseCalendarHints: true,
+                  meetingUseSelectedMicrophone: false,
+                  meetingDefaultTemplateID: "default",
+                  meetingAutoOpenLiveNotes: false,
                 });
               case "mcp.status":
                 return JSON.stringify({ enabled: false, active: false, scriptPath: null, registeredClients: [], configJson: "", codexToml: "", claudeCliCommand: "" });
@@ -370,6 +477,12 @@ describe("Homepage All view DOM integration", () => {
         },
       },
     };
+    if (opts.liveRef) {
+      opts.liveRef.set = (next) => {
+        currentToday = { ...currentToday, live: next };
+        window.__resonantPush?.("meeting.changed", null);
+      };
+    }
     return rpcCalls;
   }
 
@@ -402,7 +515,7 @@ describe("Homepage All view DOM integration", () => {
     vi.useRealTimers();
   });
 
-  it("renders flat hairline rows with meetings split from other items in Today and Yesterday", async () => {
+  it("renders Today's calendar card separately above captured rows and splits meetings from other items", async () => {
     setupMockApp({
       items: [
         makeItem({ id: "t-dict", kind: "dictation", text: "Today dictation", date: localIso(0, 9, 50) }),
@@ -423,41 +536,46 @@ describe("Homepage All view DOM integration", () => {
 
     const dayBlocks = [...host.querySelectorAll<HTMLElement>("[data-day-key]")];
     expect(dayBlocks).toHaveLength(2);
-    expect(dayBlocks[0]?.querySelector(".group-h")?.textContent).toBe("Today");
+    expect(dayBlocks[0]?.querySelector(".group-h")?.textContent).toMatch(/^Today, [A-Z][a-z]+day, [A-Z][a-z]+ \d{1,2}$/);
     expect(dayBlocks[1]?.querySelector(".group-h")?.textContent).toBe("Yesterday");
     expect(host.querySelectorAll("[data-feed-meetings]")).toHaveLength(0);
 
-    // Today renders one flat .rows list with ev-now, ev-later, t-mtg, hairline split, t-dict.
-    const todayChildren = [...(dayBlocks[0]?.querySelectorAll<HTMLElement>(":scope > .rows > *") ?? [])];
-    expect(
-      todayChildren.map((el) =>
-        el.hasAttribute("data-feed-split")
-          ? "split"
-          : (el.getAttribute("data-upcoming-event-id") ?? el.getAttribute("data-item-id")),
-      ),
-    ).toEqual(["ev-now", "ev-later", "t-mtg", "split", "t-dict"]);
+    const calSection = dayBlocks[0]?.querySelector<HTMLElement>("[data-calendar-today]");
+    expect(calSection).not.toBeNull();
+    expect(calSection?.querySelector(".cal-today-ttl")?.textContent).toBe("On your calendar");
+    expect(calSection?.querySelector(".cal-today-n")?.textContent).toBe("2 meetings");
+    const calRows = [...(calSection?.querySelectorAll<HTMLElement>(".cal-today-rows > *") ?? [])];
+    expect(calRows.map((el) => el.getAttribute("data-upcoming-event-id"))).toEqual(["ev-now", "ev-later"]);
 
-    const nowRow = todayChildren[0]!;
+    const nowRow = calRows[0]!;
     expect(nowRow.getAttribute("data-upcoming-tone")).toBe("now");
     expect(nowRow.querySelector(".up-ring.is-next")).not.toBeNull();
     expect(nowRow.querySelector(".row-rest.is-next")?.textContent).toBe("now");
 
-    const laterRow = todayChildren[1]!;
+    const laterRow = calRows[1]!;
     expect(laterRow.getAttribute("data-upcoming-tone")).toBe("later");
     expect(laterRow.querySelector(".up-ring:not(.is-next)")).not.toBeNull();
     expect(laterRow.querySelector(".row-rest")).toBeNull();
 
-    const recMeetingRow = todayChildren[2]!;
+    // Today's captured rows sit below the calendar card: t-mtg, hairline split, t-dict.
+    const todayChildren = [...(dayBlocks[0]?.querySelectorAll<HTMLElement>(":scope > .rows > *") ?? [])];
+    expect(
+      todayChildren.map((el) =>
+        el.hasAttribute("data-feed-split") ? "split" : el.getAttribute("data-item-id"),
+      ),
+    ).toEqual(["t-mtg", "split", "t-dict"]);
+
+    const recMeetingRow = todayChildren[0]!;
     expect(recMeetingRow.querySelector(".sub")).toBeNull();
     expect(recMeetingRow.querySelector(".row-right .n")).toBeNull();
     expect(recMeetingRow.querySelector(".row-right .faces-sm")).toBeNull();
     expect(recMeetingRow.querySelector(".row-acts .row-meta")?.textContent).toBe("30m · 450 words");
 
-    const splitEl = todayChildren[3]!;
+    const splitEl = todayChildren[1]!;
     expect(splitEl.getAttribute("role")).toBe("separator");
     expect(splitEl.classList.contains("feed-split")).toBe(true);
 
-    const dictRow = todayChildren[4]!;
+    const dictRow = todayChildren[2]!;
     expect(dictRow.classList.contains("row-note")).toBe(true);
     expect(dictRow.querySelector(".sub")).toBeNull();
     expect(dictRow.querySelector(".row-acts .row-meta")?.textContent).toBe("Dictation");
@@ -471,7 +589,7 @@ describe("Homepage All view DOM integration", () => {
     ).toEqual(["y-mtg", "split", "y-dict"]);
   });
 
-  it("shows Today upcoming meetings above Yesterday in the morning before any Today recordings", async () => {
+  it("shows Today upcoming meetings above Yesterday in the morning before any Today recordings and omits empty split or rows", async () => {
     setupMockApp({
       items: [
         makeItem({ id: "y-dict", kind: "dictation", text: "Yesterday note", date: localIso(-1, 18, 0) }),
@@ -489,9 +607,10 @@ describe("Homepage All view DOM integration", () => {
 
     const dayBlocks = [...host.querySelectorAll<HTMLElement>("[data-day-key]")];
     expect(dayBlocks).toHaveLength(2);
-    expect(dayBlocks[0]?.querySelector(".group-h")?.textContent).toBe("Today");
+    expect(dayBlocks[0]?.querySelector(".group-h")?.textContent).toMatch(/^Today, [A-Z][a-z]+day, [A-Z][a-z]+ \d{1,2}$/);
+    expect(dayBlocks[0]?.querySelector(":scope > .rows")).toBeNull();
     expect(dayBlocks[0]?.querySelector("[data-feed-split]")).toBeNull();
-    const upcomingRow = dayBlocks[0]?.querySelector<HTMLElement>('[data-upcoming-event-id="ev-morning"]');
+    const upcomingRow = dayBlocks[0]?.querySelector<HTMLElement>('[data-calendar-today] [data-upcoming-event-id="ev-morning"]');
     expect(upcomingRow).not.toBeNull();
     expect(upcomingRow?.getAttribute("data-upcoming-tone")).toBe("soon");
     expect(upcomingRow?.querySelector(".up-ring.is-next")).not.toBeNull();
@@ -499,6 +618,204 @@ describe("Homepage All view DOM integration", () => {
 
     expect(dayBlocks[1]?.querySelector(".group-h")?.textContent).toBe("Yesterday");
     expect(dayBlocks[1]?.querySelector("[data-feed-split]")).not.toBeNull();
+  });
+
+  it("omits stray hairline split when Today has calendar events and dictations but no recorded meetings", async () => {
+    setupMockApp({
+      items: [
+        makeItem({ id: "t-dict", kind: "dictation", text: "Morning note", date: localIso(0, 9, 30) }),
+      ],
+      events: [
+        makeEvent({ id: "ev-morning", title: "Roadmap Kickoff", start: localIso(0, 10, 10), end: localIso(0, 10, 45) }),
+      ],
+    });
+
+    await act(async () => {
+      root.render(createElement(MeetingsProvider, null, createElement(App)));
+    });
+    await flush();
+
+    expect(host.querySelector("[data-calendar-today]")).not.toBeNull();
+    expect(host.querySelector("[data-feed-split]")).toBeNull();
+    expect(host.querySelectorAll('[data-item-id="t-dict"]')).toHaveLength(1);
+  });
+
+  it("right-clicks a Today calendar row to remove it and restores it via Undo", async () => {
+    const rpcCalls = setupMockApp({
+      items: [makeItem({ id: "t-dict", kind: "dictation", text: "Today note", date: localIso(0, 9, 30) })],
+      events: [
+        makeEvent({ id: "ev-rm", title: "Weekly Sync", start: localIso(0, 10, 10), end: localIso(0, 10, 45), url: "https://meet.google.com/abc" }),
+        makeEvent({ id: "ev-keep", title: "Afternoon 1:1", start: localIso(0, 14, 0), end: localIso(0, 14, 30), url: null }),
+      ],
+    });
+
+    await act(async () => {
+      root.render(createElement(MeetingsProvider, null, createElement(App)));
+    });
+    await flush();
+
+    const row = host.querySelector<HTMLElement>('[data-calendar-today] [data-upcoming-event-id="ev-rm"]');
+    expect(row).not.toBeNull();
+    await act(async () => {
+      row?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 120, clientY: 120 }));
+    });
+    await flush();
+
+    const menuItems = [...document.querySelectorAll<HTMLElement>(".menu .mi")];
+    expect(menuItems.map((m) => m.textContent)).toEqual(["Join Meeting", "Record Meeting", "Remove from Today"]);
+
+    const removeItem = menuItems.find((m) => m.textContent?.includes("Remove from Today"));
+    expect(removeItem).toBeTruthy();
+    await act(async () => {
+      removeItem?.click();
+    });
+    await flush();
+
+    expect(rpcCalls.some((c) => c.method === "meetings.setEventHidden" && c.params?.eventId === "ev-rm" && c.params?.hidden === true)).toBe(true);
+    expect(host.querySelector('[data-upcoming-event-id="ev-rm"]')).toBeNull();
+    expect(host.querySelector('[data-calendar-today] .cal-today-n')?.textContent).toBe("1 meeting");
+
+    const notice = host.querySelector<HTMLElement>(".nav-notice");
+    expect(notice?.textContent).toContain("Removed “Weekly Sync” from Today");
+    const undoBtn = notice?.querySelector<HTMLButtonElement>(".nav-notice-btn");
+    expect(undoBtn).not.toBeNull();
+
+    await act(async () => {
+      undoBtn?.click();
+    });
+    await flush();
+
+    expect(rpcCalls.some((c) => c.method === "meetings.setEventHidden" && c.params?.eventId === "ev-rm" && c.params?.hidden === false)).toBe(true);
+    expect(host.querySelector('[data-upcoming-event-id="ev-rm"]')).not.toBeNull();
+    expect(host.querySelector('[data-calendar-today] .cal-today-n')?.textContent).toBe("2 meetings");
+  });
+
+  it("collapses synthesized morning Today group when its last calendar row is removed and restores it on Undo", async () => {
+    setupMockApp({
+      items: [makeItem({ id: "y-dict", kind: "dictation", text: "Yesterday text", date: localIso(-1, 16, 0) })],
+      events: [
+        makeEvent({ id: "ev-only", title: "Morning Standup", start: localIso(0, 10, 15), end: localIso(0, 10, 45) }),
+      ],
+    });
+
+    await act(async () => {
+      root.render(createElement(MeetingsProvider, null, createElement(App)));
+    });
+    await flush();
+
+    expect(host.querySelectorAll("[data-day-key]")).toHaveLength(2);
+    const row = host.querySelector<HTMLElement>('[data-upcoming-event-id="ev-only"]');
+    await act(async () => {
+      row?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 120, clientY: 120 }));
+    });
+    await flush();
+
+    const removeItem = [...document.querySelectorAll<HTMLElement>(".menu .mi")].find((m) =>
+      m.textContent?.includes("Remove from Today"),
+    );
+    await act(async () => {
+      removeItem?.click();
+    });
+    await flush();
+
+    expect(host.querySelectorAll("[data-day-key]")).toHaveLength(1);
+    expect(host.querySelector("[data-calendar-today]")).toBeNull();
+    expect(host.querySelector(".side .nav-notice")).toBeNull();
+    const floatingNotice = host.querySelector(".main-body > .nav-notice.floating");
+    expect(floatingNotice).not.toBeNull();
+    const undoBtn = floatingNotice?.querySelector<HTMLButtonElement>(".nav-notice-btn");
+    expect(undoBtn).not.toBeNull();
+
+    await act(async () => {
+      undoBtn?.click();
+    });
+    await flush();
+
+    expect(host.querySelectorAll("[data-day-key]")).toHaveLength(2);
+    expect(host.querySelector('[data-upcoming-event-id="ev-only"]')).not.toBeNull();
+  });
+
+  it("disables Remove from Today on an actively recording calendar row", async () => {
+    const rpcCalls = setupMockApp({
+      items: [makeItem({ id: "t-dict", kind: "dictation", text: "Today text", date: localIso(0, 9, 30) })],
+      events: [
+        makeEvent({ id: "ev-live", title: "Live Design Call", start: localIso(0, 9, 50), end: localIso(0, 10, 30) }),
+      ],
+      live: {
+        phase: "recording",
+        title: "Live Design Call",
+        appName: "Google Meet",
+        startedAt: localIso(0, 9, 50),
+        eventId: "ev-live",
+        meetingId: "m-live-active",
+      },
+    });
+
+    await act(async () => {
+      root.render(createElement(MeetingsProvider, null, createElement(App)));
+    });
+    await flush();
+
+    const row = host.querySelector<HTMLElement>('[data-upcoming-event-id="ev-live"]');
+    await act(async () => {
+      row?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 120, clientY: 120 }));
+    });
+    await flush();
+
+    const menuItems = [...document.querySelectorAll<HTMLElement>(".menu .mi")];
+    const removeItem = menuItems.find((m) => m.textContent?.includes("Remove from Today"));
+    expect(removeItem).toBeTruthy();
+    expect(removeItem?.getAttribute("aria-disabled")).toBe("true");
+    expect(removeItem?.textContent).toContain("Recording");
+
+    await act(async () => {
+      removeItem?.click();
+    });
+    await flush();
+
+    expect(rpcCalls.some((c) => c.method === "meetings.setEventHidden")).toBe(false);
+    expect(host.querySelector('[data-upcoming-event-id="ev-live"]')).not.toBeNull();
+  });
+
+  it("supports right-clicking a calendar row inside the MeetingController schedule popover to remove it", async () => {
+    const rpcCalls = setupMockApp({
+      items: [makeItem({ id: "t-dict", kind: "dictation", text: "Today text", date: localIso(0, 9, 30) })],
+      events: [
+        makeEvent({ id: "ev-pop", title: "Popover Sync", start: localIso(0, 11, 0), end: localIso(0, 11, 30) }),
+      ],
+    });
+
+    await act(async () => {
+      root.render(createElement(MeetingsProvider, null, createElement(App)));
+    });
+    await flush();
+
+    const mcTrigger = host.querySelector<HTMLButtonElement>(".mc-main");
+    expect(mcTrigger).not.toBeNull();
+    await act(async () => {
+      mcTrigger?.click();
+    });
+    await flush();
+
+    const popRow = document.querySelector<HTMLElement>('.mc-pop .mc-ev[data-ctx="calendar-event"][data-ctx-id="ev-pop"]');
+    expect(popRow).not.toBeNull();
+
+    await act(async () => {
+      popRow?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 160, clientY: 160 }));
+    });
+    await flush();
+
+    const removeItem = [...document.querySelectorAll<HTMLElement>(".menu .mi")].find((m) =>
+      m.textContent?.includes("Remove from Today"),
+    );
+    expect(removeItem).toBeTruthy();
+    await act(async () => {
+      removeItem?.click();
+    });
+    await flush();
+
+    expect(rpcCalls.some((c) => c.method === "meetings.setEventHidden" && c.params?.eventId === "ev-pop" && c.params?.hidden === true)).toBe(true);
+    expect(host.querySelector('[data-upcoming-event-id="ev-pop"]')).toBeNull();
   });
 
   it("sends meetings.join and meetings.record with eventId from upcoming row actions", async () => {
@@ -536,6 +853,341 @@ describe("Homepage All view DOM integration", () => {
 
     expect(rpcCalls.some((c) => c.method === "meetings.join" && c.params?.eventId === "ev-action")).toBe(true);
     expect(rpcCalls.some((c) => c.method === "meetings.record" && c.params?.eventId === "ev-action")).toBe(true);
+  });
+
+  it("refreshes an open calendar context menu in place when meeting.changed transitions the event to recording", async () => {
+    const liveRef = { set: (_next: LiveMeeting | null) => {} };
+    setupMockApp({
+      items: [makeItem({ id: "t-dict", kind: "dictation", text: "Today text", date: localIso(0, 9, 30) })],
+      events: [
+        makeEvent({ id: "ev-watch", title: "Watched Sync", start: localIso(0, 10, 10), end: localIso(0, 10, 45) }),
+      ],
+      liveRef,
+    });
+
+    await act(async () => {
+      root.render(createElement(MeetingsProvider, null, createElement(App)));
+    });
+    await flush();
+
+    const row = host.querySelector<HTMLElement>('[data-upcoming-event-id="ev-watch"]');
+    await act(async () => {
+      row?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 120, clientY: 120 }));
+    });
+    await flush();
+
+    expect([...document.querySelectorAll<HTMLElement>(".menu .mi")].map((m) => m.textContent)).toEqual([
+      "Join Meeting",
+      "Record Meeting",
+      "Remove from Today",
+    ]);
+
+    await act(async () => {
+      liveRef.set({
+        phase: "recording",
+        title: "Watched Sync",
+        appName: "Google Meet",
+        startedAt: localIso(0, 10, 0),
+        eventId: "ev-watch",
+        meetingId: "m-watch-live",
+      });
+    });
+    await flush();
+
+    const refreshed = [...document.querySelectorAll<HTMLElement>(".menu .mi")];
+    expect(refreshed.some((m) => m.textContent?.includes("Open Notes"))).toBe(true);
+    expect(refreshed.some((m) => m.textContent?.includes("Record Meeting"))).toBe(false);
+    const removeItem = refreshed.find((m) => m.textContent?.includes("Remove from Today"));
+    expect(removeItem?.getAttribute("aria-disabled")).toBe("true");
+    expect(removeItem?.textContent).toContain("Recording");
+  });
+
+  it("offers Continue on Windows when recordedMeetingId exists and hides Record during Windows error phase", async () => {
+    document.documentElement.classList.add("platform-win");
+    try {
+      const liveRef = { set: (_next: LiveMeeting | null) => {} };
+      const rpcCalls = setupMockApp({
+        items: [makeItem({ id: "y-dict", kind: "dictation", text: "Yesterday text", date: localIso(-1, 12, 0) })],
+        events: [
+          makeEvent({
+            id: "ev-win-cont",
+            title: "Resumable Sync",
+            start: localIso(0, 11, 0),
+            end: localIso(0, 11, 30),
+            recordedMeetingId: "m-prior-win",
+          }),
+        ],
+        liveRef,
+      });
+
+      await act(async () => {
+        root.render(createElement(MeetingsProvider, null, createElement(App)));
+      });
+      await flush();
+
+      const row = host.querySelector<HTMLElement>('[data-upcoming-event-id="ev-win-cont"]');
+      const continueBtn = row?.querySelector<HTMLButtonElement>('button[aria-label="Continue Resumable Sync"]');
+      expect(continueBtn).not.toBeNull();
+
+      await act(async () => {
+        row?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 120, clientY: 120 }));
+      });
+      await flush();
+
+      const continueItem = [...document.querySelectorAll<HTMLElement>(".menu .mi")].find((m) =>
+        m.textContent?.includes("Continue Recording"),
+      );
+      expect(continueItem).toBeTruthy();
+
+      await act(async () => {
+        continueItem?.click();
+      });
+      await flush();
+      expect(rpcCalls.some((c) => c.method === "meetings.continue" && c.params?.meetingId === "m-prior-win")).toBe(true);
+
+      await act(async () => {
+        liveRef.set({
+          phase: "error",
+          title: "Failed Sync",
+          appName: "Zoom",
+          startedAt: localIso(0, 9, 50),
+          error: "Unsaved recording waiting retry",
+        });
+      });
+      await flush();
+
+      expect(row?.querySelector('button[aria-label="Continue Resumable Sync"]')).toBeNull();
+      expect(row?.querySelector('button[aria-label="Record Resumable Sync"]')).toBeNull();
+    } finally {
+      document.documentElement.classList.remove("platform-win");
+    }
+  });
+
+  it("surfaces rejected meetings.record attempts via floating notice", async () => {
+    setupMockApp({
+      items: [makeItem({ id: "t-dict", kind: "dictation", text: "Today text", date: localIso(0, 9, 30) })],
+      events: [
+        makeEvent({ id: "ev-fail", title: "Blocked Call", start: localIso(0, 11, 0), end: localIso(0, 11, 30) }),
+      ],
+      recordError: "Unsaved meeting audio is waiting retry",
+    });
+
+    await act(async () => {
+      root.render(createElement(MeetingsProvider, null, createElement(App)));
+    });
+    await flush();
+
+    const recBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Record Blocked Call"]');
+    await act(async () => {
+      recBtn?.click();
+    });
+    await flush();
+
+    const notice = host.querySelector(".main-body > .nav-notice.floating");
+    expect(notice?.textContent).toContain("Unsaved meeting audio is waiting retry");
+  });
+
+  it("closes disconnected Home calendar menus and drops expired actions in schedule popover when time advances", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    vi.setSystemTime(NOW_DATE);
+    try {
+      setupMockApp({
+        items: [makeItem({ id: "t-dict", kind: "dictation", text: "Today text", date: localIso(0, 9, 30) })],
+        events: [
+          makeEvent({
+            id: "ev-exp",
+            title: "Short Standup",
+            start: localIso(0, 10, 0),
+            end: localIso(0, 10, 5),
+            url: "https://meet.google.com/exp-1",
+          }),
+          makeEvent({
+            id: "ev-pop-exp",
+            title: "Popover Check",
+            start: localIso(0, 10, 6),
+            end: localIso(0, 10, 10),
+            url: "https://meet.google.com/exp-2",
+          }),
+        ],
+      });
+
+      await act(async () => {
+        root.render(createElement(MeetingsProvider, null, createElement(App)));
+      });
+      await flush();
+
+      const homeRow = host.querySelector<HTMLElement>('[data-upcoming-event-id="ev-exp"]');
+      expect(homeRow).not.toBeNull();
+      await act(async () => {
+        homeRow?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 120, clientY: 120 }));
+      });
+      await flush();
+      expect([...document.querySelectorAll<HTMLElement>(".menu .mi")].map((m) => m.textContent)).toEqual([
+        "Join Meeting",
+        "Record Meeting",
+        "Remove from Today",
+      ]);
+
+      await act(async () => {
+        vi.advanceTimersByTime(6 * 60 * 1000);
+      });
+      await flush();
+
+      expect(host.querySelector('[data-upcoming-event-id="ev-exp"]')).toBeNull();
+      expect(document.querySelectorAll(".menu .mi")).toHaveLength(0);
+
+      const mcTrigger = host.querySelector<HTMLButtonElement>(".mc-main");
+      await act(async () => {
+        mcTrigger?.click();
+      });
+      await flush();
+
+      const popRow = document.querySelector<HTMLElement>('.mc-pop .mc-ev[data-ctx="calendar-event"][data-ctx-id="ev-pop-exp"]');
+      expect(popRow).not.toBeNull();
+      await act(async () => {
+        popRow?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 160, clientY: 160 }));
+      });
+      await flush();
+      expect([...document.querySelectorAll<HTMLElement>(".menu .mi")].map((m) => m.textContent)).toEqual([
+        "Join Meeting",
+        "Record Meeting",
+        "Remove from Today",
+      ]);
+
+      await act(async () => {
+        vi.advanceTimersByTime(5 * 60 * 1000);
+      });
+      await flush();
+
+      expect([...document.querySelectorAll<HTMLElement>(".menu .mi")].map((m) => m.textContent)).toEqual([
+        "Remove from Today",
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("updates Settings Meetings calendar count immediately when an event is removed from the schedule popover", async () => {
+    setupMockApp({
+      items: [],
+      events: [
+        makeEvent({ id: "ev-set-1", title: "Morning Sync", start: localIso(0, 10, 30), end: localIso(0, 11, 0) }),
+        makeEvent({ id: "ev-set-2", title: "Design Crit", start: localIso(0, 11, 30), end: localIso(0, 12, 0) }),
+      ],
+    });
+
+    await act(async () => {
+      root.render(createElement(MeetingsProvider, null, createElement(App)));
+    });
+    await flush();
+
+    const settingsBtn = host.querySelector<HTMLButtonElement>('button[aria-label="Settings"]');
+    expect(settingsBtn).not.toBeNull();
+    await act(async () => {
+      settingsBtn?.click();
+    });
+    await flush();
+
+    const meetingsTab = [...host.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === "Meetings",
+    );
+    expect(meetingsTab).toBeTruthy();
+    await act(async () => {
+      meetingsTab?.click();
+    });
+    await flush();
+
+    const calSection = host.querySelector<HTMLElement>("#sec-calendar");
+    expect(calSection?.textContent).toContain("2 meetings today");
+
+    const mcTrigger = host.querySelector<HTMLButtonElement>(".mc-main");
+    await act(async () => {
+      mcTrigger?.click();
+    });
+    await flush();
+
+    const popRow = document.querySelector<HTMLElement>('.mc-pop .mc-ev[data-ctx="calendar-event"][data-ctx-id="ev-set-1"]');
+    expect(popRow).not.toBeNull();
+    await act(async () => {
+      popRow?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 160, clientY: 160 }));
+    });
+    await flush();
+
+    const removeItem = [...document.querySelectorAll<HTMLElement>(".menu .mi")].find((m) =>
+      m.textContent?.includes("Remove from Today"),
+    );
+    await act(async () => {
+      removeItem?.click();
+    });
+    await flush();
+
+    expect(host.querySelector("#sec-calendar")?.textContent).toContain("1 meeting today");
+  });
+
+  it("keeps MeetingController popover Join and context-menu Join aligned with statusNow while recording", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    const startMs = NOW_DATE.getTime();
+    vi.setSystemTime(startMs);
+    try {
+      setupMockApp({
+        items: [],
+        events: [
+          makeEvent({
+            id: "ev-rec-sync",
+            title: "Overlapping Call",
+            start: new Date(startMs - 5 * 60 * 1000).toISOString(),
+            end: new Date(startMs + 5_000).toISOString(),
+            url: "https://meet.google.com/rec-sync",
+          }),
+        ],
+        live: {
+          phase: "recording",
+          title: "Current Recording",
+          appName: "Zoom",
+          startedAt: new Date(startMs - 30_000).toISOString(),
+        },
+      });
+
+      await act(async () => {
+        root.render(createElement(MeetingsProvider, null, createElement(App)));
+      });
+      await flush();
+
+      const controlsTrigger = host.querySelector<HTMLButtonElement>('button[aria-label="Live meeting controls"]');
+      expect(controlsTrigger).not.toBeNull();
+      await act(async () => {
+        controlsTrigger?.click();
+      });
+      await flush();
+
+      const popRow = document.querySelector<HTMLElement>('.mc-pop .mc-ev[data-ctx="calendar-event"][data-ctx-id="ev-rec-sync"]');
+      expect(popRow).not.toBeNull();
+      expect([...(popRow?.querySelectorAll("button") ?? [])].some((b) => b.textContent?.trim() === "Join")).toBe(true);
+
+      await act(async () => {
+        popRow?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 160, clientY: 160 }));
+      });
+      await flush();
+      expect([...document.querySelectorAll<HTMLElement>(".menu .mi")].some((m) => m.textContent?.includes("Join Meeting"))).toBe(true);
+
+      // Past event end by 5s, before the 30s statusNow tick: popover row and menu stay aligned.
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+      });
+      await flush();
+      expect([...(popRow?.querySelectorAll("button") ?? [])].some((b) => b.textContent?.trim() === "Join")).toBe(true);
+      expect([...document.querySelectorAll<HTMLElement>(".menu .mi")].some((m) => m.textContent?.includes("Join Meeting"))).toBe(true);
+
+      // On the 30s statusNow tick, both popover row and menu drop Join together.
+      await act(async () => {
+        vi.advanceTimersByTime(20_000);
+      });
+      await flush();
+      expect([...(popRow?.querySelectorAll("button") ?? [])].some((b) => b.textContent?.trim() === "Join")).toBe(false);
+      expect([...document.querySelectorAll<HTMLElement>(".menu .mi")].some((m) => m.textContent?.includes("Join Meeting"))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("hides upcoming rows and disables hairline meeting splits on Meetings tab and during search", async () => {
@@ -719,5 +1371,12 @@ describe("Homepage All view DOM integration", () => {
     });
     await flush();
     expect(host.querySelector(".pmc")).toBeNull();
+  });
+});
+
+describe("Today feed date", () => {
+  it("formats the full weekday and month in English regardless of locale", () => {
+    expect(formatTodayFeedDate(new Date(2026, 11, 14).getTime())).toBe("Monday, December 14");
+    expect(formatTodayFeedDate(new Date(2027, 0, 1).getTime())).toBe("Friday, January 1");
   });
 });

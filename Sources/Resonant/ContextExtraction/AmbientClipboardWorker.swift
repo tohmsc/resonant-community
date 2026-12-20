@@ -7,10 +7,17 @@ import ObjCExceptionCatcher
 /// entry point runs before AppDelegate, analytics, or any persistence starts.
 struct AmbientClipboardWorker: Sendable {
     static let argument = "--ambient-clipboard-poll"
+    static let daemonArgument = "--ambient-clipboard-daemon"
 
     var executableURL: URL? = Bundle.main.executableURL
     var pasteboardName: String?
     var timeout: TimeInterval = 2
+
+    var supportsDaemonMode: Bool {
+        guard let executableURL else { return false }
+        if executableURL == Bundle.main.executableURL { return true }
+        return executableURL.lastPathComponent == "Resonant"
+    }
 
     /// Called only on AmbientClipboardReader's utility queue.
     func poll(since lastChangeCount: Int?) -> AmbientClipboardReader.Outcome? {
@@ -53,6 +60,10 @@ struct AmbientClipboardWorker: Sendable {
         else {
             return .unavailable
         }
+        return Self.decodePollResult(from: data)
+    }
+
+    static func decodePollResult(from data: Data) -> AmbientClipboardReader.PollResult {
         let decoded: AmbientClipboardReader.Outcome?
         do {
             decoded = try JSONDecoder().decode(AmbientClipboardReader.Outcome?.self, from: data)
@@ -72,17 +83,62 @@ struct AmbientClipboardWorker: Sendable {
     /// Invoked synchronously on the worker's main thread, never in the GUI.
     @MainActor
     static func run(arguments: [String]) -> Int32 {
-        guard (1...2).contains(arguments.count) else { return 2 }
-        let lastChangeCount: Int?
-        if arguments[0] == "baseline" {
-            lastChangeCount = nil
-        } else if let count = Int(arguments[0]) {
-            lastChangeCount = count
-        } else {
+        guard (1...2).contains(arguments.count),
+              let lastChangeCount = parseLastChangeCount(arguments[0]) else {
             return 2
         }
         let name = arguments.count == 2 ? arguments[1] : nil
-        let pasteboard = AmbientClipboardReader.Pasteboard(
+        let pasteboard = makePasteboard(named: name)
+        let outcome = AmbientClipboardReader.poll(pasteboard, since: lastChangeCount.value)
+        do {
+            try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(outcome))
+            return 0
+        } catch {
+            return 1
+        }
+    }
+
+    /// Long-lived worker loop reading one `baseline` or integer `changeCount`
+    /// request per line on stdin and emitting one JSON outcome line on stdout.
+    @MainActor
+    static func runDaemon(arguments: [String]) -> Int32 {
+        guard arguments.count <= 1 else { return 2 }
+        let name = arguments.first
+        let pasteboard = makePasteboard(named: name)
+        let encoder = JSONEncoder()
+        while let rawLine = readLine(strippingNewline: true) {
+            let keepGoing = autoreleasepool { () -> Bool in
+                let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return true }
+                guard let parsed = parseLastChangeCount(trimmed) else { return false }
+                let outcome = AmbientClipboardReader.poll(pasteboard, since: parsed.value)
+                guard let encoded = try? encoder.encode(outcome) else { return false }
+                var line = encoded
+                line.append(0x0A)
+                do {
+                    try FileHandle.standardOutput.write(contentsOf: line)
+                    return true
+                } catch {
+                    return false
+                }
+            }
+            if !keepGoing { break }
+        }
+        return 0
+    }
+
+    private static func parseLastChangeCount(_ token: String) -> (value: Int?, valid: Bool)? {
+        if token == "baseline" {
+            return (nil, true)
+        }
+        if let count = Int(token) {
+            return (count, true)
+        }
+        return nil
+    }
+
+    private static func makePasteboard(named name: String?) -> AmbientClipboardReader.Pasteboard {
+        AmbientClipboardReader.Pasteboard(
             changeCount: { Self.pasteboard(named: name).changeCount },
             readString: { previous in
                 var count = previous
@@ -91,13 +147,6 @@ struct AmbientClipboardWorker: Sendable {
                 return (text, count, exception != nil)
             }
         )
-        let outcome = AmbientClipboardReader.poll(pasteboard, since: lastChangeCount)
-        do {
-            try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(outcome))
-            return 0
-        } catch {
-            return 1
-        }
     }
 
     private static func pasteboard(named name: String?) -> NSPasteboard {

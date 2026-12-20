@@ -1,4 +1,4 @@
-import type { FullSettings } from "./bridge";
+import type { FullSettings, WritingStyleRule } from "./bridge";
 
 // One visible control, several stored settings. Each merged control reads the
 // stored keys into one choice, or "custom" when they match no option (so a
@@ -8,6 +8,12 @@ import type { FullSettings } from "./bridge";
 
 export type Custom = "custom";
 type Patch = Record<string, boolean | string>;
+export type WritingStylePatch = {
+  polishLevelChat: WritingStyle;
+  polishLevelEmail: WritingStyle;
+  polishLevelOther: WritingStyle;
+  writingStyleRules?: WritingStyleRule[];
+};
 
 // ── Meetings › Start ───────────────────────────────────────────────────────
 
@@ -118,15 +124,28 @@ export const WRITING_STYLE_OPTIONS: readonly { id: WritingStyle; label: string }
   { id: "polished", label: "Polish" },
 ];
 
-type PolishKeys = Pick<FullSettings, "polishLevelChat" | "polishLevelEmail" | "polishLevelOther">;
+type PolishKeys = Pick<FullSettings, "polishLevelChat" | "polishLevelEmail" | "polishLevelOther" | "writingStyleRules">;
 
-/** Messages, email and everything else share one style; different ones read as Custom. */
+const hasConflictingAppPolish = (rules: WritingStyleRule[] | undefined, target: string): boolean =>
+  (rules ?? []).some((r) => r.enabled && r.scope === "app" && Boolean(r.polishLevel) && r.polishLevel !== target);
+
+/** Messages, email and everything else (plus enabled app overrides) share one style; differences read as Custom. */
 export function writingStyleState(s: PolishKeys | null | undefined): WritingStyle | Custom | null {
   if (!s) return null;
   const vals = [s.polishLevelChat, s.polishLevelEmail, s.polishLevelOther];
   const first = vals[0];
-  if (first && vals.every((v) => v === first) && WRITING_STYLE_OPTIONS.some((o) => o.id === first)) return first as WritingStyle;
-  return "custom";
+  if (!first || !vals.every((v) => v === first) || !WRITING_STYLE_OPTIONS.some((o) => o.id === first)) {
+    return "custom";
+  }
+  return hasConflictingAppPolish(s.writingStyleRules, first) ? "custom" : (first as WritingStyle);
 }
 
-export const writingStylePatch = (v: WritingStyle): Patch => ({ polishLevelChat: v, polishLevelEmail: v, polishLevelOther: v });
+export function writingStylePatch(v: WritingStyle, rules?: WritingStyleRule[]): WritingStylePatch {
+  const base: WritingStylePatch = { polishLevelChat: v, polishLevelEmail: v, polishLevelOther: v };
+  if (rules?.some((r) => r.enabled && r.scope === "app" && Boolean(r.polishLevel))) {
+    base.writingStyleRules = rules.map((r) =>
+      r.enabled && r.scope === "app" && r.polishLevel ? { ...r, polishLevel: null } : r,
+    );
+  }
+  return base;
+}

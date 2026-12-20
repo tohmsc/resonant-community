@@ -1,6 +1,6 @@
 [package]
 name = "resonant"
-version = "0.1.113"
+version = "0.1.115"
 edition = "2024"
 description = "Resonant for Windows — Private local dictation, meetings, and voice workspace"
 
@@ -19,6 +19,7 @@ futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
 hound = "3.5"
+icu_normalizer = "2.4"
 image = { version = "0.25", features = ["png", "ico"] }
 muda = { version = "0.22", default-features = false, features = ["common-controls-v6"] }
 parakeet-rs = { version = "0.4.4", features = ["directml", "sortformer", "cohere"] }
@@ -66,6 +67,7 @@ features = [
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_LibraryLoader",
   "Win32_System_Memory",
+  "Win32_System_Ole",
   "Win32_System_ProcessStatus",
   "Win32_System_RemoteDesktop",
   "Win32_System_SystemInformation",

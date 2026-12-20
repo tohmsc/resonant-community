@@ -113,6 +113,12 @@ final class MicSwitcherCardModel {
     var isExpanded = false
     /// Picked during this recording; it takes over from the next one.
     var pendingName: String?
+    /// The room is too loud: said on a label above the card...
+    var isNoisy = false
+    /// ...with its space reserved for the open interactive session so rows never shift...
+    var reservesNoiseSpace = false
+    /// ...and, when the notice comes out by itself, on that label alone.
+    var isNoticeOnly = false
 }
 
 struct MicSwitcherCardView: View {
@@ -124,15 +130,32 @@ struct MicSwitcherCardView: View {
 
     var body: some View {
         VStack(spacing: 4) {
-            if let tooltip = model.info.flatMap(MicSwitcherPolicy.fallbackTooltip(for:)) {
-                MicSwitcherTooltip(text: tooltip)
-                    .accessibilityHidden(true) // read as part of the card's label
-                    // At the notch it sits where the header was; clicking it
-                    // opens the picker like the name does.
-                    .contentShape(Rectangle())
-                    .onTapGesture(perform: onToggle)
+            if model.isNoticeOnly {
+                if model.isNoisy {
+                    RecordingNoiseLabel()
+                        .contentShape(Rectangle())
+                        .onTapGesture(perform: onToggle)
+                }
+            } else {
+                if model.reservesNoiseSpace {
+                    RecordingNoiseLabel()
+                        .opacity(model.isNoisy ? 1 : 0)
+                        .contentShape(Rectangle())
+                        .onTapGesture(perform: onToggle)
+                        .allowsHitTesting(model.isNoisy)
+                        .accessibilityHidden(!model.isNoisy)
+                        .animation(.easeOut(duration: 0.16), value: model.isNoisy)
+                }
+                if let tooltip = model.info.flatMap(MicSwitcherPolicy.fallbackTooltip(for:)) {
+                    MicSwitcherTooltip(text: tooltip)
+                        .accessibilityHidden(true) // read as part of the card's label
+                        // At the notch it sits where the header was; clicking it
+                        // opens the picker like the name does.
+                        .contentShape(Rectangle())
+                        .onTapGesture(perform: onToggle)
+                }
+                card
             }
-            card
         }
         .overlay {
             // The tooltip counts as part of the card, so the pointer can rest
@@ -161,13 +184,15 @@ struct MicSwitcherCardView: View {
         HStack(spacing: 6) {
             // Glyph and name open the picker too, not just the chevron.
             HStack(spacing: 7) {
-                Image(systemName: "mic.fill")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(
-                        MicSwitcherPolicy.glyphIsWarning(info)
-                            ? AnyShapeStyle(Color.orange)
-                            : AnyShapeStyle(Color.white.opacity(0.62))
-                    )
+                RecordingNoiseGlyph(
+                    symbolName: "mic.fill",
+                    ink: MicSwitcherPolicy.glyphIsWarning(info)
+                        ? Color.orange
+                        : Color.white.opacity(0.62),
+                    tint: .orange,
+                    isNoisy: model.isNoisy && !MicSwitcherPolicy.glyphIsWarning(info)
+                )
+                .font(.system(size: 10, weight: .semibold))
                 VStack(alignment: .leading, spacing: 1) {
                     Text(MicSwitcherPolicy.displayName(for: info))
                         .font(.system(size: 11.5, weight: .semibold))
@@ -346,15 +371,31 @@ final class MicSwitcherPopoverController {
     /// Where the chosen indicator is, for opening the picker without a
     /// hover (VoiceOver), when the chip has no remembered screen rect.
     @ObservationIgnored var fallbackAnchorProvider: (@MainActor () -> (rect: CGRect, edge: FloatingTooltipEdge)?)?
+    /// Where the indicator places a standalone noise notice (already adjusted
+    /// for expanded notch height). Distinct from `fallbackAnchorProvider`,
+    /// which uses the closed notch rect for VoiceOver's mic picker.
+    @ObservationIgnored var noiseAnchorProvider: (@MainActor () -> (rect: CGRect, edge: FloatingTooltipEdge)?)?
+
+    /// The pointer came onto the card (or the noise notice), or left it.
+    @ObservationIgnored var onCardHoverChanged: (@MainActor (Bool) -> Void)?
 
     @ObservationIgnored private let model = MicSwitcherCardModel()
     @ObservationIgnored private var panel: NonActivatingPillPanel?
     @ObservationIgnored private var hostingView: FirstMouseHostingView<MicSwitcherCardView>?
     @ObservationIgnored private var owner: UUID?
-    @ObservationIgnored private var anchorScreenRect: CGRect = .zero
+    @ObservationIgnored private(set) var anchorScreenRect: CGRect = .zero
     @ObservationIgnored private var edge: FloatingTooltipEdge = .above
     @ObservationIgnored private var isAnchorHovered = false
     @ObservationIgnored private var isCardHovered = false
+    private struct DeferredNoiseNotice {
+        let info: RecordingMicrophoneInfo?
+        let anchor: (rect: CGRect, edge: FloatingTooltipEdge)
+    }
+
+    @ObservationIgnored private var latestNoiseActive = false
+    @ObservationIgnored private var deferredNoiseNotice: DeferredNoiseNotice?
+    @ObservationIgnored private var isIndicatorDragging = false
+    @ObservationIgnored private var isNoticeOriginated = false
     @ObservationIgnored private var hideTask: Task<Void, Never>?
     @ObservationIgnored private var outsideClickMonitor: Any?
     @ObservationIgnored private var localClickMonitor: Any?
@@ -380,10 +421,11 @@ final class MicSwitcherPopoverController {
             self.owner = owner
             model.isExpanded = false
             model.pendingName = nil
+            isNoticeOriginated = false
         }
         isAnchorHovered = true
         // Indicators re-sync on every level tick; only re-place on a change.
-        let unchanged = isPresented
+        let unchanged = isPresented && !model.isNoticeOnly
             && self.anchorScreenRect == anchorScreenRect
             && self.edge == edge
             && model.info == info
@@ -391,7 +433,117 @@ final class MicSwitcherPopoverController {
         self.anchorScreenRect = anchorScreenRect
         self.edge = edge
         model.info = info
+        if !isPresented || model.isNoticeOnly {
+            model.isNoisy = latestNoiseActive
+            model.reservesNoiseSpace = latestNoiseActive
+        }
+        model.isNoticeOnly = false
+        isNoticeOriginated = false
         present()
+    }
+
+    /// The room got too loud, or it passed. `anchor` is where to say so when
+    /// no card is out yet; without one it only goes on the next card.
+    func syncNoiseNotice(
+        _ phase: RecordingNoiseWarning.Phase,
+        info: RecordingMicrophoneInfo?,
+        anchor: (rect: CGRect, edge: FloatingTooltipEdge)?
+    ) {
+        latestNoiseActive = phase != .clear
+        if phase == .announcing, !isPresented, !isIndicatorDragging, let anchor, !anchor.rect.isEmpty {
+            deferredNoiseNotice = nil
+            dismiss() // forgets the last owner
+            anchorScreenRect = anchor.rect
+            edge = anchor.edge
+            model.info = info
+            model.isNoisy = true
+            model.reservesNoiseSpace = false
+            model.isNoticeOnly = true
+            isNoticeOriginated = true
+            present()
+        } else if isPresented, model.isNoticeOnly {
+            deferredNoiseNotice = nil
+            model.isNoisy = latestNoiseActive
+            // Heard: gone at once. Time up: it fades.
+            if phase == .clear {
+                dismiss()
+            } else if phase == .ambient {
+                fadeNotice()
+            }
+        } else if isPresented {
+            model.isNoisy = latestNoiseActive
+            if phase == .announcing, !model.reservesNoiseSpace, !isIndicatorDragging, let anchor, !anchor.rect.isEmpty {
+                deferredNoiseNotice = DeferredNoiseNotice(info: info, anchor: anchor)
+                onCardHoverChanged?(true)
+            } else if phase != .announcing, deferredNoiseNotice != nil {
+                deferredNoiseNotice = nil
+                if !isCardHovered { onCardHoverChanged?(false) }
+            }
+        } else {
+            deferredNoiseNotice = nil
+            model.isNoisy = latestNoiseActive
+            model.reservesNoiseSpace = false
+        }
+    }
+
+    /// The indicator is moving away from under the notice.
+    func dismissNotice() {
+        if deferredNoiseNotice != nil {
+            deferredNoiseNotice = nil
+            if !isCardHovered { onCardHoverChanged?(false) }
+        }
+        if model.isNoticeOnly || isNoticeOriginated { dismiss() }
+    }
+
+    /// Suppresses standalone noise notices while the indicator is being dragged.
+    func setIndicatorDragging(_ dragging: Bool) {
+        isIndicatorDragging = dragging
+        if dragging {
+            dismissNotice()
+        }
+    }
+
+    /// True when a standalone noise notice (or a picker opened from it) is
+    /// visible, or one is deferred behind an open quiet mic card.
+    var hasNoiseNotice: Bool {
+        (isPresented && (model.isNoticeOnly || isNoticeOriginated)) || deferredNoiseNotice != nil
+    }
+
+    /// Keeps a standalone or deferred notice aligned with the active indicator
+    /// surface: dismisses it when the surface leaves `.card`, or re-anchors an
+    /// active standalone notice (or picker opened from it) when the indicator
+    /// moves or swaps card styles.
+    func syncNoiseSurface(anchor: (rect: CGRect, edge: FloatingTooltipEdge)?) {
+        guard let anchor, !anchor.rect.isEmpty else {
+            dismissNotice()
+            return
+        }
+        guard isPresented, model.isNoticeOnly || isNoticeOriginated, !isIndicatorDragging else { return }
+        guard anchorScreenRect != anchor.rect || edge != anchor.edge else { return }
+        anchorScreenRect = anchor.rect
+        edge = anchor.edge
+        layout()
+    }
+
+    private func fadeNotice() {
+        guard let panel, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            dismiss()
+            return
+        }
+        isPresented = false
+        isNoticeOriginated = false
+        let wasHovered = isCardHovered
+        isCardHovered = false
+        if wasHovered { onCardHoverChanged?(false) }
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.16
+            panel.animator().alphaValue = 0
+        }, completionHandler: { [weak self, weak panel] in
+            Task { @MainActor [weak self, weak panel] in
+                guard let self, !self.isPresented else { return }
+                panel?.orderOut(nil)
+            }
+        })
     }
 
     /// Opens the picker directly, without a pointer (VoiceOver's "Change
@@ -414,6 +566,7 @@ final class MicSwitcherPopoverController {
         if self.owner != owner {
             self.owner = owner
             model.pendingName = nil
+            isNoticeOriginated = false
         }
         // Not a hover: the card closes normally once the picker is done.
         isAnchorHovered = false
@@ -421,6 +574,12 @@ final class MicSwitcherPopoverController {
         self.edge = anchor.edge
         model.info = info
         model.isExpanded = false
+        if !isPresented || model.isNoticeOnly {
+            model.isNoisy = latestNoiseActive
+            model.reservesNoiseSpace = latestNoiseActive
+        }
+        model.isNoticeOnly = false
+        isNoticeOriginated = false
         present()
         toggleExpanded()
     }
@@ -472,15 +631,44 @@ final class MicSwitcherPopoverController {
         if let owner, self.owner != owner { return }
         hideTask?.cancel()
         hideTask = nil
+        let wasInteractiveQuietCard = isPresented && !model.isNoticeOnly && !model.reservesNoiseSpace
+        let pending = (owner == nil && wasInteractiveQuietCard) ? deferredNoiseNotice : nil
+        let hadDeferred = deferredNoiseNotice != nil
+        deferredNoiseNotice = nil
+        let wasHovered = isCardHovered
         isAnchorHovered = false
         isCardHovered = false
+        if wasHovered || hadDeferred { onCardHoverChanged?(false) }
         self.owner = nil
         model.isExpanded = false
+        model.isNoticeOnly = false
+        isNoticeOriginated = false
+        model.reservesNoiseSpace = false
+        model.isNoisy = latestNoiseActive
         model.pendingName = nil
         removeMonitors()
-        guard isPresented else { return }
-        isPresented = false
-        panel?.orderOut(nil)
+        if isPresented {
+            isPresented = false
+            panel?.orderOut(nil)
+        }
+        if let pending, latestNoiseActive, !isIndicatorDragging {
+            let resolvedAnchor: (rect: CGRect, edge: FloatingTooltipEdge)?
+            if let provider = noiseAnchorProvider {
+                resolvedAnchor = provider()
+            } else {
+                resolvedAnchor = pending.anchor
+            }
+            if let resolvedAnchor, !resolvedAnchor.rect.isEmpty {
+                anchorScreenRect = resolvedAnchor.rect
+                edge = resolvedAnchor.edge
+                model.info = pending.info
+                model.isNoisy = true
+                model.reservesNoiseSpace = false
+                model.isNoticeOnly = true
+                isNoticeOriginated = true
+                present()
+            }
+        }
     }
 
     // MARK: Private
@@ -490,6 +678,11 @@ final class MicSwitcherPopoverController {
         layout()
         if !isPresented {
             isPresented = true
+            // Through the animator, so a notice's fade still running stops.
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                panel.animator().alphaValue = 1
+            }
             panel.alphaValue = 1
             IndicatorOverlayWindowSupport.presentFloatingPanel(
                 panel,
@@ -498,7 +691,12 @@ final class MicSwitcherPopoverController {
         }
     }
 
-    private func toggleExpanded() {
+    func toggleExpanded() {
+        guard isPresented, model.info != nil else { return }
+        if model.isNoticeOnly {
+            model.reservesNoiseSpace = model.isNoisy
+        }
+        model.isNoticeOnly = false
         model.isExpanded.toggle()
         if model.isExpanded {
             model.options = optionsProvider?() ?? []
@@ -530,6 +728,7 @@ final class MicSwitcherPopoverController {
 
     private func handleCardHover(_ hovering: Bool) {
         isCardHovered = hovering
+        onCardHoverChanged?(hovering || deferredNoiseNotice != nil)
         if hovering {
             hideTask?.cancel()
             hideTask = nil
@@ -539,7 +738,8 @@ final class MicSwitcherPopoverController {
     }
 
     private func scheduleHideIfIdle() {
-        guard isPresented, !model.isExpanded else { return }
+        // The notice leaves on its own clock (`RecordingNoiseWarning`).
+        guard isPresented, !model.isExpanded, !model.isNoticeOnly else { return }
         hideTask?.cancel()
         hideTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: Self.exitGrace)

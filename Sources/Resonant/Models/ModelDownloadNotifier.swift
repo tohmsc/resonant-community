@@ -58,6 +58,7 @@ enum DictationModelDownloadGuidance {
     private static let genericNewModelSubject = "Your new model"
     private static let genericModelSubject = "Speech model"
     private static let stillDownloadingMarker = " is still downloading"
+    private static let notDownloadedStartingMarker = " isn't downloaded yet — starting download now"
     private static let finishingSetupMarker = " is finishing setup"
     private static let downloadFailedMarker = " failed to download"
     private static let setupFailedMarker = " couldn't finish setup"
@@ -80,18 +81,28 @@ enum DictationModelDownloadGuidance {
         return cleaned.isEmpty ? nil : cleaned
     }
 
+    private static func formattedSubject(modelName: String?, recentlyChosen: Bool) -> String {
+        if let cleanedName = cleanModelName(modelName) {
+            return recentlyChosen ? "\(newModelPrefix)\(cleanedName)" : cleanedName
+        }
+        return recentlyChosen ? genericNewModelSubject : genericModelSubject
+    }
+
+    static func startingDownloadMessage(modelName: String?, recentlyChosen: Bool) -> String {
+        let subject = formattedSubject(modelName: modelName, recentlyChosen: recentlyChosen)
+        return "\(subject)\(notDownloadedStartingMarker). You can't dictate until it finishes, and we'll notify you when it's done."
+    }
+
+    static func isStartingDownload(_ message: String) -> Bool {
+        message.contains(notDownloadedStartingMarker)
+    }
+
     static func downloadingMessage(
         modelName: String?,
         progress: Double?,
         recentlyChosen: Bool
     ) -> String {
-        let cleanedName = cleanModelName(modelName)
-        let subject: String
-        if let cleanedName {
-            subject = recentlyChosen ? "\(newModelPrefix)\(cleanedName)" : cleanedName
-        } else {
-            subject = recentlyChosen ? genericNewModelSubject : genericModelSubject
-        }
+        let subject = formattedSubject(modelName: modelName, recentlyChosen: recentlyChosen)
 
         let percentText: String
         if let progress, progress.isFinite {
@@ -244,7 +255,7 @@ enum DictationModelDownloadGuidance {
     /// True when the message describes a wait-for-download/load state that
     /// should be cleared from the menu bar if preparation is cancelled.
     static func isWaitingMessage(_ message: String) -> Bool {
-        parseDownloading(message) != nil || parseLoading(message) != nil
+        parseDownloading(message) != nil || parseLoading(message) != nil || isStartingDownload(message)
     }
 }
 

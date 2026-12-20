@@ -76,4 +76,89 @@ final class SurfaceClassifierTests: XCTestCase {
         )
         XCTAssertEqual(teams.kind, .chat)
     }
+
+    func testDomainBoundaryClassificationPreventsDropboxAndLookalikeMatches() {
+        let nonSocialCases: [(String, String)] = [
+            ("https://www.dropbox.com/home", "Home - Dropbox"),
+            ("https://box.com/files", "All Files - Box"),
+            ("https://www.netflix.com/browse", "Home - Netflix"),
+            ("https://www.slackware.org/", "Slackware Linux"),
+            ("https://example.org/music", "Discordant notes"),
+            ("https://x.com.evil.example/post", "Feed"),
+            ("https://mythreads.net/post", "Notes"),
+        ]
+        for (url, title) in nonSocialCases {
+            let surface = SurfaceClassifier.classify(
+                appName: "Google Chrome",
+                bundleId: "com.google.Chrome",
+                windowTitle: title,
+                browserURL: url
+            )
+            XCTAssertEqual(surface.kind, .browser, "Unexpected surface kind for \(url)")
+        }
+
+        let xHome = SurfaceClassifier.classify(
+            appName: "Google Chrome",
+            bundleId: "com.google.Chrome",
+            windowTitle: "Home / X",
+            browserURL: "https://x.com/home"
+        )
+        XCTAssertEqual(xHome.kind, .social)
+        XCTAssertEqual(xHome.siteName, "X")
+
+        let xSubdomain = SurfaceClassifier.classify(
+            appName: "Google Chrome",
+            bundleId: "com.google.Chrome",
+            windowTitle: "Post",
+            browserURL: "https://mobile.x.com/post/1"
+        )
+        XCTAssertEqual(xSubdomain.kind, .social)
+
+        let slackSubdomain = SurfaceClassifier.classify(
+            appName: "Google Chrome",
+            bundleId: "com.google.Chrome",
+            windowTitle: "General",
+            browserURL: "https://myteam.slack.com/messages"
+        )
+        XCTAssertEqual(slackSubdomain.kind, .chat)
+        XCTAssertEqual(slackSubdomain.siteName, "Slack")
+
+        let lookalikeSite = SurfaceClassifier.classify(
+            appName: "Google Chrome",
+            bundleId: "com.google.Chrome",
+            windowTitle: "Page",
+            browserURL: "https://mail.google.com.evil.example/inbox"
+        )
+        XCTAssertNotEqual(lookalikeSite.siteName, "Gmail")
+
+        for (url, title) in [
+            ("https://keep.google.com/", "Google Keep"),
+            ("https://calendar.google.com/calendar/u/0/r", "Google Calendar"),
+            ("https://gemini.google.com/app", "Gemini"),
+        ] {
+            let googleApp = SurfaceClassifier.classify(
+                appName: "Google Chrome",
+                bundleId: "com.google.Chrome",
+                windowTitle: title,
+                browserURL: url
+            )
+            XCTAssertEqual(googleApp.kind, .browser, "Expected .browser for \(url)")
+        }
+
+        let googleSearch = SurfaceClassifier.classify(
+            appName: "Google Chrome",
+            bundleId: "com.google.Chrome",
+            windowTitle: "test - Google Search",
+            browserURL: "https://www.google.com/search?q=test"
+        )
+        XCTAssertEqual(googleSearch.kind, .search)
+
+        let ddgSearch = SurfaceClassifier.classify(
+            appName: "Google Chrome",
+            bundleId: "com.google.Chrome",
+            windowTitle: "test at DuckDuckGo",
+            browserURL: "https://duckduckgo.com/?q=test"
+        )
+        XCTAssertEqual(ddgSearch.kind, .search)
+    }
 }

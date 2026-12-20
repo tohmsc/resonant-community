@@ -19,10 +19,13 @@ final class MemorySQLiteDatabase: @unchecked Sendable {
     }
 
     private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    private static let maxCachedStatements = 64
 
     let databaseURL: URL
     let mode: OpenMode
     private var db: OpaquePointer?
+    private let statementCacheLock = NSLock()
+    private var statementCache: [String: OpaquePointer] = [:]
 
     init(
         url: URL,
@@ -63,6 +66,10 @@ final class MemorySQLiteDatabase: @unchecked Sendable {
                 try execute("PRAGMA foreign_keys = ON;")
                 try execute("PRAGMA journal_mode = WAL;")
                 try execute("PRAGMA synchronous = NORMAL;")
+                try execute("PRAGMA temp_store = MEMORY;")
+                try execute("PRAGMA cache_size = -16384;")
+                try execute("PRAGMA mmap_size = 134217728;")
+                try execute("PRAGMA journal_size_limit = 67108864;")
                 try validateExistingSchemaVersion()
                 try ensureSchemaAndVerifyFTS5(onMigrationInTransaction: onSchemaMigrationInTransaction)
                 if let paths {
@@ -92,6 +99,9 @@ final class MemorySQLiteDatabase: @unchecked Sendable {
             do {
                 try execute("PRAGMA busy_timeout = 5000;")
                 try execute("PRAGMA query_only = ON;")
+                try execute("PRAGMA temp_store = MEMORY;")
+                try execute("PRAGMA cache_size = -16384;")
+                try execute("PRAGMA mmap_size = 134217728;")
                 try validateExistingSchemaVersion()
             } catch {
                 close()
@@ -105,6 +115,15 @@ final class MemorySQLiteDatabase: @unchecked Sendable {
     }
 
     func close() {
+        statementCacheLock.lock()
+        let cachedStatements = Array(statementCache.values)
+        statementCache.removeAll()
+        statementCacheLock.unlock()
+
+        for stmt in cachedStatements {
+            sqlite3_finalize(stmt)
+        }
+
         guard let handle = db else { return }
         sqlite3_close_v2(handle)
         db = nil
@@ -126,8 +145,8 @@ final class MemorySQLiteDatabase: @unchecked Sendable {
     }
 
     func execute(_ sql: String, bindings: [BindValue]) throws {
-        let stmt = try prepare(sql)
-        defer { sqlite3_finalize(stmt) }
+        let stmt = try checkoutStatement(sql)
+        defer { returnStatement(stmt, for: sql) }
         try bind(bindings, to: stmt)
         let rc = sqlite3_step(stmt)
         if rc != SQLITE_DONE && rc != SQLITE_ROW {
@@ -140,8 +159,8 @@ final class MemorySQLiteDatabase: @unchecked Sendable {
         bindings: [BindValue] = [],
         mapRow: (OpaquePointer) throws -> T
     ) throws -> [T] {
-        let stmt = try prepare(sql)
-        defer { sqlite3_finalize(stmt) }
+        let stmt = try checkoutStatement(sql)
+        defer { returnStatement(stmt, for: sql) }
         try bind(bindings, to: stmt)
 
         var rows: [T] = []
@@ -510,28 +529,37 @@ final class MemorySQLiteDatabase: @unchecked Sendable {
                 throw error
             }
 
-            // Verify FTS5 virtual table works on this SQLite build.
-            try verifyFTS5Integrity()
-
             let existingSchemaVersion = try readMetaValue(forKey: "schema_version").flatMap(Int.init)
             let isUpgradingSchema = existingSchemaVersion != nil && existingSchemaVersion! < MemorySchemaConstants.schemaVersion
+
+            // Verify FTS5 virtual table works on this SQLite build (at creation/upgrade or every 24h).
+            let nowEpoch = Date().timeIntervalSince1970
+            let lastFTSCheck = try readMetaValue(forKey: "last_fts5_check_at").flatMap(Double.init)
+            let needsFTS5Check = existingSchemaVersion == nil
+                || isUpgradingSchema
+                || lastFTSCheck == nil
+                || (nowEpoch - lastFTSCheck!) >= 86_400
+            if needsFTS5Check {
+                try verifyFTS5Integrity()
+                try writeMetaValue("\(nowEpoch)", forKey: "last_fts5_check_at")
+            }
 
             // Atomically backfill `resolved_entities` / `resolved_aliases` INSIDE this same
             // write transaction BEFORE committing `schema_version = 2` so no concurrent `--mcp`
             // reader can ever observe `schema_version = 2` with empty identity tables while `ready`.
-            let resolvedCount = try querySingle("SELECT COUNT(*) FROM resolved_entities;") {
-                Int(Self.columnInt64($0, 0) ?? 0)
-            } ?? 0
-            let mentionCount = try querySingle("SELECT COUNT(*) FROM source_mentions;") {
-                Int(Self.columnInt64($0, 0) ?? 0)
-            } ?? 0
-            let claimCount = try querySingle("SELECT COUNT(*) FROM claim_observations;") {
-                Int(Self.columnInt64($0, 0) ?? 0)
-            } ?? 0
+            let hasResolvedEntities = (try querySingle("SELECT EXISTS(SELECT 1 FROM resolved_entities LIMIT 1);") {
+                (Self.columnInt64($0, 0) ?? 0) != 0
+            }) ?? false
+            let hasMentions = (try querySingle("SELECT EXISTS(SELECT 1 FROM source_mentions LIMIT 1);") {
+                (Self.columnInt64($0, 0) ?? 0) != 0
+            }) ?? false
+            let hasClaims = (try querySingle("SELECT EXISTS(SELECT 1 FROM claim_observations LIMIT 1);") {
+                (Self.columnInt64($0, 0) ?? 0) != 0
+            }) ?? false
 
             let hasLegacySources = try hasLegacyExtractorSources()
 
-            if (isUpgradingSchema || resolvedCount == 0) && (mentionCount > 0 || claimCount > 0) {
+            if (isUpgradingSchema || !hasResolvedEntities) && (hasMentions || hasClaims) {
                 if let onMigrationInTransaction {
                     try onMigrationInTransaction(self)
                 } else {
@@ -542,7 +570,7 @@ final class MemorySQLiteDatabase: @unchecked Sendable {
                         selfEmail: nil
                     )
                 }
-            } else if (existingSchemaVersion == nil || isUpgradingSchema) && mentionCount == 0 && claimCount == 0 && !hasLegacySources {
+            } else if (existingSchemaVersion == nil || isUpgradingSchema) && !hasMentions && !hasClaims && !hasLegacySources {
                 // Brand-new or empty upgraded database has no pre-existing mentions/claims or legacy sources to resolve.
                 try writeMetaValue("\(MemorySchemaConstants.identityResolverVersion)", forKey: "identity_resolver_version")
             }
@@ -586,6 +614,33 @@ final class MemorySQLiteDatabase: @unchecked Sendable {
 
     // MARK: - Prepared Statement Helpers
 
+    private func checkoutStatement(_ sql: String) throws -> OpaquePointer {
+        statementCacheLock.lock()
+        let cached = statementCache.removeValue(forKey: sql)
+        statementCacheLock.unlock()
+
+        if let cached {
+            sqlite3_reset(cached)
+            sqlite3_clear_bindings(cached)
+            return cached
+        }
+        return try prepare(sql)
+    }
+
+    private func returnStatement(_ stmt: OpaquePointer, for sql: String) {
+        sqlite3_reset(stmt)
+        sqlite3_clear_bindings(stmt)
+        statementCacheLock.lock()
+        let shouldCache = db != nil && statementCache[sql] == nil && statementCache.count < Self.maxCachedStatements
+        if shouldCache {
+            statementCache[sql] = stmt
+        }
+        statementCacheLock.unlock()
+        if !shouldCache {
+            sqlite3_finalize(stmt)
+        }
+    }
+
     private func prepare(_ sql: String) throws -> OpaquePointer {
         guard let db else {
             throw MemoryDatabaseError.sqliteError(code: SQLITE_MISUSE, message: "Database is closed")
@@ -610,13 +665,13 @@ final class MemorySQLiteDatabase: @unchecked Sendable {
             case .double(let doubleVal):
                 rc = sqlite3_bind_double(stmt, paramIndex, doubleVal)
             case .text(let stringVal):
-                let utf8Bytes = Array(stringVal.utf8)
-                if utf8Bytes.isEmpty {
+                if stringVal.isEmpty {
                     rc = sqlite3_bind_text(stmt, paramIndex, "", 0, Self.sqliteTransient)
                 } else {
-                    rc = utf8Bytes.withUnsafeBytes { rawBuffer in
-                        let ptr = rawBuffer.baseAddress?.assumingMemoryBound(to: CChar.self)
-                        return sqlite3_bind_text(stmt, paramIndex, ptr, Int32(utf8Bytes.count), Self.sqliteTransient)
+                    var mutableString = stringVal
+                    rc = mutableString.withUTF8 { utf8Buffer in
+                        let ptr = UnsafeRawPointer(utf8Buffer.baseAddress)?.assumingMemoryBound(to: CChar.self)
+                        return sqlite3_bind_text(stmt, paramIndex, ptr, Int32(utf8Buffer.count), Self.sqliteTransient)
                     }
                 }
             }

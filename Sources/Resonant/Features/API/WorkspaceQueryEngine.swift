@@ -943,8 +943,8 @@ final class WorkspaceQueryEngine {
             FetchDescriptor<LearnedFormatPreference>()
         ) { PersonalizationMemoryStore.record(from: $0) }
 
-        let entityRecords = Array(
-            PersonalizationMemoryStore.reconciledEntitiesByKey(from: rawEntityRecords).values
+        let entityRecords = await PersonalizationMemoryStore.filteredPersistedEntities(
+            from: rawEntityRecords, dataStore: dataStore
         )
         let styleRecords = Array(
             PersonalizationMemoryStore.reconciledStylesByKey(from: rawStyleRecords).values

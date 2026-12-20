@@ -44,22 +44,34 @@ struct SelfHostHealthResponse: Codable, Equatable, Sendable {
 
 struct SelfHostEndpointConfig: Equatable, Sendable {
     static let defaultServerURL = "https://www.onresonant.com"
+    static let unconfiguredCommunityServerURL = "https://localhost.invalid"
+
+    static func defaultServerURL(
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) -> String {
+        AppEnvironment.isCommunityDistribution(infoDictionary: infoDictionary)
+            ? unconfiguredCommunityServerURL
+            : defaultServerURL
+    }
 
     let serverURL: String
 
     var isCustomServer: Bool {
-        serverURL != Self.defaultServerURL
+        serverURL != Self.defaultServerURL(infoDictionary: Bundle.main.infoDictionary)
     }
 
     var origin: String {
-        Self.origin(of: serverURL) ?? Self.defaultServerURL
+        Self.origin(of: serverURL) ?? Self.defaultServerURL(infoDictionary: Bundle.main.infoDictionary)
     }
 
-    init(serverURL: String = Self.defaultServerURL) {
+    init(
+        serverURL: String = Self.defaultServerURL(infoDictionary: Bundle.main.infoDictionary),
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) {
         if case .success(let normalized) = Self.validate(serverURL) {
             self.serverURL = normalized
         } else {
-            self.serverURL = Self.defaultServerURL
+            self.serverURL = Self.defaultServerURL(infoDictionary: infoDictionary)
         }
     }
 
@@ -92,20 +104,28 @@ struct SelfHostEndpointConfig: Equatable, Sendable {
     /// origin that the user explicitly approved via Settings or a confirmed setup flow.
     static func canSendCloudCredential(
         to serverURL: String,
-        approvedCustomOrigin: String? = Defaults[.approvedCloudCredentialOrigin]
+        approvedCustomOrigin: String? = Defaults[.approvedCloudCredentialOrigin],
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
     ) -> Bool {
         guard let targetOrigin = origin(of: serverURL) else { return false }
-        if targetOrigin == origin(of: defaultServerURL) { return true }
+        if !AppEnvironment.isCommunityDistribution(infoDictionary: infoDictionary),
+           targetOrigin == origin(of: defaultServerURL) {
+            return true
+        }
         guard let approvedCustomOrigin, let approvedOrigin = origin(of: approvedCustomOrigin) else {
             return false
         }
         return targetOrigin == approvedOrigin
     }
 
-    static func approveCredentialOrigin(for serverURL: String?) {
+    static func approveCredentialOrigin(
+        for serverURL: String?,
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) {
+        let isCommunity = AppEnvironment.isCommunityDistribution(infoDictionary: infoDictionary)
         guard let serverURL,
               let targetOrigin = origin(of: serverURL),
-              targetOrigin != origin(of: defaultServerURL)
+              isCommunity || targetOrigin != origin(of: defaultServerURL)
         else {
             Defaults[.approvedCloudCredentialOrigin] = nil
             return
@@ -173,22 +193,31 @@ struct SelfHostEndpointConfig: Equatable, Sendable {
         return .success(normalized)
     }
 
-    static func current() -> SelfHostEndpointConfig {
+    static func current(
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) -> SelfHostEndpointConfig {
         if let saved = Defaults[.customCloudServerURL], !saved.isEmpty {
-            return SelfHostEndpointConfig(serverURL: saved)
+            return SelfHostEndpointConfig(serverURL: saved, infoDictionary: infoDictionary)
         }
-        return SelfHostEndpointConfig(serverURL: defaultServerURL)
+        return SelfHostEndpointConfig(
+            serverURL: defaultServerURL(infoDictionary: infoDictionary),
+            infoDictionary: infoDictionary
+        )
     }
 
-    static func saveCustomURL(_ raw: String?) -> Result<SelfHostEndpointConfig, SelfHostEndpointValidationError> {
+    static func saveCustomURL(
+        _ raw: String?,
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) -> Result<SelfHostEndpointConfig, SelfHostEndpointValidationError> {
+        let fallback = defaultServerURL(infoDictionary: infoDictionary)
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             Defaults[.customCloudServerURL] = nil
-            return .success(SelfHostEndpointConfig(serverURL: defaultServerURL))
+            return .success(SelfHostEndpointConfig(serverURL: fallback, infoDictionary: infoDictionary))
         }
         switch validate(raw) {
         case .success(let normalized):
-            Defaults[.customCloudServerURL] = normalized == defaultServerURL ? nil : normalized
-            return .success(SelfHostEndpointConfig(serverURL: normalized))
+            Defaults[.customCloudServerURL] = normalized == fallback ? nil : normalized
+            return .success(SelfHostEndpointConfig(serverURL: normalized, infoDictionary: infoDictionary))
         case .failure(let error):
             return .failure(error)
         }

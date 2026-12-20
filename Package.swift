@@ -10,7 +10,7 @@ let package = Package(
         // define the CNemoTextProcessing module. Keep TTS and Diarizer enabled.
         .package(
             url: "https://github.com/FluidInference/FluidAudio.git",
-            .upToNextMinor(from: "0.18.6"),
+            .upToNextMinor(from: "0.18.7"),
             traits: ["TTS", "Diarizer"]
         ),
         .package(url: "https://github.com/PostHog/posthog-ios.git", from: "4.1.1"),
@@ -57,6 +57,8 @@ let package = Package(
             exclude: ["Info.plist", "Models/Qwen3/README.md"],
             resources: [
                 .process("Resources"),
+                // Curated tactile WAV audio cues; copied as-is so Sounds/ keeps its folder.
+                .copy("Sounds"),
                 // Built from WebUI/ (`npm run build`); copied as-is so index.html keeps its folder.
                 .copy("WebUIBundle")
             ]

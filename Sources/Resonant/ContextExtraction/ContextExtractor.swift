@@ -291,7 +291,7 @@ final class ContextExtractor {
         let focused = focusedElement(axApp: axApp)
 
         hot.windowTitle = windowTitle(axApp: axApp)
-        let (selText, selRange) = selectedTextAndRange(axApp: axApp)
+        let (selText, selRange) = focused.map { selectedTextAndRange(from: $0) } ?? ("", nil)
         hot.selectedText = selText
         hot.selectedRange = selRange
         hot.targetFingerprint = focusedTargetFingerprint(
@@ -299,7 +299,7 @@ final class ContextExtractor {
             selectedRange: selRange
         )
 
-        if isBrowser(request.bundleId) {
+        if shouldCaptureBrowserURL(appName: request.appName, bundleId: request.bundleId) {
             hot.browserURL = browserURL(axApp: axApp, focusedElement: focused)
         }
 
@@ -773,59 +773,215 @@ final class ContextExtractor {
 
     // MARK: - Browser URL
 
-    private static func isBrowser(_ bundleId: String) -> Bool {
-        BrowserCatalog.isBrowser(bundleId)
+    static func shouldCaptureBrowserURL(appName: String?, bundleId: String?) -> Bool {
+        EmailContextSupport.isBrowserApp(appName: appName, bundleId: bundleId)
     }
 
-    /// Prefers the focused page's own URL and only then hunts for the omnibox.
+    enum ChromeFocusState: Equatable {
+        case focused
+        case unfocused
+        case unknown
+    }
+
+    struct BrowserChromeFieldSample: Equatable {
+        let role: String?
+        let identifier: String?
+        let domIdentifier: String?
+        let description: String?
+        let title: String?
+        let placeholder: String?
+        let focusState: ChromeFocusState
+        let matchesFocusedElement: Bool
+        let value: String?
+    }
+
+    static func chromeWalkAction(forRole role: String?) -> TreeWalkAction {
+        // Fail closed: skip unidentified subtrees and web page DOM trees so chrome
+        // fallback can never read page content or an iframe input as the URL bar.
+        guard let role, role != "AXWebArea" else {
+            return .skipChildren
+        }
+        return .continueTraversal
+    }
+
+    private static let exactAddressBarIdentifiers: Set<String> = [
+        "web_browser_address_and_search_field",
+        "urlbar-input",
+        "omniboxviewviews",
+        "addresseditbox",
+    ]
+
+    private static let addressBarIdentifierFragments: [String] = [
+        "omnibox",
+        "urlbar",
+        "address_and_search",
+        "addressbar",
+        "address-bar",
+        "locationbar",
+        "location-bar",
+    ]
+
+    private static let addressBarLabelFragments: [String] = [
+        "address and search",
+        "address bar",
+        "search or enter website name",
+        "enter website name",
+        "enter web address",
+        "search or enter address",
+        "enter address",
+        "website address",
+        "omnibox",
+        "url bar",
+        "location bar",
+    ]
+
+    static func isBrowserAddressBarSample(_ sample: BrowserChromeFieldSample) -> Bool {
+        guard sample.role == kAXTextFieldRole || sample.role == "AXComboBox" else {
+            return false
+        }
+        let ids = [sample.identifier, sample.domIdentifier]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        if ids.contains(where: { id in
+            exactAddressBarIdentifiers.contains(id)
+                || addressBarIdentifierFragments.contains(where: { id.contains($0) })
+        }) {
+            return true
+        }
+        let labels = [sample.description, sample.title, sample.placeholder]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        return labels.contains(where: { label in
+            addressBarLabelFragments.contains(where: { label.contains($0) })
+        })
+    }
+
+    static func chromeAddressBarURL(from sample: BrowserChromeFieldSample) -> String? {
+        guard !sample.matchesFocusedElement,
+              sample.focusState == .unfocused,
+              isBrowserAddressBarSample(sample),
+              let rawValue = sample.value else {
+            return nil
+        }
+        return normalizedURLString(from: rawValue)
+    }
+
+    /// Prefers the focused page's own URL and only then reads an unfocused address bar in the focused window.
     static func browserURL(axApp: AXUIElement, focusedElement: AXUIElement?) -> String {
         let pageURL = webAreaURL(containing: focusedElement)
-        return pageURL.isEmpty ? browserURL(axApp: axApp) : pageURL
+        if !pageURL.isEmpty {
+            return pageURL
+        }
+        return browserChromeAddressBarURL(axApp: axApp, focusedElement: focusedElement)
     }
 
     static func browserURL(axApp: AXUIElement) -> String {
-        let urlRoles: Set<String> = [kAXTextFieldRole, "AXComboBox"]
-        var result = ""
-        walkTree(element: axApp, depth: 0, maxDepth: 6) { element in
-            var role: AnyObject?
-            AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role)
-            guard let roleStr = role as? String, urlRoles.contains(roleStr) else { return true }
+        browserChromeAddressBarURL(axApp: axApp, focusedElement: focusedElement(axApp: axApp))
+    }
 
-            var value: AnyObject?
-            if AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &value) == .success,
-               let text = value as? String,
-               let normalized = normalizedURLString(from: text) {
-                result = normalized
-                return false
+    private static func browserChromeAddressBarURL(
+        axApp: AXUIElement,
+        focusedElement: AXUIElement?
+    ) -> String {
+        guard let focusedWindow = copyElementAttribute(axApp, kAXFocusedWindowAttribute as CFString) else {
+            return ""
+        }
+        if let focusedElement,
+           let elementWindow = copyElementAttribute(focusedElement, kAXWindowAttribute as CFString),
+           !CFEqual(elementWindow, focusedWindow) {
+            return ""
+        }
+        var result = ""
+        walkTree(element: focusedWindow, depth: 0, maxDepth: 8) { element -> TreeWalkAction in
+            let role = copyStringAttribute(element, kAXRoleAttribute as CFString)
+            let walkAction = chromeWalkAction(forRole: role)
+            guard walkAction == .continueTraversal else {
+                return walkAction
             }
-            return true
+            guard role == kAXTextFieldRole || role == "AXComboBox" else {
+                return .continueTraversal
+            }
+            let matchesFocused = focusedElement.map { CFEqual(element, $0) } ?? false
+            let focusState: ChromeFocusState
+            switch copyBooleanAttribute(element, "AXFocused" as CFString) {
+            case .some(false):
+                focusState = .unfocused
+            case .some(true):
+                focusState = .focused
+            case .none:
+                focusState = .unknown
+            }
+            let sample = BrowserChromeFieldSample(
+                role: role,
+                identifier: copyStringAttribute(element, kAXIdentifierAttribute as CFString),
+                domIdentifier: copyStringAttribute(element, "AXDOMIdentifier" as CFString),
+                description: copyStringAttribute(element, kAXDescriptionAttribute as CFString),
+                title: copyStringAttribute(element, kAXTitleAttribute as CFString),
+                placeholder: copyStringAttribute(element, kAXPlaceholderValueAttribute as CFString),
+                focusState: focusState,
+                matchesFocusedElement: matchesFocused,
+                value: copyStringAttribute(element, kAXValueAttribute as CFString)
+            )
+            if let normalized = chromeAddressBarURL(from: sample) {
+                result = normalized
+                return .stop
+            }
+            return .continueTraversal
         }
         return result
     }
 
-    /// Reads the page URL from the `AXWebArea` that encloses the focused
+    struct WebAreaAncestorSample: Equatable {
+        let role: String?
+        let url: String?
+    }
+
+    static func resolveOutermostWebAreaURL(
+        ancestors: [WebAreaAncestorSample],
+        reachedRoot: Bool
+    ) -> String {
+        guard reachedRoot else { return "" }
+        var candidate = ""
+        for sample in ancestors {
+            guard let role = sample.role else { return "" }
+            if role == "AXWebArea" {
+                if let url = sample.url,
+                   url.hasPrefix("http://") || url.hasPrefix("https://") {
+                    candidate = url
+                } else {
+                    candidate = ""
+                }
+            }
+        }
+        return candidate
+    }
+
+    /// Reads the page URL from the outermost `AXWebArea` that encloses the focused
     /// element. Chromium browsers (Brave, Chrome, Arc) nest the omnibox deeper
     /// than `browserURL(axApp:)` walks, and the AppleScript fallback is skipped
     /// during dictation, so without this the URL was empty for every Brave
     /// dictation and URL-only surfaces (Workspace Gmail) went undetected.
-    /// Iframe web areas (e.g. `about:srcdoc` composers) are skipped so the
-    /// walk continues to the top-level page.
+    /// Walking all the way to the enclosing window/application ensures an inner
+    /// cross-origin iframe cannot override a top-level site's host, and discards
+    /// any inner candidate if the outer document's URL cannot be verified.
     static func webAreaURL(containing element: AXUIElement?) -> String {
         guard var current = element else { return "" }
+        var ancestors: [WebAreaAncestorSample] = []
+        var reachedRoot = false
         for _ in 0..<64 {
-            var role: AnyObject?
-            AXUIElementCopyAttributeValue(current, kAXRoleAttribute as CFString, &role)
-            if (role as? String) == "AXWebArea",
-               let url = webAreaURLString(current),
-               url.hasPrefix("http://") || url.hasPrefix("https://") {
-                return url
+            let role = copyStringAttribute(current, kAXRoleAttribute as CFString)
+            if role == kAXWindowRole || role == kAXApplicationRole {
+                reachedRoot = true
+                break
             }
+            let url = role == "AXWebArea" ? webAreaURLString(current) : nil
+            ancestors.append(WebAreaAncestorSample(role: role, url: url))
             guard let parent = copyElementAttribute(current, kAXParentAttribute as CFString) else {
-                return ""
+                break
             }
             current = parent
         }
-        return ""
+        return resolveOutermostWebAreaURL(ancestors: ancestors, reachedRoot: reachedRoot)
     }
 
     private static func webAreaURLString(_ element: AXUIElement) -> String? {
@@ -851,6 +1007,39 @@ final class ContextExtractor {
         normalizedURLString(from: text) != nil
     }
 
+    private static func isValidIPv4Host(_ labels: [Substring]) -> Bool {
+        guard labels.count == 4 else { return false }
+        return labels.allSatisfy { label in
+            guard !label.isEmpty,
+                  label.count <= 3,
+                  !(label.count > 1 && label.hasPrefix("0")),
+                  label.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let value = Int(label)
+            else {
+                return false
+            }
+            return (0...255).contains(value)
+        }
+    }
+
+    private static func asciiEncodedHost(from rawHost: Substring) -> String? {
+        guard !rawHost.isEmpty else { return nil }
+        if rawHost.allSatisfy(\.isASCII) {
+            return String(rawHost)
+        }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = String(rawHost)
+        guard let encoded = components.encodedHost,
+              !encoded.isEmpty,
+              !encoded.contains("%"),
+              encoded.allSatisfy(\.isASCII)
+        else {
+            return nil
+        }
+        return encoded
+    }
+
     static func normalizedURLString(from text: String) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -858,20 +1047,72 @@ final class ContextExtractor {
             return nil
         }
         if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+            let components = URLComponents(string: trimmed, encodingInvalidCharacters: true)
+            guard let rawHost = components?.encodedHost,
+                  !rawHost.isEmpty,
+                  !rawHost.contains("%")
+            else {
+                return nil
+            }
+            let canonicalHost = rawHost.hasSuffix(".") ? rawHost.dropLast() : Substring(rawHost)
+            guard !canonicalHost.isEmpty,
+                  !canonicalHost.hasPrefix("."),
+                  !canonicalHost.hasSuffix("."),
+                  !canonicalHost.contains("..")
+            else {
+                return nil
+            }
+            if trimmed.allSatisfy(\.isASCII) {
+                return trimmed
+            }
+            if let normalized = components?.url?.absoluteString {
+                return normalized
+            }
             return trimmed
         }
 
         let hostWithOptionalPort = trimmed.prefix(while: { $0 != "/" && $0 != "?" && $0 != "#" })
+        let remainder = trimmed[hostWithOptionalPort.endIndex...]
         let hostPart: Substring
+        let portSuffix: Substring
         if let colonIndex = hostWithOptionalPort.firstIndex(of: ":") {
             let portPart = hostWithOptionalPort[hostWithOptionalPort.index(after: colonIndex)...]
-            guard !portPart.isEmpty, portPart.allSatisfy(\.isNumber) else { return nil }
+            guard !portPart.isEmpty,
+                  portPart.count <= 5,
+                  portPart.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let port = Int(portPart),
+                  (1...65535).contains(port)
+            else {
+                return nil
+            }
             hostPart = hostWithOptionalPort[..<colonIndex]
+            portSuffix = hostWithOptionalPort[colonIndex...]
         } else {
             hostPart = hostWithOptionalPort
+            portSuffix = ""
         }
 
-        let labels = hostPart.split(separator: ".", omittingEmptySubsequences: false)
+        let hasTrailingDot = hostPart.hasSuffix(".")
+        let canonicalHostPart = hasTrailingDot ? hostPart.dropLast() : hostPart
+        guard !canonicalHostPart.isEmpty,
+              !canonicalHostPart.hasPrefix("."),
+              !canonicalHostPart.hasSuffix("."),
+              !canonicalHostPart.contains("..")
+        else {
+            return nil
+        }
+
+        if canonicalHostPart.lowercased() == "localhost" {
+            return "http://localhost\(portSuffix)\(remainder)"
+        }
+
+        let rawLabels = canonicalHostPart.split(separator: ".", omittingEmptySubsequences: false)
+        if !hasTrailingDot, isValidIPv4Host(rawLabels) {
+            return "http://\(trimmed)"
+        }
+
+        guard let asciiHost = asciiEncodedHost(from: canonicalHostPart) else { return nil }
+        let labels = asciiHost.split(separator: ".", omittingEmptySubsequences: false)
         guard labels.count >= 2 else { return nil }
         for label in labels {
             guard !label.isEmpty,
@@ -884,13 +1125,13 @@ final class ContextExtractor {
 
         guard let tld = labels.last else { return nil }
         let tldLower = tld.lowercased()
-        guard tldLower.count >= 2,
-              tldLower.count <= 24,
-              tldLower.allSatisfy(\.isLetter) else {
+        let isAlphaTLD = tldLower.count >= 2 && tldLower.count <= 24 && tldLower.allSatisfy(\.isLetter)
+        let isPunycodeTLD = tldLower.hasPrefix("xn--") && tldLower.count >= 6 && tldLower.count <= 63
+        guard isAlphaTLD || isPunycodeTLD else {
             return nil
         }
 
-        // Bare two-label names with no path separator (e.g. `README.md`, `ContextExtractor.swift`)
+        // Bare two-label names with no path separator (e.g. `README.md`, `ContextExtractor.swift`, `café.swift`)
         // are local filenames unless they have a real URL path.
         if !trimmed.contains("/"),
            labels.count == 2,
@@ -898,7 +1139,7 @@ final class ContextExtractor {
             return nil
         }
 
-        return "https://\(trimmed)"
+        return "https://\(asciiHost)\(portSuffix)\(remainder)"
     }
 
     // MARK: - Focused field content
@@ -1310,8 +1551,26 @@ final class ContextExtractor {
         maxDepth: Int,
         visitor: (AXUIElement) -> TreeWalkAction
     ) -> Bool {
-        guard depth <= maxDepth else { return true }
+        var remainingNodes = 250
+        return walkTree(
+            element: element,
+            depth: depth,
+            maxDepth: maxDepth,
+            remainingNodes: &remainingNodes,
+            visitor: visitor
+        )
+    }
+
+    private static func walkTree(
+        element: AXUIElement,
+        depth: Int,
+        maxDepth: Int,
+        remainingNodes: inout Int,
+        visitor: (AXUIElement) -> TreeWalkAction
+    ) -> Bool {
+        guard depth <= maxDepth, remainingNodes > 0 else { return remainingNodes > 0 }
         if depth == 0, isOwnProcess(element) { return true }
+        remainingNodes -= 1
         switch visitor(element) {
         case .stop:
             return false
@@ -1320,13 +1579,20 @@ final class ContextExtractor {
         case .continueTraversal:
             break
         }
+        guard remainingNodes > 0 else { return false }
 
         var children: AnyObject?
         guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &children) == .success,
               let childList = children as? [AXUIElement] else { return true }
 
         for child in childList.prefix(50) {
-            if !walkTree(element: child, depth: depth + 1, maxDepth: maxDepth, visitor: visitor) {
+            if !walkTree(
+                element: child,
+                depth: depth + 1,
+                maxDepth: maxDepth,
+                remainingNodes: &remainingNodes,
+                visitor: visitor
+            ) {
                 return false
             }
         }

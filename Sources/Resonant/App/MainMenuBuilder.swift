@@ -5,6 +5,7 @@ import AppKit
 /// the Window list, and the Help search bar work like a native Mac app.
 @MainActor
 enum MainMenuBuilder {
+    static let indicatorDisplayMenuItemIdentifier = NSUserInterfaceItemIdentifier("resonant.window.indicatorDisplay")
 
     struct Actions {
         let checkForUpdates: Selector
@@ -17,6 +18,7 @@ enum MainMenuBuilder {
         var togglePinCirclePosition: Selector? = nil
         var resetCirclePosition: Selector? = nil
         var resetPillPosition: Selector? = nil
+        var togglePinIndicatorToThisScreen: Selector? = nil
     }
 
     struct BuiltMenus {
@@ -151,8 +153,29 @@ enum MainMenuBuilder {
             action: #selector(NSWindow.performZoom(_:)),
             keyEquivalent: ""
         )
-        if actions.togglePinCirclePosition != nil || actions.resetCirclePosition != nil || actions.resetPillPosition != nil {
+        if actions.togglePinCirclePosition != nil
+            || actions.resetCirclePosition != nil
+            || actions.resetPillPosition != nil
+            || actions.togglePinIndicatorToThisScreen != nil {
             windowMenu.addItem(.separator())
+            if let pinScreenSelector = actions.togglePinIndicatorToThisScreen {
+                let pinScreenItem = NSMenuItem(
+                    title: "Pin Indicator to This Screen",
+                    action: pinScreenSelector,
+                    keyEquivalent: ""
+                )
+                pinScreenItem.target = actions.target
+                windowMenu.addItem(pinScreenItem)
+
+                let indicatorDisplayItem = NSMenuItem(
+                    title: "Indicator Display",
+                    action: nil,
+                    keyEquivalent: ""
+                )
+                indicatorDisplayItem.identifier = Self.indicatorDisplayMenuItemIdentifier
+                indicatorDisplayItem.submenu = NSMenu(title: "Indicator Display")
+                windowMenu.addItem(indicatorDisplayItem)
+            }
             if let togglePinSelector = actions.togglePinCirclePosition {
                 let pinItem = NSMenuItem(
                     title: "Pin Circle Position",

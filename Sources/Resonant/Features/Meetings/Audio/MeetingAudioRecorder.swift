@@ -1,3 +1,4 @@
+import Accelerate
 @preconcurrency import AVFoundation
 import Dispatch
 import Foundation
@@ -384,21 +385,26 @@ final class MeetingAudioRecorder: @unchecked Sendable {
 
             outputBuffer.frameLength = AVAudioFrameCount(frameCount)
             let commonCount = min(micCount, systemCount)
+            var half: Float = 0.5
+            var minBound: Float = -1.0
+            var maxBound: Float = 1.0
 
-            for index in 0..<commonCount {
-                let mixed = (mic[index] + system[index]) * 0.5
-                output[index] = min(1, max(-1, mixed))
+            if commonCount > 0 {
+                let len = vDSP_Length(commonCount)
+                vDSP_vadd(mic, 1, system, 1, output, 1, len)
+                vDSP_vsmul(output, 1, &half, output, 1, len)
+                vDSP_vclip(output, 1, &minBound, &maxBound, output, 1, len)
             }
             if micCount > commonCount {
-                for index in commonCount..<micCount {
-                    let mixed = (mic[index] + 0) * 0.5
-                    output[index] = min(1, max(-1, mixed))
-                }
+                let tailLen = vDSP_Length(micCount - commonCount)
+                let tailOut = output.advanced(by: commonCount)
+                vDSP_vsmul(mic.advanced(by: commonCount), 1, &half, tailOut, 1, tailLen)
+                vDSP_vclip(tailOut, 1, &minBound, &maxBound, tailOut, 1, tailLen)
             } else if systemCount > commonCount {
-                for index in commonCount..<systemCount {
-                    let mixed = (0 + system[index]) * 0.5
-                    output[index] = min(1, max(-1, mixed))
-                }
+                let tailLen = vDSP_Length(systemCount - commonCount)
+                let tailOut = output.advanced(by: commonCount)
+                vDSP_vsmul(system.advanced(by: commonCount), 1, &half, tailOut, 1, tailLen)
+                vDSP_vclip(tailOut, 1, &minBound, &maxBound, tailOut, 1, tailLen)
             }
 
             try mixOutput.write(from: outputBuffer)

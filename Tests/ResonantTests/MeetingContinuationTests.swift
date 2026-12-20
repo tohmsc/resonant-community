@@ -633,11 +633,14 @@ final class MeetingContinuationTests: XCTestCase {
         XCTAssertEqual(seed.priorCaptureContext?.recordingOrigin, .manual, "Imported-audio continuation must sanitize origin to manual")
 
         let prevAutoOpen = appState.settingsManager.meetingAutoOpenEnhancedNotes
+        let prevAutoOpenLive = appState.settingsManager.meetingAutoOpenLiveNotes
         let prevSummarization = appState.settingsManager.meetingSummarizationEnabled
         appState.settingsManager.meetingAutoOpenEnhancedNotes = false
+        appState.settingsManager.meetingAutoOpenLiveNotes = false
         appState.settingsManager.meetingSummarizationEnabled = false
         defer {
             appState.settingsManager.meetingAutoOpenEnhancedNotes = prevAutoOpen
+            appState.settingsManager.meetingAutoOpenLiveNotes = prevAutoOpenLive
             appState.settingsManager.meetingSummarizationEnabled = prevSummarization
         }
         appState.wireMeetingRecorderForTesting()
@@ -1090,6 +1093,7 @@ final class MeetingContinuationTests: XCTestCase {
         let prevWebhookEnabled = settings.meetingWebhookEnabled
         let prevWebhookURL = settings.meetingWebhookURL
         let prevAutoOpen = settings.meetingAutoOpenEnhancedNotes
+        let prevAutoOpenLive = settings.meetingAutoOpenLiveNotes
         let prevSummarization = settings.meetingSummarizationEnabled
         let prevHotMic = settings.hotMicEnabled
         let prevPauseMedia = settings.pauseMediaWhileRecording
@@ -1126,6 +1130,7 @@ final class MeetingContinuationTests: XCTestCase {
             settings.meetingWebhookEnabled = prevWebhookEnabled
             settings.meetingWebhookURL = prevWebhookURL
             settings.meetingAutoOpenEnhancedNotes = prevAutoOpen
+            settings.meetingAutoOpenLiveNotes = prevAutoOpenLive
             settings.meetingSummarizationEnabled = prevSummarization
             settings.hotMicEnabled = prevHotMic
             settings.pauseMediaWhileRecording = prevPauseMedia
@@ -1158,6 +1163,7 @@ final class MeetingContinuationTests: XCTestCase {
         settings.meetingWebhookEnabled = true
         settings.meetingWebhookURL = "http://localhost:9/webhook"
         settings.meetingAutoOpenEnhancedNotes = false
+        settings.meetingAutoOpenLiveNotes = false
         settings.meetingSummarizationEnabled = false
         settings.hotMicEnabled = false
         settings.pauseMediaWhileRecording = false
@@ -1257,6 +1263,7 @@ final class MeetingContinuationTests: XCTestCase {
             selectedTemplateID: nil,
             isContinuation: true
         )
+        manager.debugInstallActiveSession(offlineStartInfo)
         manager.onSessionAccepted?(meetingID)
         await manager.onSessionStarted?(offlineStartInfo)
 
@@ -1307,6 +1314,7 @@ final class MeetingContinuationTests: XCTestCase {
             selectedTemplateID: nil,
             isContinuation: false
         )
+        manager.debugInstallActiveSession(controlInfo)
         manager.onSessionAccepted?(controlID)
         await manager.onSessionStarted?(controlInfo)
         let controlCompleted = CompletedMeetingSession(
@@ -1423,16 +1431,19 @@ final class MeetingContinuationTests: XCTestCase {
 
         let settings = appState.settingsManager
         let prevAutoOpen = settings.meetingAutoOpenEnhancedNotes
+        let prevAutoOpenLive = settings.meetingAutoOpenLiveNotes
         let prevSummarization = settings.meetingSummarizationEnabled
         let prevHotMic = settings.hotMicEnabled
         let prevPauseMedia = settings.pauseMediaWhileRecording
         defer {
             settings.meetingAutoOpenEnhancedNotes = prevAutoOpen
+            settings.meetingAutoOpenLiveNotes = prevAutoOpenLive
             settings.meetingSummarizationEnabled = prevSummarization
             settings.hotMicEnabled = prevHotMic
             settings.pauseMediaWhileRecording = prevPauseMedia
         }
         settings.meetingAutoOpenEnhancedNotes = false
+        settings.meetingAutoOpenLiveNotes = false
         settings.meetingSummarizationEnabled = false
         settings.hotMicEnabled = false
         settings.pauseMediaWhileRecording = false
@@ -1595,6 +1606,7 @@ final class MeetingContinuationTests: XCTestCase {
         let prevWebhookEnabled = settings.meetingWebhookEnabled
         let prevWebhookURL = settings.meetingWebhookURL
         let prevAutoOpen = settings.meetingAutoOpenEnhancedNotes
+        let prevAutoOpenLive = settings.meetingAutoOpenLiveNotes
         let prevSummarization = settings.meetingSummarizationEnabled
         let prevHotMic = settings.hotMicEnabled
         let prevPauseMedia = settings.pauseMediaWhileRecording
@@ -1631,6 +1643,7 @@ final class MeetingContinuationTests: XCTestCase {
             settings.meetingWebhookEnabled = prevWebhookEnabled
             settings.meetingWebhookURL = prevWebhookURL
             settings.meetingAutoOpenEnhancedNotes = prevAutoOpen
+            settings.meetingAutoOpenLiveNotes = prevAutoOpenLive
             settings.meetingSummarizationEnabled = prevSummarization
             settings.hotMicEnabled = prevHotMic
             settings.pauseMediaWhileRecording = prevPauseMedia
@@ -1663,6 +1676,7 @@ final class MeetingContinuationTests: XCTestCase {
         settings.meetingWebhookEnabled = true
         settings.meetingWebhookURL = "http://localhost:9/webhook"
         settings.meetingAutoOpenEnhancedNotes = false
+        settings.meetingAutoOpenLiveNotes = false
         settings.meetingSummarizationEnabled = false
         settings.hotMicEnabled = false
         settings.pauseMediaWhileRecording = false
@@ -1782,6 +1796,7 @@ final class MeetingContinuationTests: XCTestCase {
             isContinuation: true,
             isOfflineSyncOnly: seed.isOfflineSyncOnly
         )
+        manager.debugInstallActiveSession(offlineStartInfo)
         await manager.onSessionStarted?(offlineStartInfo)
         XCTAssertNil(dataStore.meetingEntry(id: meetingID), "Peer-deleted continuation must not recreate a SwiftData row in onSessionStarted")
 
@@ -1845,16 +1860,19 @@ final class MeetingContinuationTests: XCTestCase {
 
         let settings = appState.settingsManager
         let prevAutoOpen = settings.meetingAutoOpenEnhancedNotes
+        let prevAutoOpenLive = settings.meetingAutoOpenLiveNotes
         let prevSummarization = settings.meetingSummarizationEnabled
         let prevHotMic = settings.hotMicEnabled
         let prevPauseMedia = settings.pauseMediaWhileRecording
         defer {
             settings.meetingAutoOpenEnhancedNotes = prevAutoOpen
+            settings.meetingAutoOpenLiveNotes = prevAutoOpenLive
             settings.meetingSummarizationEnabled = prevSummarization
             settings.hotMicEnabled = prevHotMic
             settings.pauseMediaWhileRecording = prevPauseMedia
         }
         settings.meetingAutoOpenEnhancedNotes = false
+        settings.meetingAutoOpenLiveNotes = false
         settings.meetingSummarizationEnabled = false
         settings.hotMicEnabled = false
         settings.pauseMediaWhileRecording = false
@@ -2251,16 +2269,19 @@ final class MeetingContinuationTests: XCTestCase {
 
         let settings = appState.settingsManager
         let prevAutoOpen = settings.meetingAutoOpenEnhancedNotes
+        let prevAutoOpenLive = settings.meetingAutoOpenLiveNotes
         let prevSummarization = settings.meetingSummarizationEnabled
         let prevHotMic = settings.hotMicEnabled
         let prevPauseMedia = settings.pauseMediaWhileRecording
         defer {
             settings.meetingAutoOpenEnhancedNotes = prevAutoOpen
+            settings.meetingAutoOpenLiveNotes = prevAutoOpenLive
             settings.meetingSummarizationEnabled = prevSummarization
             settings.hotMicEnabled = prevHotMic
             settings.pauseMediaWhileRecording = prevPauseMedia
         }
         settings.meetingAutoOpenEnhancedNotes = false
+        settings.meetingAutoOpenLiveNotes = false
         settings.meetingSummarizationEnabled = false
         settings.hotMicEnabled = false
         settings.pauseMediaWhileRecording = false
@@ -2899,16 +2920,19 @@ final class MeetingContinuationTests: XCTestCase {
 
         let settings = appState.settingsManager
         let prevAutoOpen = settings.meetingAutoOpenEnhancedNotes
+        let prevAutoOpenLive = settings.meetingAutoOpenLiveNotes
         let prevSummarization = settings.meetingSummarizationEnabled
         let prevHotMic = settings.hotMicEnabled
         let prevPauseMedia = settings.pauseMediaWhileRecording
         defer {
             settings.meetingAutoOpenEnhancedNotes = prevAutoOpen
+            settings.meetingAutoOpenLiveNotes = prevAutoOpenLive
             settings.meetingSummarizationEnabled = prevSummarization
             settings.hotMicEnabled = prevHotMic
             settings.pauseMediaWhileRecording = prevPauseMedia
         }
         settings.meetingAutoOpenEnhancedNotes = false
+        settings.meetingAutoOpenLiveNotes = false
         settings.meetingSummarizationEnabled = false
         settings.hotMicEnabled = false
         settings.pauseMediaWhileRecording = false
@@ -2974,8 +2998,7 @@ final class MeetingContinuationTests: XCTestCase {
 
         appState.wireMeetingRecorderForTesting()
         let manager = try XCTUnwrap(appState.meetingRecorderManager)
-        manager.onSessionAccepted?(meetingID)
-        await manager.onSessionStarted?(MeetingSessionInfo(
+        let startInfo = MeetingSessionInfo(
             id: meetingID,
             startedAt: t0,
             detectedApp: nil,
@@ -2988,7 +3011,10 @@ final class MeetingContinuationTests: XCTestCase {
             selectedTemplateID: nil,
             isContinuation: true,
             priorDeletionEpoch: epoch1
-        ))
+        )
+        manager.debugInstallActiveSession(startInfo)
+        manager.onSessionAccepted?(meetingID)
+        await manager.onSessionStarted?(startInfo)
 
         let adapter = appState.localMeetingSyncManager.makeStorageAdapter(
             onRemoteAudioNeedingTranscription: { _ in }
@@ -3131,16 +3157,19 @@ final class MeetingContinuationTests: XCTestCase {
 
         let settings = appState.settingsManager
         let prevAutoOpen = settings.meetingAutoOpenEnhancedNotes
+        let prevAutoOpenLive = settings.meetingAutoOpenLiveNotes
         let prevSummarization = settings.meetingSummarizationEnabled
         let prevHotMic = settings.hotMicEnabled
         let prevPauseMedia = settings.pauseMediaWhileRecording
         defer {
             settings.meetingAutoOpenEnhancedNotes = prevAutoOpen
+            settings.meetingAutoOpenLiveNotes = prevAutoOpenLive
             settings.meetingSummarizationEnabled = prevSummarization
             settings.hotMicEnabled = prevHotMic
             settings.pauseMediaWhileRecording = prevPauseMedia
         }
         settings.meetingAutoOpenEnhancedNotes = false
+        settings.meetingAutoOpenLiveNotes = false
         settings.meetingSummarizationEnabled = false
         settings.hotMicEnabled = false
         settings.pauseMediaWhileRecording = false
@@ -3338,6 +3367,7 @@ final class MeetingContinuationTests: XCTestCase {
             isContinuation: true,
             priorDeletionEpoch: epoch1
         )
+        manager.debugInstallActiveSession(staleSession)
         manager.onSessionAccepted?(meetingID)
         await manager.onSessionStarted?(staleSession)
 

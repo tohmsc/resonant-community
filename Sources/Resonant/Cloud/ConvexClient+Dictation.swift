@@ -50,6 +50,7 @@ extension ConvexClient {
         let pauseAnnotatedTranscript: String?
         let editExemplars: [DictationEditExemplar]
         let polishLevel: DictationPolishLevel
+        let forbidLists: Bool
     }
 
     private enum DictationCleanupAttemptRoute: CaseIterable {
@@ -119,8 +120,11 @@ extension ConvexClient {
         editExemplars: [DictationEditExemplar] = [],
         polishLevel: DictationPolishLevel = .clean,
         forbiddenContextTerms: [String] = [],
+        forbidLists: Bool = false,
         allowFreeUsage: Bool = false,
         expectedSessionID: UUID? = nil,
+        fallbackSenderName: String? = nil,
+        editExemplarsProvider: (@MainActor () -> [DictationEditExemplar])? = nil,
         attemptRunner: ((DictationCleanupRequest, CloudTextAttempt) async throws -> CloudTextResponse)? = nil
     ) async -> DictationCleanupResult {
         let normalizedTranscript = transcript.trimmedNilIfEmpty ?? transcript
@@ -210,7 +214,8 @@ extension ConvexClient {
             listIntent: listIntent,
             pauseAnnotatedTranscript: pauseAnnotatedTranscript,
             editExemplars: editExemplars,
-            polishLevel: polishLevel
+            polishLevel: polishLevel,
+            forbidLists: forbidLists
         )
         let cleanupStartedAt = Date()
 
@@ -220,7 +225,11 @@ extension ConvexClient {
             // explicit consent and HIPAA mode, sanitizes/revalidates examples,
             // and constructs this route's instruction. No suspension point
             // exists between this call and the runner invocation below.
-            let attempt = makeDictationCleanupAttempt(request: request, route: route)
+            let attempt = makeDictationCleanupAttempt(
+                request: request,
+                route: route,
+                editExemplarsProvider: editExemplarsProvider
+            )
             do {
                 let response: CloudTextResponse
                 if let attemptRunner {
@@ -234,7 +243,8 @@ extension ConvexClient {
                     result: response.text,
                     profile: cleanupProfile,
                     polishLevel: polishLevel,
-                    forbiddenContextTerms: forbiddenContextTerms
+                    forbiddenContextTerms: forbiddenContextTerms,
+                    fallbackSenderName: fallbackSenderName
                 )
                 guard sanitized.accepted, let sanitizedText = sanitized.text else {
                     let reason = sanitized.reason ?? "unknown"
@@ -324,7 +334,8 @@ extension ConvexClient {
 
     private func makeDictationCleanupAttempt(
         request: DictationCleanupRequest,
-        route: DictationCleanupAttemptRoute
+        route: DictationCleanupAttemptRoute,
+        editExemplarsProvider: (@MainActor () -> [DictationEditExemplar])? = nil
     ) -> CloudTextAttempt {
         // Read both live values, rather than trusting an earlier effective
         // snapshot. HIPAA is a hard veto even if stale consent somehow exists.
@@ -332,8 +343,11 @@ extension ConvexClient {
             explicitConsent: settings.cloudPersonalizationExamplesEnabled,
             hipaaMode: settings.hipaaMode
         )
+        let rawExemplars = examplesEnabled
+            ? (editExemplarsProvider?() ?? request.editExemplars)
+            : []
         let sanitizedExamples = examplesEnabled
-            ? DictationEditExemplarSanitizer.sanitizedCandidates(request.editExemplars)
+            ? DictationEditExemplarSanitizer.sanitizedCandidates(rawExemplars)
             : []
 
         var args = cloudContextArgs(
@@ -350,7 +364,8 @@ extension ConvexClient {
             listIntent: request.listIntent,
             pauseAnnotatedTranscript: request.pauseAnnotatedTranscript,
             editExemplars: sanitizedExamples,
-            polishLevel: request.polishLevel
+            polishLevel: request.polishLevel,
+            forbidLists: request.forbidLists
         )
         if route == .fallback {
             args["mode"] = "dictation_cleanup"
@@ -376,7 +391,9 @@ extension ConvexClient {
         dictionaryTerms: [String],
         styleHint: String? = nil,
         forbiddenContextTerms: [String] = [],
-        expectedSessionID: UUID? = nil
+        forbidLists: Bool = false,
+        expectedSessionID: UUID? = nil,
+        fallbackSenderName: String? = nil
     ) async -> DictationQualityRepairResult {
         // Both endpoints belong to one account: the one expected, or the one
         // signed in now. If the expected one has already ended, send nothing.
@@ -414,7 +431,8 @@ extension ConvexClient {
         args["instruction"] = CloudProcessingSupport.qualityRepairInstruction(
             for: profile,
             issues: issues,
-            listIntent: listIntent
+            listIntent: listIntent,
+            forbidLists: forbidLists
         )
         args["qualityIssues"] = issues
 
@@ -493,7 +511,8 @@ extension ConvexClient {
                 original: normalizedCandidate,
                 result: response.text,
                 profile: profile,
-                forbiddenContextTerms: forbiddenContextTerms
+                forbiddenContextTerms: forbiddenContextTerms,
+                fallbackSenderName: fallbackSenderName
             )
             guard sanitized.accepted, let repairedText = sanitized.text else {
                 let reason = sanitized.reason ?? "unknown"
@@ -554,14 +573,16 @@ extension ConvexClient {
         result: String?,
         profile: CloudProcessingSupport.CleanupPromptProfile,
         polishLevel: DictationPolishLevel = .clean,
-        forbiddenContextTerms: [String] = []
+        forbiddenContextTerms: [String] = [],
+        fallbackSenderName: String? = nil
     ) -> CleanupSanitizationResult {
         let sanitized = CloudProcessingSupport.sanitizePostProcessingOutput(
             original: original,
             result: result,
             profile: profile,
             polishLevel: polishLevel,
-            forbiddenContextTerms: forbiddenContextTerms
+            forbiddenContextTerms: forbiddenContextTerms,
+            fallbackSenderName: fallbackSenderName
         )
         guard sanitized.accepted else {
             return CleanupSanitizationResult(

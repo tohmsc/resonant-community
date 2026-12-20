@@ -162,7 +162,7 @@ final class NotchPoofWindowController {
         window.ignoresMouseEvents = true
         window.isReleasedWhenClosed = false
         window.tabbingMode = .disallowed
-        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
+        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle, .canJoinAllApplications]
         return window
     }
 }

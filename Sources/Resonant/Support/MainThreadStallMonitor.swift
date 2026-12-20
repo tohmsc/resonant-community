@@ -15,16 +15,19 @@ final class MainThreadStallMonitor {
 
     private var task: Task<Void, Never>?
 
+    var isRunning: Bool { task != nil }
+
     private init() {}
 
     func start() {
         guard task == nil else { return }
         task = Task { @MainActor in
-            var lastTick = ContinuousClock.now
+            var lastTick = SuspendingClock.now
 
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(Self.pollIntervalMilliseconds))
-                let now = ContinuousClock.now
+                guard !Task.isCancelled else { break }
+                let now = SuspendingClock.now
                 let elapsedMilliseconds = DiagnosticTiming.milliseconds(from: lastTick, to: now)
                 let stallMilliseconds = elapsedMilliseconds - Self.pollIntervalMilliseconds
                 if stallMilliseconds >= Self.warningThresholdMilliseconds {

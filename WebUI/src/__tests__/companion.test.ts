@@ -93,7 +93,11 @@ beforeEach(() => {
             case "meetings.pause":
             case "meetings.stop":
             case "meetings.keepRecording":
+              return JSON.stringify(todayState);
             case "meetings.dismiss":
+              if (!(msg.params as { eventId?: string } | undefined)?.eventId) {
+                todayState = { ...todayState, live: null };
+              }
               return JSON.stringify(todayState);
             case "meetings.detail":
               return JSON.stringify(detailState);
@@ -329,5 +333,502 @@ describe("Floating Companion redesign & Main App handoff", () => {
 
     expect(calls.some((c) => c.method === "companion.mode" && (c.params as { mode?: string })?.mode === "close")).toBe(true);
     expect(calls.some((c) => c.method === "companion.mode" && (c.params as { mode?: string })?.mode === "dock")).toBe(false);
+  });
+
+  it("shows live audioHealth warning in GlassDockPill on Windows without altering macOS dock", async () => {
+    todayState = {
+      ...todayState,
+      live: {
+        ...todayState.live!,
+        audioHealth: "Not hearing the other side. Check your system audio device.",
+      },
+    };
+    resetURL("/?view=companion&mode=dock");
+
+    // macOS leaves GlassDockPill clean without the Windows warning badge.
+    document.documentElement.classList.remove("platform-win");
+    await act(async () => {
+      root.render(createElement(MeetingsProvider, null, createElement(Companion)));
+    });
+    await flush();
+    expect(host.querySelector(".comp-pill.has-warning")).toBeNull();
+    expect(host.querySelector(".comp-g-warn")).toBeNull();
+    act(() => root.unmount());
+    root = createRoot(host);
+
+    // Windows surfaces .has-warning + amber bar flag + clickable warning trigger opening ControlPopover.
+    document.documentElement.classList.add("platform-win");
+    try {
+      await act(async () => {
+        root.render(createElement(MeetingsProvider, null, createElement(Companion)));
+      });
+      await flush();
+
+      expect(host.querySelector(".comp-pill.has-warning")).not.toBeNull();
+      expect(host.querySelector('.comp-g-bars[data-warning="true"]')).not.toBeNull();
+      const warnBtn = host.querySelector(".comp-g-warn") as HTMLButtonElement;
+      expect(warnBtn).not.toBeNull();
+      expect(warnBtn.getAttribute("aria-label")).toContain("Not hearing the other side");
+
+      await act(async () => { warnBtn.click(); });
+      await flush();
+      expect(host.querySelector(".comp-pop-warn")?.textContent).toContain("Not hearing the other side");
+    } finally {
+      document.documentElement.classList.remove("platform-win");
+    }
+  });
+
+  it("dismisses a calendar-now prompt with eventId and closes when host-opened detect clears", async () => {
+    resetURL("/?view=companion&mode=detect");
+    todayState = {
+      calendarAccess: true,
+      events: [
+        {
+          id: "ev-now-1",
+          title: "Design Critique",
+          start: new Date(Date.now() - 5 * 60_000).toISOString(),
+          end: new Date(Date.now() + 25 * 60_000).toISOString(),
+          url: "https://meet.google.com/abc-defg-hij",
+          attendees: 4,
+        },
+      ],
+      live: null,
+    };
+    await act(async () => {
+      root.render(createElement(MeetingsProvider, null, createElement(Companion)));
+    });
+    await flush();
+
+    expect(host.querySelector(".comp-detect")).not.toBeNull();
+    const notNowBtn = host.querySelector('button[aria-label="Not now"]') as HTMLButtonElement;
+    expect(notNowBtn).not.toBeNull();
+    await act(async () => { notNowBtn.click(); });
+    await flush();
+
+    expect(
+      calls.some(
+        (c) =>
+          c.method === "meetings.dismiss" &&
+          (c.params as { eventId?: string } | undefined)?.eventId === "ev-now-1",
+      ),
+    ).toBe(true);
+    expect(
+      calls.some(
+        (c) => c.method === "companion.mode" && (c.params as { mode?: string })?.mode === "close",
+      ),
+    ).toBe(true);
+
+    // Host opens detect directly (?mode=detect) for a detected call that is later cancelled elsewhere.
+    act(() => root.unmount());
+    root = createRoot(host);
+    calls = [];
+    todayState = {
+      calendarAccess: true,
+      events: [],
+      live: {
+        phase: "detecting",
+        title: "Google Meet",
+        appName: "Google Meet",
+        startedAt: null,
+      },
+    };
+    await act(async () => {
+      root.render(createElement(MeetingsProvider, null, createElement(Companion)));
+    });
+    await flush();
+    calls = [];
+
+    todayState = { calendarAccess: true, events: [], live: null };
+    await act(async () => {
+      window.__resonantPush?.("meeting.changed", null);
+    });
+    await flush();
+
+    expect(
+      calls.some(
+        (c) => c.method === "companion.mode" && (c.params as { mode?: string })?.mode === "close",
+      ),
+    ).toBe(true);
+  });
+
+  it("does not close a host-opened detect prompt against a stale idle or pre-open in-flight snapshot", async () => {
+    // Reused Companion WebView previously held an idle recording/dock state.
+    resetURL("/?view=companion&mode=dock");
+    todayState = {
+      calendarAccess: true,
+      events: [],
+      live: {
+        phase: "recording",
+        meetingId: "m-old",
+        title: "Old Call",
+        appName: "Zoom",
+        startedAt: new Date(Date.now() - 60_000).toISOString(),
+      },
+    };
+    await act(async () => {
+      root.render(createElement(MeetingsProvider, null, createElement(Companion)));
+    });
+    await flush();
+
+    // Old call stops -> snapshot becomes idle; dock auto-closes.
+    todayState = { calendarAccess: true, events: [], live: null };
+    await act(async () => {
+      window.__resonantPush?.("meeting.changed", null);
+    });
+    await flush();
+    calls = [];
+
+    // Mock queued deferred responses for the next two meetings.today calls:
+    // #1 (pre-open idle refresh) resolves AFTER #2 (host-open refresh) is requested.
+    const pendingToday: Array<(json: string) => void> = [];
+    const handler = window.webkit?.messageHandlers?.resonant;
+    if (!handler) throw new Error("missing resonant handler");
+    const origPost = handler.postMessage;
+    handler.postMessage = vi.fn(async (msg: { method: string; params: unknown }) => {
+      if (msg.method === "meetings.today" && pendingToday.length < 2) {
+        calls.push(msg);
+        return await new Promise<string>((resolve) => {
+          pendingToday.push(resolve);
+        });
+      }
+      return origPost(msg);
+    });
+
+    // An idle refresh starts before the host opens detect.
+    await act(async () => {
+      window.__resonantPush?.("meeting.changed", null);
+    });
+    expect(pendingToday).toHaveLength(1);
+
+    // Host pushes companion.mode = detect before the pre-open refresh resolves,
+    // which immediately requests a newer sequenced meetings.today refresh (#2).
+    await act(async () => {
+      window.__resonantPush?.("companion.mode", { mode: "detect" });
+    });
+    await flush();
+    expect(pendingToday).toHaveLength(2);
+
+    // Pre-open idle refresh #1 now lands: it must be ignored without closing the prompt.
+    await act(async () => {
+      pendingToday[0](JSON.stringify({ calendarAccess: true, events: [], live: null }));
+    });
+    await flush();
+
+    expect(
+      calls.some(
+        (c) => c.method === "companion.mode" && (c.params as { mode?: string })?.mode === "close",
+      ),
+    ).toBe(false);
+
+    // Host-open refresh #2 lands with the fresh detecting snapshot -> DetectCard stays open.
+    todayState = {
+      calendarAccess: true,
+      events: [],
+      live: {
+        phase: "detecting",
+        title: "Meet - abc-defg-hij",
+        appName: "Google Meet",
+        startedAt: null,
+      },
+    };
+    await act(async () => {
+      pendingToday[1](JSON.stringify(todayState));
+    });
+    await flush();
+
+    expect(host.querySelector(".comp-detect")).not.toBeNull();
+    expect(
+      calls.some(
+        (c) => c.method === "companion.mode" && (c.params as { mode?: string })?.mode === "close",
+      ),
+    ).toBe(false);
+
+    // Once a subsequent refresh confirms idle, it closes cleanly.
+    todayState = { calendarAccess: true, events: [], live: null };
+    await act(async () => {
+      window.__resonantPush?.("meeting.changed", null);
+    });
+    await flush();
+
+    expect(
+      calls.some(
+        (c) => c.method === "companion.mode" && (c.params as { mode?: string })?.mode === "close",
+      ),
+    ).toBe(true);
+  });
+
+  it("does not reopen detect over a host-opened dock transition against a stale detecting snapshot", async () => {
+    resetURL("/?view=companion&mode=detect");
+    todayState = {
+      calendarAccess: true,
+      events: [],
+      live: {
+        phase: "detecting",
+        title: "Meet - abc-defg-hij",
+        appName: "Google Meet",
+        startedAt: null,
+      },
+    };
+    await act(async () => {
+      root.render(createElement(MeetingsProvider, null, createElement(Companion)));
+    });
+    await flush();
+    expect(host.querySelector(".comp-detect")).not.toBeNull();
+    calls = [];
+
+    const pendingToday: Array<(json: string) => void> = [];
+    const handler = window.webkit?.messageHandlers?.resonant;
+    if (!handler) throw new Error("missing resonant handler");
+    const origPost = handler.postMessage;
+    handler.postMessage = vi.fn(async (msg: { method: string; params: unknown }) => {
+      if (msg.method === "meetings.today" && pendingToday.length < 2) {
+        calls.push(msg);
+        return await new Promise<string>((resolve) => {
+          pendingToday.push(resolve);
+        });
+      }
+      return origPost(msg);
+    });
+
+    // Stale detecting refresh begins before the host switches Companion to dock.
+    await act(async () => {
+      window.__resonantPush?.("meeting.changed", null);
+    });
+    expect(pendingToday).toHaveLength(1);
+
+    // Host switches Companion to dock after recording starts; requests a newer refresh (#2).
+    await act(async () => {
+      window.__resonantPush?.("companion.mode", { mode: "dock" });
+    });
+    await flush();
+    expect(pendingToday).toHaveLength(2);
+
+    // Pre-transition stale detecting snapshot #1 lands: must NOT reopen detect.
+    await act(async () => {
+      pendingToday[0](JSON.stringify(todayState));
+    });
+    await flush();
+
+    expect(
+      calls.some(
+        (c) => c.method === "companion.mode" && (c.params as { mode?: string })?.mode === "detect",
+      ),
+    ).toBe(false);
+
+    // Post-transition refresh #2 lands with active recording -> dock pill renders cleanly.
+    todayState = {
+      calendarAccess: true,
+      events: [],
+      live: {
+        phase: "recording",
+        meetingId: "m-new",
+        title: "Meet - abc-defg-hij",
+        appName: "Google Meet",
+        startedAt: new Date().toISOString(),
+      },
+    };
+    await act(async () => {
+      pendingToday[1](JSON.stringify(todayState));
+    });
+    await flush();
+
+    expect(
+      calls.some(
+        (c) => c.method === "companion.mode" && (c.params as { mode?: string })?.mode === "detect",
+      ),
+    ).toBe(false);
+    expect(host.querySelector(".comp-pill")).not.toBeNull();
+  });
+
+  it("does not close companion after async calendar dismissal when a newer detected prompt or retryable error arrives", async () => {
+    // Case A: Newer detected prompt lands with the deferred meetings.dismiss response.
+    resetURL("/?view=companion&mode=detect");
+    todayState = {
+      calendarAccess: true,
+      events: [
+        {
+          id: "ev-stale-1",
+          title: "Stale Standup",
+          start: new Date(Date.now() - 5 * 60_000).toISOString(),
+          end: new Date(Date.now() + 25 * 60_000).toISOString(),
+          url: "https://meet.google.com/aaa-bbbb-ccc",
+          attendees: 3,
+        },
+      ],
+      live: null,
+    };
+    await act(async () => {
+      root.render(createElement(MeetingsProvider, null, createElement(Companion)));
+    });
+    await flush();
+    expect(host.querySelector(".comp-detect")).not.toBeNull();
+    calls = [];
+
+    let resolveDismissA: ((json: string) => void) | null = null;
+    const handler = window.webkit?.messageHandlers?.resonant;
+    if (!handler) throw new Error("missing resonant handler");
+    const origPost = handler.postMessage;
+    handler.postMessage = vi.fn(async (msg: { method: string; params: unknown }) => {
+      calls.push(msg);
+      if (msg.method === "meetings.dismiss") {
+        return await new Promise<string>((resolve) => {
+          resolveDismissA = resolve;
+        });
+      }
+      return origPost(msg);
+    });
+
+    const notNowA = host.querySelector('button[aria-label="Not now"]') as HTMLButtonElement;
+    expect(notNowA).not.toBeNull();
+    await act(async () => { notNowA.click(); });
+    expect(resolveDismissA).not.toBeNull();
+
+    const newerDetect = {
+      calendarAccess: true,
+      events: [],
+      live: {
+        phase: "detecting",
+        title: "Meet - xyz-uvwx-rst",
+        appName: "Google Meet",
+        startedAt: null,
+      },
+    };
+    await act(async () => {
+      resolveDismissA!(JSON.stringify(newerDetect));
+    });
+    await flush();
+
+    expect(
+      calls.some(
+        (c) => c.method === "companion.mode" && (c.params as { mode?: string })?.mode === "close",
+      ),
+    ).toBe(false);
+    expect(host.querySelector(".comp-detect")).not.toBeNull();
+
+    // Case B: Retryable error is preserved in the deferred meetings.dismiss response.
+    act(() => root.unmount());
+    root = createRoot(host);
+    resetURL("/?view=companion&mode=detect");
+    todayState = {
+      calendarAccess: true,
+      events: [
+        {
+          id: "ev-stale-2",
+          title: "Retry Call",
+          start: new Date(Date.now() - 5 * 60_000).toISOString(),
+          end: new Date(Date.now() + 25 * 60_000).toISOString(),
+          url: "https://zoom.us/j/555123",
+          attendees: 2,
+        },
+      ],
+      live: null,
+    };
+    handler.postMessage = origPost;
+    await act(async () => {
+      root.render(createElement(MeetingsProvider, null, createElement(Companion)));
+    });
+    await flush();
+    expect(host.querySelector(".comp-detect")).not.toBeNull();
+    calls = [];
+
+    let resolveDismissB: ((json: string) => void) | null = null;
+    handler.postMessage = vi.fn(async (msg: { method: string; params: unknown }) => {
+      calls.push(msg);
+      if (msg.method === "meetings.dismiss") {
+        return await new Promise<string>((resolve) => {
+          resolveDismissB = resolve;
+        });
+      }
+      return origPost(msg);
+    });
+
+    const notNowB = host.querySelector('button[aria-label="Not now"]') as HTMLButtonElement;
+    expect(notNowB).not.toBeNull();
+    await act(async () => { notNowB.click(); });
+    expect(resolveDismissB).not.toBeNull();
+
+    const preservedError = {
+      calendarAccess: true,
+      events: [],
+      live: {
+        phase: "error",
+        title: "Zoom Call",
+        appName: "Zoom",
+        error: "Transcription failed",
+        startedAt: null,
+      },
+    };
+    await act(async () => {
+      resolveDismissB!(JSON.stringify(preservedError));
+    });
+    await flush();
+
+    expect(
+      calls.some(
+        (c) => c.method === "companion.mode" && (c.params as { mode?: string })?.mode === "close",
+      ),
+    ).toBe(false);
+    expect(host.querySelector(".comp-detect.is-err")).not.toBeNull();
+  });
+
+  it("hides DetectCard during active recording and starting phases", async () => {
+    resetURL("?mode=detect");
+
+    // Recording phase in native runtime must not render DetectCard.
+    todayState = {
+      ...todayState,
+      live: {
+        ...todayState.live!,
+        phase: "recording",
+      },
+    };
+    await act(async () => {
+      root.render(createElement(MeetingsProvider, null, createElement(Companion)));
+    });
+    await flush();
+    expect(host.querySelector(".comp-detect")).toBeNull();
+    expect(host.innerHTML).toBe("");
+
+    // Starting phase in native runtime must also not render DetectCard.
+    todayState = {
+      ...todayState,
+      live: {
+        ...todayState.live!,
+        phase: "starting",
+      },
+    };
+    await act(async () => {
+      root.unmount();
+      root = createRoot(host);
+      root.render(createElement(MeetingsProvider, null, createElement(Companion)));
+    });
+    await flush();
+    expect(host.querySelector(".comp-detect")).toBeNull();
+    expect(host.innerHTML).toBe("");
+
+    // Detecting phase still renders DetectCard normally.
+    todayState = {
+      ...todayState,
+      live: {
+        phase: "detecting",
+        meetingId: null,
+        title: "Standup",
+        appName: "Google Meet",
+        startedAt: null,
+        status: null,
+        paused: false,
+        activeSeconds: null,
+        clockStartedAt: null,
+        eventId: null,
+        detectUrl: "https://meet.google.com/abc-defg-hij",
+      },
+    };
+    await act(async () => {
+      root.unmount();
+      root = createRoot(host);
+      root.render(createElement(MeetingsProvider, null, createElement(Companion)));
+    });
+    await flush();
+    expect(host.querySelector(".comp-detect")).not.toBeNull();
   });
 });

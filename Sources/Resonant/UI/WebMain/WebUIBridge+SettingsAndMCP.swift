@@ -135,6 +135,7 @@ extension WebUIBridge {
         var glassPillClearGlass: Bool = false
         var glassCircleEnabled: Bool = false
         var glassCircleHideWhenIdle: Bool = false
+        var glassCirclePositionPinned: Bool = false
         var isGlassCircleAtHome: Bool = true
         var labsAllIndicatorsEnabled: Bool = false
         var labsMeetingTagsEnabled: Bool = false
@@ -191,6 +192,7 @@ extension WebUIBridge {
         var polishLevelChat: String = "clean"
         var polishLevelEmail: String = "clean"
         var polishLevelOther: String = "clean"
+        var writingStyleRules: [WritingStyleRule] = []
         var dictationFinishingMode: String = "balanced"
         var selectionTransformEnabled: Bool = false
         var emailSignoffName: String? = nil
@@ -203,6 +205,7 @@ extension WebUIBridge {
         var meetingEnhancementMode: String = "automatic"
         var meetingAutoOpenEnhancedNotes: Bool = false
         var meetingAutoOpenFloatingNotes: Bool = false
+        var meetingAutoOpenLiveNotes: Bool = true
         var meetingVoiceprintLearningEnabled: Bool = true
         var meetingWebhookEnabled: Bool = false
         var meetingWebhookURL: String = ""
@@ -433,6 +436,7 @@ extension WebUIBridge {
             return mcpStatus(appState: appState)
 
         case "mcp.refresh":
+            MCPManager.MCPClient.invalidateInstalledClientsCache()
             await appState.mcpManager.refresh()
             return mcpStatus(appState: appState)
 
@@ -441,10 +445,12 @@ extension WebUIBridge {
             guard appState.settingsManager.mcpServerEnabled, let id else {
                 throw BridgeError(errorDescription: "mcp.register needs MCP on and an id")
             }
+            MCPManager.MCPClient.invalidateInstalledClientsCache()
             await appState.mcpManager.register(clientID: id)
             return Self.makeMCPCheck(await appState.mcpManager.check())
 
         case "mcp.check":
+            MCPManager.MCPClient.invalidateInstalledClientsCache()
             if appState.settingsManager.mcpServerEnabled { await appState.mcpManager.refresh() }
             let report = await appState.mcpManager.check()
             return Self.makeMCPCheck(report)
@@ -463,10 +469,14 @@ extension WebUIBridge {
             let prevPinnedDisplayId = settings.pinnedDisplayId
 
             var remainingPatch = patch
+            let requestedHipaaMode = remainingPatch.removeValue(forKey: "hipaaMode") as? Bool
             let requestedAnalyticsEnabled = remainingPatch.removeValue(forKey: "analyticsEnabled") as? Bool
             let requestedBetaUpdates = remainingPatch.removeValue(forKey: "betaUpdates") as? Bool
             let requestedExtendedTelemetry = remainingPatch.removeValue(forKey: "extendedTelemetryEnabled") as? Bool
 
+            if let enabled = requestedHipaaMode, settings.hipaaMode != enabled {
+                settings.hipaaMode = enabled
+            }
             if let enabled = requestedAnalyticsEnabled {
                 appState.setAnalyticsEnabled(enabled)
             }
@@ -620,6 +630,17 @@ extension WebUIBridge {
             }
             if settings.pinnedDisplayId != prevPinnedDisplayId {
                 appState.repositionAllIndicatorsForDisplayChange()
+            }
+            if let soundsEnabled = patch["soundsEnabled"] as? Bool {
+                appState.audioCuePlayer.enabled = soundsEnabled
+                appState.audioCuePlayer.volume = Float(settings.soundsVolume)
+                if soundsEnabled {
+                    appState.audioCuePlayer.prewarm()
+                } else {
+                    appState.audioCuePlayer.tearDown()
+                }
+            } else if patch["soundsVolume"] != nil {
+                appState.audioCuePlayer.volume = Float(settings.soundsVolume)
             }
             return fullSettings(appState: appState, detectedSelfEmails: detected)
 
@@ -1083,18 +1104,28 @@ extension WebUIBridge {
             async let runTask: Void = monitor.run(deviceUID: uid) { active in
                 appState?.setSettingsMicrophoneMeterActive(active)
             }
+            struct MicTestLevelPayload: Encodable {
+                let level: Double
+                let status: String
+            }
+            var lastQuantizedMilli = -1
+            var lastStatusRaw: String?
             while !Task.isCancelled {
                 guard let self, !self.lifecycle.isTornDown, self.lifecycle.isVisible else { break }
-                struct MicTestLevelPayload: Encodable {
-                    let level: Double
-                    let status: String
+                let perceptual = Self.perceptualMicLevel(monitor.level)
+                let quantizedMilli = Int((perceptual * 1000).rounded())
+                let statusRaw = monitor.status.rawValue
+                if quantizedMilli != lastQuantizedMilli || statusRaw != lastStatusRaw {
+                    lastQuantizedMilli = quantizedMilli
+                    lastStatusRaw = statusRaw
+                    self.push("mic.testLevel", payload: MicTestLevelPayload(
+                        level: perceptual,
+                        status: statusRaw
+                    ))
                 }
-                self.push("mic.testLevel", payload: MicTestLevelPayload(
-                    level: Self.perceptualMicLevel(monitor.level),
-                    status: monitor.status.rawValue
-                ))
                 try? await Task.sleep(for: .milliseconds(100))
             }
+            monitor.stop()
             _ = await runTask
         }
     }
@@ -1332,6 +1363,7 @@ extension WebUIBridge {
             glassPillClearGlass: settings.glassPillClearGlass,
             glassCircleEnabled: settings.glassCircleEnabled,
             glassCircleHideWhenIdle: settings.glassCircleHideWhenIdle,
+            glassCirclePositionPinned: settings.glassCirclePositionPinned,
             isGlassCircleAtHome: settings.isGlassCircleAtHome,
             labsAllIndicatorsEnabled: settings.labsAllIndicatorsEnabled,
             labsMeetingTagsEnabled: settings.labsMeetingTagsEnabled,
@@ -1383,6 +1415,7 @@ extension WebUIBridge {
             polishLevelChat: settings.polishLevelChat.rawValue,
             polishLevelEmail: settings.polishLevelEmail.rawValue,
             polishLevelOther: settings.polishLevelOther.rawValue,
+            writingStyleRules: settings.writingStyleRules,
             dictationFinishingMode: settings.dictationFinishingMode.rawValue,
             selectionTransformEnabled: settings.selectionTransformEnabled,
             emailSignoffName: settings.emailSignoffName,
@@ -1394,6 +1427,7 @@ extension WebUIBridge {
             meetingEnhancementMode: settings.meetingEnhancementMode.rawValue,
             meetingAutoOpenEnhancedNotes: settings.meetingAutoOpenEnhancedNotes,
             meetingAutoOpenFloatingNotes: settings.meetingAutoOpenFloatingNotes,
+            meetingAutoOpenLiveNotes: settings.meetingAutoOpenLiveNotes,
             meetingVoiceprintLearningEnabled: settings.meetingVoiceprintLearningEnabled,
             meetingWebhookEnabled: settings.meetingWebhookEnabled,
             meetingWebhookURL: settings.meetingWebhookURL,
@@ -1473,6 +1507,7 @@ extension WebUIBridge {
             let raw = patch["pinnedDisplayId"]
             if raw == nil || raw is NSNull {
                 settings.pinnedDisplayId = nil
+                settings.glassCircleDisplayID = nil
             } else if raw is Bool {
                 // Ignore booleans (ObjC bridges Bool to NSNumber).
             } else if let intVal = raw as? Int, intVal > 0 {
@@ -1490,6 +1525,7 @@ extension WebUIBridge {
         if let v = patch["glassPillClearGlass"] as? Bool { settings.glassPillClearGlass = v }
         if let v = patch["glassCircleEnabled"] as? Bool { settings.glassCircleEnabled = v }
         if let v = patch["glassCircleHideWhenIdle"] as? Bool { settings.glassCircleHideWhenIdle = v }
+        if let v = patch["glassCirclePositionPinned"] as? Bool { settings.glassCirclePositionPinned = v }
         if patch["resetGlassCirclePosition"] as? Bool == true {
             settings.resetGlassCirclePosition(postNotification: false)
             AnalyticsManager.shared.recordGlassCircleReset(source: "settings")
@@ -1520,6 +1556,9 @@ extension WebUIBridge {
         autoEnableExtendedTelemetry: Bool = true
     ) {
         let prevLabs = settings.currentLabsFlags
+        if let v = patch["hipaaMode"] as? Bool, settings.hipaaMode != v {
+            settings.hipaaMode = v
+        }
         if let v = patch["analyticsEnabled"] as? Bool {
             settings.analyticsEnabled = v
             if !v { settings.extendedTelemetryEnabled = false }
@@ -1645,6 +1684,10 @@ extension WebUIBridge {
         if let raw = patch["polishLevelChat"] as? String, let lvl = DictationPolishLevel(rawValue: raw) { settings.polishLevelChat = lvl }
         if let raw = patch["polishLevelEmail"] as? String, let lvl = DictationPolishLevel(rawValue: raw) { settings.polishLevelEmail = lvl }
         if let raw = patch["polishLevelOther"] as? String, let lvl = DictationPolishLevel(rawValue: raw) { settings.polishLevelOther = lvl }
+        if let rawRules = patch["writingStyleRules"],
+           let decodedRules = WritingStyleRuleEngine.decode(jsonObject: rawRules) {
+            settings.writingStyleRules = decodedRules
+        }
         if let raw = patch["dictationFinishingMode"] as? String, let mode = DictationFinishingMode(rawValue: raw) {
             settings.dictationFinishingMode = mode
         }
@@ -1664,6 +1707,7 @@ extension WebUIBridge {
         }
         if let v = patch["meetingAutoOpenEnhancedNotes"] as? Bool { settings.meetingAutoOpenEnhancedNotes = v }
         if let v = patch["meetingAutoOpenFloatingNotes"] as? Bool { settings.meetingAutoOpenFloatingNotes = v }
+        if let v = patch["meetingAutoOpenLiveNotes"] as? Bool { settings.meetingAutoOpenLiveNotes = v }
         if let v = patch["meetingVoiceprintLearningEnabled"] as? Bool { settings.meetingVoiceprintLearningEnabled = v }
         if let v = patch["meetingWebhookEnabled"] as? Bool { settings.meetingWebhookEnabled = v }
         if let v = patch["meetingWebhookURL"] as? String { settings.meetingWebhookURL = v }

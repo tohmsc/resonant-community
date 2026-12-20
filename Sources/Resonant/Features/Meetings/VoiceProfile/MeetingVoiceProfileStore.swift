@@ -48,6 +48,17 @@ struct MeetingVoiceProfileStore {
         fileManager.fileExists(atPath: enrollmentURL.path)
     }
 
+    private struct CachedWeSpeakerEmbedding: Codable {
+        let version: Int
+        let enrollmentFileName: String
+        let fileSize: UInt64
+        let modifiedAt: TimeInterval
+        let embedding: [Float]
+    }
+
+    private static let weSpeakerCacheVersion = 1
+    private static let weSpeakerEmbeddingDimension = 256
+
     @discardableResult
     func saveEnrollment(from sourceURL: URL) throws -> URL {
         try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
@@ -60,6 +71,7 @@ struct MeetingVoiceProfileStore {
            fileManager.fileExists(atPath: legacyEnrollmentURL.path) {
             try fileManager.removeItem(at: legacyEnrollmentURL)
         }
+        invalidateCachedWeSpeakerEmbeddings()
         try fileManager.copyItem(at: sourceURL, to: destination)
         return destination
     }
@@ -75,6 +87,7 @@ struct MeetingVoiceProfileStore {
 
         do {
             try fileManager.copyItem(at: sourceURL, to: destination)
+            invalidateCachedWeSpeakerEmbeddings()
             return destination
         } catch {
             if fileManager.fileExists(atPath: destination.path) {
@@ -91,6 +104,66 @@ struct MeetingVoiceProfileStore {
         }
         for candidate in candidates where fileManager.fileExists(atPath: candidate.path) {
             try fileManager.removeItem(at: candidate)
+        }
+        invalidateCachedWeSpeakerEmbeddings()
+    }
+
+    func cachedWeSpeakerEmbedding() -> [Float]? {
+        let url = enrollmentURL
+        guard let fingerprint = enrollmentFileFingerprint(at: url) else {
+            return nil
+        }
+        let sidecarURL = weSpeakerCacheURL(for: url)
+        guard let data = try? Data(contentsOf: sidecarURL),
+              let cached = try? JSONDecoder().decode(CachedWeSpeakerEmbedding.self, from: data),
+              cached.version == Self.weSpeakerCacheVersion,
+              cached.enrollmentFileName == url.lastPathComponent,
+              cached.fileSize == fingerprint.fileSize,
+              abs(cached.modifiedAt - fingerprint.modifiedAt) < 0.001,
+              cached.embedding.count == Self.weSpeakerEmbeddingDimension else {
+            return nil
+        }
+        return cached.embedding
+    }
+
+    func saveCachedWeSpeakerEmbedding(_ embedding: [Float]) {
+        guard embedding.count == Self.weSpeakerEmbeddingDimension else { return }
+        let url = enrollmentURL
+        guard let fingerprint = enrollmentFileFingerprint(at: url) else { return }
+        let payload = CachedWeSpeakerEmbedding(
+            version: Self.weSpeakerCacheVersion,
+            enrollmentFileName: url.lastPathComponent,
+            fileSize: fingerprint.fileSize,
+            modifiedAt: fingerprint.modifiedAt,
+            embedding: embedding
+        )
+        guard let data = try? JSONEncoder().encode(payload) else { return }
+        let sidecarURL = weSpeakerCacheURL(for: url)
+        try? fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
+        try? data.write(to: sidecarURL, options: .atomic)
+    }
+
+    private func weSpeakerCacheURL(for enrollmentURL: URL) -> URL {
+        rootURL.appendingPathComponent(
+            "\(enrollmentURL.lastPathComponent).wespeaker-embedding.json",
+            isDirectory: false
+        )
+    }
+
+    private func enrollmentFileFingerprint(at url: URL) -> (fileSize: UInt64, modifiedAt: TimeInterval)? {
+        guard fileManager.fileExists(atPath: url.path),
+              let attributes = try? fileManager.attributesOfItem(atPath: url.path),
+              let fileSize = (attributes[.size] as? NSNumber)?.uint64Value else {
+            return nil
+        }
+        let modifiedAt = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return (fileSize, modifiedAt)
+    }
+
+    private func invalidateCachedWeSpeakerEmbeddings() {
+        try? fileManager.removeItem(at: weSpeakerCacheURL(for: preferredEnrollmentURL))
+        if enrollmentFileName == "local-user-voice-profile.caf" {
+            try? fileManager.removeItem(at: weSpeakerCacheURL(for: legacyEnrollmentURL))
         }
     }
 

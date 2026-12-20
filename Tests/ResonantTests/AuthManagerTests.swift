@@ -46,6 +46,25 @@ final class AuthManagerTests: XCTestCase {
             AuthManager.preferredCallbackScheme(bundleIdentifier: "com.resonance.resonant.dev"),
             "resonantmac-dev"
         )
+        XCTAssertEqual(
+            AuthManager.preferredCallbackScheme(
+                bundleIdentifier: "org.resonant.community",
+                infoDictionary: [
+                    "ResonantDistribution": "community",
+                    "CFBundleURLTypes": [["CFBundleURLSchemes": ["resonant-community"]]],
+                ]
+            ),
+            "resonant-community"
+        )
+        XCTAssertEqual(
+            AuthManager.preferredCallbackScheme(bundleIdentifier: "org.resonant.community"),
+            "resonant-community"
+        )
+        XCTAssertEqual(
+            AuthManager.preferredCallbackScheme(bundleIdentifier: "org.resonant.community.dev"),
+            "resonant-community-dev"
+        )
+        XCTAssertTrue(AuthManager.isAppScheme(URL(string: "resonant-community://auth/callback")!))
     }
 
     func testNativeOAuthCallbackUsesPreferredAppScheme() {

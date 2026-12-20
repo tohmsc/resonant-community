@@ -71,16 +71,11 @@ enum MeetingEchoSuppressor {
             guard sysTokens.count >= minimumWordCount else { continue }
             let sysWords = Set(sysTokens)
 
-            // Check Jaccard similarity
-            if jaccard(micWords, sysWords) >= similarityThreshold {
-                return true
-            }
-
-            // Also check subset containment with overlap ratio
-            let smaller = min(micWords.count, sysWords.count)
-            let larger = max(micWords.count, sysWords.count)
-            if smaller * 2 >= larger,
-               micWords.isSubset(of: sysWords) || sysWords.isSubset(of: micWords) {
+            if matchesEchoWords(
+                micWords: micWords,
+                sysWords: sysWords,
+                similarityThreshold: similarityThreshold
+            ) {
                 return true
             }
         }
@@ -88,9 +83,21 @@ enum MeetingEchoSuppressor {
         return false
     }
 
-    // MARK: - Private
+    static func matchesEchoWords(
+        micWords: Set<String>,
+        sysWords: Set<String>,
+        similarityThreshold: Double
+    ) -> Bool {
+        if jaccard(micWords, sysWords) >= similarityThreshold {
+            return true
+        }
+        let smaller = min(micWords.count, sysWords.count)
+        let larger = max(micWords.count, sysWords.count)
+        return smaller * 2 >= larger
+            && (micWords.isSubset(of: sysWords) || sysWords.isSubset(of: micWords))
+    }
 
-    private static func normalizedTokens(_ text: String) -> [String] {
+    static func normalizedTokens(_ text: String) -> [String] {
         text.lowercased()
             .components(separatedBy: .alphanumerics.inverted)
             .filter { !$0.isEmpty }
@@ -108,7 +115,13 @@ enum MeetingEchoSuppressor {
 /// speaker bleed into the microphone does not flood the live transcript feed.
 final class MeetingLiveEchoFilter: @unchecked Sendable {
 
-    private let recentSystemUtterances = OSAllocatedUnfairLock(initialState: [MeetingUtterance]())
+    private struct CachedSystemUtterance: Sendable {
+        let timestamp: Date
+        let tokenCount: Int
+        let words: Set<String>
+    }
+
+    private let recentSystemUtterances = OSAllocatedUnfairLock(initialState: [CachedSystemUtterance]())
     private let retentionSeconds: TimeInterval
 
     init(retentionSeconds: TimeInterval = 15) {
@@ -116,8 +129,14 @@ final class MeetingLiveEchoFilter: @unchecked Sendable {
     }
 
     func recordSystemUtterance(_ utterance: MeetingUtterance) {
+        let tokens = MeetingEchoSuppressor.normalizedTokens(utterance.text)
+        let entry = CachedSystemUtterance(
+            timestamp: utterance.timestamp,
+            tokenCount: tokens.count,
+            words: Set(tokens)
+        )
         recentSystemUtterances.withLock { buffer in
-            buffer.append(utterance)
+            buffer.append(entry)
             let cutoff = utterance.timestamp.addingTimeInterval(-retentionSeconds)
             if let firstValidIndex = buffer.firstIndex(where: { $0.timestamp >= cutoff }),
                firstValidIndex > 0 {
@@ -134,13 +153,28 @@ final class MeetingLiveEchoFilter: @unchecked Sendable {
     ) -> Bool {
         let snapshot = recentSystemUtterances.withLock { $0 }
         guard !snapshot.isEmpty else { return false }
-        return MeetingEchoSuppressor.isEchoOfAnySystemUtterance(
-            mic: utterance,
-            systemUtterances: snapshot,
-            window: window,
-            similarityThreshold: similarityThreshold,
-            minimumWordCount: minimumWordCount
-        )
+        let micTokens = MeetingEchoSuppressor.normalizedTokens(utterance.text)
+        guard micTokens.count >= minimumWordCount else { return false }
+        let micWords = Set(micTokens)
+
+        for sys in snapshot.reversed() {
+            let timeDelta = abs(utterance.timestamp.timeIntervalSince(sys.timestamp))
+            guard timeDelta <= window else {
+                if sys.timestamp < utterance.timestamp.addingTimeInterval(-window) {
+                    break
+                }
+                continue
+            }
+            guard sys.tokenCount >= minimumWordCount else { continue }
+            if MeetingEchoSuppressor.matchesEchoWords(
+                micWords: micWords,
+                sysWords: sys.words,
+                similarityThreshold: similarityThreshold
+            ) {
+                return true
+            }
+        }
+        return false
     }
 
     func reset() {
@@ -164,10 +198,15 @@ final class MeetingAcousticEchoGate: @unchecked Sendable {
         let peakRMS: Float
     }
 
+    private struct CachedSystemWords: Sendable {
+        let words: Set<String>
+        let timestamp: Date
+    }
+
     private struct State: Sendable {
         var systemBuckets: [EnergyBucket] = []
         var micBuckets: [EnergyBucket] = []
-        var recentSystemUtterances: [(text: String, timestamp: Date)] = []
+        var recentSystemUtterances: [CachedSystemWords] = []
     }
 
     private static let bucketSeconds: TimeInterval = 0.05 // 50 ms
@@ -189,8 +228,9 @@ final class MeetingAcousticEchoGate: @unchecked Sendable {
     }
 
     func recordSystemUtterance(_ utterance: MeetingUtterance) {
+        let wordSet = Set(MeetingEchoSuppressor.normalizedTokens(utterance.text))
         state.withLock { s in
-            s.recentSystemUtterances.append((text: utterance.text, timestamp: utterance.timestamp))
+            s.recentSystemUtterances.append(CachedSystemWords(words: wordSet, timestamp: utterance.timestamp))
             let cutoff = utterance.timestamp.addingTimeInterval(-Self.historySeconds)
             if let firstValid = s.recentSystemUtterances.firstIndex(where: { $0.timestamp >= cutoff }),
                firstValid > 0 {
@@ -205,7 +245,7 @@ final class MeetingAcousticEchoGate: @unchecked Sendable {
         micStartUptime: TimeInterval,
         micEndUptime: TimeInterval
     ) -> Bool {
-        let micWords = normalizedWordArray(micText)
+        let micWords = MeetingEchoSuppressor.normalizedTokens(micText)
         guard !micWords.isEmpty, micWords.count < 4 else { return false }
         let micWordSet = Set(micWords)
 
@@ -215,8 +255,7 @@ final class MeetingAcousticEchoGate: @unchecked Sendable {
         let hasLexicalMatch = snapshot.recentSystemUtterances.contains { sys in
             let delta = micTimestamp.timeIntervalSince(sys.timestamp)
             guard delta >= -0.4 && delta <= 2.0 else { return false }
-            let sysWords = Set(normalizedWordArray(sys.text))
-            return !sysWords.isEmpty && micWordSet.isSubset(of: sysWords)
+            return !sys.words.isEmpty && micWordSet.isSubset(of: sys.words)
         }
         guard hasLexicalMatch else { return false }
 
@@ -333,11 +372,5 @@ final class MeetingAcousticEchoGate: @unchecked Sendable {
            firstValid > 0 {
             buckets.removeFirst(firstValid)
         }
-    }
-
-    private func normalizedWordArray(_ text: String) -> [String] {
-        text.lowercased()
-            .components(separatedBy: .alphanumerics.inverted)
-            .filter { !$0.isEmpty }
     }
 }

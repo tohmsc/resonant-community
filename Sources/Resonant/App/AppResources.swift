@@ -3,6 +3,12 @@ import Foundation
 enum AppResources {
     static let appBundleName = "Resonant_Resonant.bundle"
 
+    private final class BundleAnchor {}
+
+    private static var defaultContainingBundleURL: URL {
+        Bundle(for: BundleAnchor.self).bundleURL
+    }
+
     static func bundle(named bundleName: String) -> Bundle? {
         guard let bundleURL = resolvedBundleURL(named: bundleName) else {
             return nil
@@ -15,14 +21,33 @@ enum AppResources {
         named bundleName: String,
         mainBundleResourceURL: URL? = Bundle.main.resourceURL,
         mainBundleURL: URL = Bundle.main.bundleURL,
-        executableURL: URL? = Bundle.main.executableURL
+        executableURL: URL? = Bundle.main.executableURL,
+        containingBundleURL: URL? = nil
     ) -> [URL] {
+        let effectiveContainingBundleURL: URL?
+        if let containingBundleURL {
+            effectiveContainingBundleURL = containingBundleURL
+        } else if mainBundleURL == Bundle.main.bundleURL,
+                  mainBundleResourceURL == Bundle.main.resourceURL,
+                  executableURL == Bundle.main.executableURL {
+            effectiveContainingBundleURL = defaultContainingBundleURL
+        } else {
+            effectiveContainingBundleURL = nil
+        }
+
+        let testContainingBundleURL = effectiveContainingBundleURL.flatMap {
+            $0.pathExtension == "xctest" ? $0 : nil
+        }
+
         let rawCandidates: [URL?] = [
             mainBundleResourceURL?.appendingPathComponent(bundleName, isDirectory: true),
             mainBundleURL.appendingPathComponent("Contents/Resources/\(bundleName)", isDirectory: true),
             executableURL?.deletingLastPathComponent().appendingPathComponent(bundleName, isDirectory: true),
             executableURL?.resolvingSymlinksInPath().deletingLastPathComponent().appendingPathComponent(bundleName, isDirectory: true),
             mainBundleURL.appendingPathComponent(bundleName, isDirectory: true),
+            testContainingBundleURL?.appendingPathComponent("Contents/Resources/\(bundleName)", isDirectory: true),
+            testContainingBundleURL?.appendingPathComponent(bundleName, isDirectory: true),
+            testContainingBundleURL?.deletingLastPathComponent().appendingPathComponent(bundleName, isDirectory: true),
         ]
 
         var seenPaths = Set<String>()
@@ -40,13 +65,15 @@ enum AppResources {
         named bundleName: String,
         mainBundleResourceURL: URL? = Bundle.main.resourceURL,
         mainBundleURL: URL = Bundle.main.bundleURL,
-        executableURL: URL? = Bundle.main.executableURL
+        executableURL: URL? = Bundle.main.executableURL,
+        containingBundleURL: URL? = nil
     ) -> URL? {
         candidateBundleURLs(
             named: bundleName,
             mainBundleResourceURL: mainBundleResourceURL,
             mainBundleURL: mainBundleURL,
-            executableURL: executableURL
+            executableURL: executableURL,
+            containingBundleURL: containingBundleURL
         ).first(where: { FileManager.default.fileExists(atPath: $0.path) })
     }
 
@@ -60,7 +87,8 @@ enum AppResources {
         inBundleNamed bundleName: String = appBundleName,
         mainBundleResourceURL: URL? = Bundle.main.resourceURL,
         mainBundleURL: URL = Bundle.main.bundleURL,
-        executableURL: URL? = Bundle.main.executableURL
+        executableURL: URL? = Bundle.main.executableURL,
+        containingBundleURL: URL? = nil
     ) -> URL? {
         let fileManager = FileManager.default
         let fileName = ext.isEmpty ? name : "\(name).\(ext)"
@@ -74,7 +102,8 @@ enum AppResources {
             named: bundleName,
             mainBundleResourceURL: mainBundleResourceURL,
             mainBundleURL: mainBundleURL,
-            executableURL: executableURL
+            executableURL: executableURL,
+            containingBundleURL: containingBundleURL
         )
 
         for candidate in candidates where fileManager.fileExists(atPath: candidate.path) {

@@ -114,7 +114,7 @@ enum MeetingIntelligenceService {
                         context: context,
                         localBaseline: localBaseline
                     ),
-                    summaryLine: firstSummarySentence(from: validated) ?? localBaseline.summaryLine,
+                    summaryLine: MeetingSummaryGist.summary(forMarkdown: validated, title: context.title),
                     engineName: enhanced.engineLabel,
                     templateID: template.id,
                     templateName: template.name,
@@ -147,7 +147,7 @@ enum MeetingIntelligenceService {
                         context: context,
                         localBaseline: localBaseline
                     ),
-                    summaryLine: localBaseline.summaryLine,
+                    summaryLine: MeetingSummaryGist.summary(forMarkdown: refined, title: context.title),
                     engineName: "Apple Intelligence (On-Device)",
                     templateID: template.id,
                     templateName: template.name,
@@ -181,7 +181,7 @@ enum MeetingIntelligenceService {
                         context: context,
                         localBaseline: localBaseline
                     ),
-                    summaryLine: firstSummarySentence(from: cloudText) ?? localBaseline.summaryLine,
+                    summaryLine: MeetingSummaryGist.summary(forMarkdown: cloudText, title: context.title),
                     engineName: "Cloud AI",
                     templateID: template.id,
                     templateName: template.name,
@@ -212,7 +212,7 @@ enum MeetingIntelligenceService {
                     context: context,
                     localBaseline: localBaseline
                 ),
-                summaryLine: localBaseline.summaryLine,
+                summaryLine: MeetingSummaryGist.summary(forMarkdown: refined, title: context.title),
                 engineName: "Apple Intelligence (On-Device)",
                 templateID: template.id,
                 templateName: template.name,
@@ -744,6 +744,10 @@ enum MeetingIntelligenceService {
         let attendeesLine = context.attendees.isEmpty
             ? ""
             : "\nAttendees: \(context.attendees.joined(separator: ", "))"
+        let trimmedBaseline = localBaseline.summaryLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        let localSummaryBlock = trimmedBaseline.isEmpty
+            ? ""
+            : "\n\nLocal summary reference:\n\(trimmedBaseline)"
         return """
         Enhance these meeting notes using the "\(template.name)" template.
         Rules:
@@ -762,23 +766,10 @@ enum MeetingIntelligenceService {
         Meeting title: \(context.title)\(attendeesLine)
 
         Human notes:
-        \(context.humanNotes.isEmpty ? "(None)" : context.humanNotes)
-
-        Local summary reference:
-        \(localBaseline.summaryLine)
+        \(context.humanNotes.isEmpty ? "(None)" : context.humanNotes)\(localSummaryBlock)
 
         Transcript:
         \(context.plainTranscriptText)
         """
-    }
-
-    private static func firstSummarySentence(from markdown: String) -> String? {
-        for rawLine in markdown.components(separatedBy: .newlines) {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty && !trimmed.hasPrefix("#") && !trimmed.hasPrefix("- ") {
-                return trimmed
-            }
-        }
-        return nil
     }
 }

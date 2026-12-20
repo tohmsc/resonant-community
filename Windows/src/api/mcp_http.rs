@@ -10,11 +10,19 @@ use axum::routing::{get, post};
 use axum::Router;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
-use tokio::net::TcpListener;
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::futures::OwnedNotified;
+use tokio::sync::Notify;
 use url::Url;
 use uuid::Uuid;
 
@@ -27,8 +35,10 @@ pub struct MCPHttpConfig {
     pub dot_resonant_dir: PathBuf,
     pub db_path: PathBuf,
     pub archive_dir: PathBuf,
+    pub settings_path: Option<PathBuf>,
     pub hipaa_mode: bool,
     pub secret_path_enabled: bool,
+    pub bind_all_interfaces: bool,
     pub public_origin: Option<String>,
     pub port: u16,
     pub auth: Arc<MCPAuthManager>,
@@ -39,8 +49,10 @@ pub struct MCPHttpConfig {
 struct MCPHttpState {
     db_path: PathBuf,
     archive_dir: PathBuf,
+    settings_path: Option<PathBuf>,
     hipaa_mode: Arc<RwLock<bool>>,
     secret_path_enabled: Arc<AtomicBool>,
+    revoked: Arc<AtomicBool>,
     public_origin: Arc<RwLock<Option<String>>>,
     local_port: u16,
     auth: Arc<MCPAuthManager>,
@@ -49,8 +61,13 @@ struct MCPHttpState {
 
 pub struct MCPHttpHandle {
     pub port: u16,
+    pub bind_all_interfaces: bool,
     port_file: PathBuf,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    shutdown_done: Arc<(Mutex<bool>, Condvar)>,
+    shutdown_notify: Arc<Notify>,
+    revoked: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
     hipaa_mode: Arc<RwLock<bool>>,
     secret_path_enabled: Arc<AtomicBool>,
     public_origin: Arc<RwLock<Option<String>>>,
@@ -58,14 +75,70 @@ pub struct MCPHttpHandle {
 
 impl Drop for MCPHttpHandle {
     fn drop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
+        self.begin_shutdown();
         let _ = std::fs::remove_file(&self.port_file);
     }
 }
 
 impl MCPHttpHandle {
+    fn begin_shutdown(&mut self) {
+        self.revoked.store(true, Ordering::Release);
+        self.set_hipaa_mode(true);
+        self.cancel_notify.notify_waiters();
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+
+    pub fn shutdown_and_wait(&mut self, timeout: Duration) -> bool {
+        self.begin_shutdown();
+        let mut finished = false;
+        let (lock, cvar) = &*self.shutdown_done;
+        if let Ok(mut done) = lock.lock() {
+            let deadline = Instant::now() + timeout;
+            while !*done {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                match cvar.wait_timeout(done, rem) {
+                    Ok((guard, wait_res)) => {
+                        done = guard;
+                        if wait_res.timed_out() {
+                            break;
+                        }
+                    }
+                    Err(poisoned) => {
+                        done = poisoned.into_inner().0;
+                        break;
+                    }
+                }
+            }
+            finished = *done;
+        }
+        let _ = std::fs::remove_file(&self.port_file);
+        finished
+    }
+
+    pub async fn shutdown_async(&mut self, timeout: Duration) -> bool {
+        let notified = Arc::clone(&self.shutdown_notify).notified_owned();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        self.begin_shutdown();
+        let already_done = self
+            .shutdown_done
+            .0
+            .lock()
+            .map(|d| *d)
+            .unwrap_or(false);
+        let finished = if already_done {
+            true
+        } else {
+            tokio::time::timeout(timeout, notified).await.is_ok()
+        };
+        let _ = std::fs::remove_file(&self.port_file);
+        finished
+    }
+
     pub fn set_hipaa_mode(&self, enabled: bool) {
         if let Ok(mut g) = self.hipaa_mode.write() {
             *g = enabled;
@@ -87,19 +160,155 @@ pub async fn start_mcp_http_server(cfg: MCPHttpConfig) -> anyhow::Result<MCPHttp
     start_mcp_http_server_on(cfg, &tokio::runtime::Handle::current())
 }
 
+fn bind_tcp_listener(bind_ip: [u8; 4], requested_port: u16) -> anyhow::Result<std::net::TcpListener> {
+    let addr: SocketAddr = (bind_ip, requested_port).into();
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match std::net::TcpListener::bind(addr) {
+            Ok(l) => return Ok(l),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && requested_port != 0 && attempt < 4 => {
+                last_err = Some(err);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+    if requested_port != 0 {
+        return Ok(std::net::TcpListener::bind(SocketAddr::from((bind_ip, 0)))?);
+    }
+    Err(last_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow::anyhow!("Failed to bind MCP HTTP socket")))
+}
+
+struct CancelableStream {
+    inner: TcpStream,
+    revoked: Arc<AtomicBool>,
+    notified: Pin<Box<OwnedNotified>>,
+}
+
+impl CancelableStream {
+    fn is_aborted(&mut self, cx: &mut Context<'_>) -> bool {
+        if Future::poll(self.notified.as_mut(), cx).is_ready() {
+            return true;
+        }
+        self.revoked.load(Ordering::Acquire)
+    }
+
+    fn aborted_error() -> io::Error {
+        io::Error::new(io::ErrorKind::ConnectionAborted, "MCP HTTP listener retired")
+    }
+}
+
+impl AsyncRead for CancelableStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.is_aborted(cx) {
+            return Poll::Ready(Err(Self::aborted_error()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for CancelableStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.is_aborted(cx) {
+            return Poll::Ready(Err(Self::aborted_error()));
+        }
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.is_aborted(cx) {
+            return Poll::Ready(Err(Self::aborted_error()));
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.is_aborted(cx) {
+            return Poll::Ready(Err(Self::aborted_error()));
+        }
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        if self.is_aborted(cx) {
+            return Poll::Ready(Err(Self::aborted_error()));
+        }
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+struct CancelableListener {
+    inner: TcpListener,
+    revoked: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+    restrict_to_private_peers: bool,
+}
+
+impl axum::serve::Listener for CancelableListener {
+    type Io = CancelableStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (stream, addr) = <TcpListener as axum::serve::Listener>::accept(&mut self.inner).await;
+            if self.restrict_to_private_peers && !is_allowed_lan_peer_ip(addr.ip()) {
+                drop(stream);
+                continue;
+            }
+            return (
+                CancelableStream {
+                    inner: stream,
+                    revoked: Arc::clone(&self.revoked),
+                    notified: Box::pin(Arc::clone(&self.cancel_notify).notified_owned()),
+                },
+                addr,
+            );
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
 pub fn start_mcp_http_server_on(
     cfg: MCPHttpConfig,
     rt: &tokio::runtime::Handle,
 ) -> anyhow::Result<MCPHttpHandle> {
     let hipaa_arc = Arc::new(RwLock::new(cfg.hipaa_mode));
     let secret_path_arc = Arc::new(AtomicBool::new(cfg.secret_path_enabled));
+    let revoked_arc = Arc::new(AtomicBool::new(false));
+    let cancel_notify = Arc::new(Notify::new());
+    let shutdown_notify = Arc::new(Notify::new());
     let public_origin_arc = Arc::new(RwLock::new(cfg.public_origin));
 
-    let addr: SocketAddr = ([127, 0, 0, 1], cfg.port).into();
-    let std_listener = match std::net::TcpListener::bind(addr) {
-        Ok(l) => l,
-        Err(_) => std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?,
+    let bind_ip = if cfg.bind_all_interfaces {
+        [0, 0, 0, 0]
+    } else {
+        [127, 0, 0, 1]
     };
+    let std_listener = bind_tcp_listener(bind_ip, cfg.port)?;
     std_listener.set_nonblocking(true)?;
     let _rt_guard = rt.enter();
     let listener = TcpListener::from_std(std_listener)?;
@@ -111,8 +320,10 @@ pub fn start_mcp_http_server_on(
     let state = MCPHttpState {
         db_path: cfg.db_path,
         archive_dir: cfg.archive_dir,
+        settings_path: cfg.settings_path,
         hipaa_mode: hipaa_arc.clone(),
         secret_path_enabled: secret_path_arc.clone(),
+        revoked: revoked_arc.clone(),
         public_origin: public_origin_arc.clone(),
         local_port: bound_port,
         auth: cfg.auth,
@@ -120,23 +331,54 @@ pub fn start_mcp_http_server_on(
     };
 
     let app = build_mcp_router(state);
+    let cancelable = CancelableListener {
+        inner: listener,
+        revoked: Arc::clone(&revoked_arc),
+        cancel_notify: Arc::clone(&cancel_notify),
+        restrict_to_private_peers: cfg.bind_all_interfaces,
+    };
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let shutdown_done = Arc::new((Mutex::new(false), Condvar::new()));
+    let done_signal = Arc::clone(&shutdown_done);
+    let done_notify = Arc::clone(&shutdown_notify);
     rt.spawn(async move {
-        let _ = axum::serve(listener, app)
+        let _ = axum::serve(cancelable, app)
             .with_graceful_shutdown(async move {
                 let _ = rx.await;
             })
             .await;
+        let (lock, cvar) = &*done_signal;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+        done_notify.notify_waiters();
     });
 
     Ok(MCPHttpHandle {
         port: bound_port,
+        bind_all_interfaces: cfg.bind_all_interfaces,
         port_file,
         shutdown_tx: Some(tx),
+        shutdown_done,
+        shutdown_notify,
+        revoked: revoked_arc,
+        cancel_notify,
         hipaa_mode: hipaa_arc,
         secret_path_enabled: secret_path_arc,
         public_origin: public_origin_arc,
     })
+}
+
+async fn reject_if_revoked(
+    State(state): State<MCPHttpState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if state.revoked.load(Ordering::Acquire) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    next.run(request).await
 }
 
 fn build_mcp_router(state: MCPHttpState) -> Router {
@@ -172,6 +414,7 @@ fn build_mcp_router(state: MCPHttpState) -> Router {
         )
         .layer(DefaultBodyLimit::max(MAX_MCP_BODY_BYTES + 1024))
         .layer(middleware::from_fn(cors_middleware))
+        .layer(middleware::from_fn_with_state(state.clone(), reject_if_revoked))
         .with_state(state)
 }
 
@@ -198,7 +441,7 @@ fn apply_cors_headers(headers: &mut HeaderMap) {
     headers.insert(
         HeaderName::from_static("access-control-allow-headers"),
         HeaderValue::from_static(
-            "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version",
+            "Authorization, X-API-Key, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version",
         ),
     );
     headers.insert(
@@ -335,14 +578,40 @@ async fn delete_mcp() -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-async fn post_mcp(State(state): State<MCPHttpState>, headers: HeaderMap, body: Bytes) -> Response {
-    let bearer = headers
+fn extract_auth_credential(headers: &HeaderMap) -> &str {
+    if let Some(raw_auth) = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
         .map(str::trim)
-        .unwrap_or("");
-    let auth_result = state.auth.verify_bearer_or_oauth_token(bearer);
+        .filter(|s| !s.is_empty())
+    {
+        if raw_auth.len() >= 7 && raw_auth[..7].eq_ignore_ascii_case("bearer ") {
+            let val = raw_auth[7..].trim();
+            if !val.is_empty() {
+                return val;
+            }
+        }
+        if raw_auth.len() >= 7 && raw_auth[..7].eq_ignore_ascii_case("apikey ") {
+            let val = raw_auth[7..].trim();
+            if !val.is_empty() {
+                return val;
+            }
+        }
+    }
+    if let Some(api_key) = headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return api_key;
+    }
+    ""
+}
+
+async fn post_mcp(State(state): State<MCPHttpState>, headers: HeaderMap, body: Bytes) -> Response {
+    let credential = extract_auth_credential(&headers);
+    let auth_result = state.auth.verify_bearer_or_oauth_token(credential);
     if !auth_result.authorized {
         return unauthorized_mcp_response(&state, &headers);
     }
@@ -414,7 +683,7 @@ fn unauthorized_mcp_response(state: &MCPHttpState, headers: &HeaderMap) -> Respo
     );
     let mut r = (
         StatusCode::UNAUTHORIZED,
-        Json(json!({ "error": "Unauthorized. Authenticate via OAuth 2.1 or pass Authorization: Bearer <token>." })),
+        Json(json!({ "error": "Unauthorized. Pass X-API-Key: <api-key>, Authorization: Bearer <api-key>, or authenticate via OAuth 2.1." })),
     )
         .into_response();
     if let Ok(val) = HeaderValue::from_str(&www_auth) {
@@ -446,7 +715,12 @@ fn execute_mcp_post(state: &MCPHttpState, headers: &HeaderMap, body: &Bytes) -> 
     };
 
     let hipaa = state.hipaa_mode.read().map(|g| *g).unwrap_or(false);
-    let mcp = MCPServer::new(state.db_path.clone(), state.archive_dir.clone(), hipaa);
+    let mcp = MCPServer::with_settings_path(
+        state.db_path.clone(),
+        state.archive_dir.clone(),
+        state.settings_path.clone(),
+        hipaa,
+    );
     let incoming_session_id = headers
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
@@ -602,7 +876,7 @@ pub(crate) fn derive_origin_from_parts(
     if let Some(authority) = sanitized_host {
         let hostname = authority_hostname(&authority);
         let scheme = sanitized_proto.unwrap_or_else(|| {
-            if is_loopback_host(hostname) {
+            if is_private_or_local_host(hostname) {
                 "http".to_string()
             } else {
                 "https".to_string()
@@ -650,6 +924,49 @@ fn is_loopback_host(hostname: &str) -> bool {
     )
 }
 
+pub(crate) fn is_rfc1918_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+}
+
+pub(crate) fn is_tailscale_cgnat(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 100 && (64..=127).contains(&b)
+}
+
+fn is_allowed_lan_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback() || is_rfc1918_ipv4(ip) || is_tailscale_cgnat(ip) || ip.is_link_local()
+}
+
+fn is_allowed_lan_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_allowed_lan_ipv4(mapped);
+    }
+    let seg0 = ip.segments()[0];
+    ip.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+}
+
+pub(crate) fn is_allowed_lan_peer_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_allowed_lan_ipv4(v4),
+        IpAddr::V6(v6) => is_allowed_lan_ipv6(v6),
+    }
+}
+
+pub(crate) fn is_private_ipv4(ip: Ipv4Addr) -> bool {
+    is_rfc1918_ipv4(ip) || is_tailscale_cgnat(ip) || ip.is_loopback()
+}
+
+pub(crate) fn is_private_or_local_host(hostname: &str) -> bool {
+    let lower = hostname.to_ascii_lowercase();
+    if is_loopback_host(&lower) || lower.ends_with(".local") {
+        return true;
+    }
+    lower
+        .parse::<Ipv4Addr>()
+        .is_ok_and(is_private_ipv4)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,8 +988,10 @@ mod tests {
         let state = MCPHttpState {
             db_path: dir.path().join("missing.db"),
             archive_dir: dir.path().to_path_buf(),
+            settings_path: None,
             hipaa_mode: hipaa.clone(),
             secret_path_enabled: secret_flag.clone(),
+            revoked: Arc::new(AtomicBool::new(false)),
             public_origin: Arc::new(RwLock::new(public_origin.map(str::to_string))),
             local_port: DEFAULT_MCP_HTTP_PORT,
             auth: auth.clone(),
@@ -1002,5 +1321,233 @@ mod tests {
             ),
             "http://127.0.0.1:19223"
         );
+    }
+
+    #[tokio::test]
+    async fn x_api_key_and_apikey_scheme_authenticate_and_cors_allows_header() {
+        let (router, auth, _secret, _hipaa, _dir) = test_router(false, None);
+        let api_key = auth.bearer_token();
+
+        let ok_x = router
+            .clone()
+            .oneshot(
+                HttpReq::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("X-API-Key", &api_key)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_x.status(), StatusCode::OK);
+
+        let ok_scheme = router
+            .clone()
+            .oneshot(
+                HttpReq::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("Authorization", format!("ApiKey {api_key}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_scheme.status(), StatusCode::OK);
+
+        let unauth = router
+            .clone()
+            .oneshot(
+                HttpReq::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("X-API-Key", "wrong-key")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        let unauth_body = String::from_utf8(
+            axum::body::to_bytes(unauth.into_body(), 16384)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(unauth_body.contains("X-API-Key"));
+
+        let opts = router
+            .oneshot(
+                HttpReq::builder()
+                    .method("OPTIONS")
+                    .uri("/mcp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let allow_headers = opts
+            .headers()
+            .get("access-control-allow-headers")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(allow_headers.contains("X-API-Key"));
+    }
+
+    #[test]
+    fn private_and_tailscale_hosts_default_to_http_in_origin_derivation() {
+        assert!(is_tailscale_cgnat(Ipv4Addr::new(100, 122, 15, 2)));
+        assert!(!is_tailscale_cgnat(Ipv4Addr::new(100, 128, 0, 1)));
+        assert!(is_private_or_local_host("192.168.1.42"));
+        assert!(is_private_or_local_host("10.0.0.5"));
+        assert!(is_private_or_local_host("100.122.15.2"));
+        assert!(is_private_or_local_host("studio.local"));
+        assert!(!is_private_or_local_host("example.com"));
+
+        assert_eq!(
+            derive_origin_from_parts(None, None, None, Some("192.168.1.42:19223"), 19223),
+            "http://192.168.1.42:19223"
+        );
+        assert_eq!(
+            derive_origin_from_parts(None, None, None, Some("100.122.15.2:19223"), 19223),
+            "http://100.122.15.2:19223"
+        );
+        assert_eq!(
+            derive_origin_from_parts(None, None, None, Some("studio.local:19223"), 19223),
+            "http://studio.local:19223"
+        );
+        assert_eq!(
+            derive_origin_from_parts(None, None, None, Some("voice.example.com"), 19223),
+            "https://voice.example.com"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bind_all_interfaces_server_starts_and_shuts_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = Arc::new(MCPAuthManager::new(dir.path()).unwrap());
+        let mut handle = start_mcp_http_server(MCPHttpConfig {
+            dot_resonant_dir: dir.path().to_path_buf(),
+            db_path: dir.path().join("missing.db"),
+            archive_dir: dir.path().to_path_buf(),
+            settings_path: None,
+            hipaa_mode: false,
+            secret_path_enabled: false,
+            bind_all_interfaces: true,
+            public_origin: None,
+            port: 0,
+            auth,
+            on_clients_changed: Arc::new(|| {}),
+        })
+        .await
+        .unwrap();
+        let port = handle.port;
+        assert!(port > 0);
+        assert!(handle.bind_all_interfaces);
+        assert!(handle.shutdown_async(Duration::from_secs(2)).await);
+
+        let rebound = TcpListener::bind(("0.0.0.0", port)).await.unwrap();
+        drop(rebound);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn incomplete_connection_is_aborted_on_shutdown_and_retired_listener_rejects_requests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth = Arc::new(MCPAuthManager::new(dir.path()).unwrap());
+        let api_key = auth.bearer_token();
+        let mut handle = start_mcp_http_server(MCPHttpConfig {
+            dot_resonant_dir: dir.path().to_path_buf(),
+            db_path: dir.path().join("missing.db"),
+            archive_dir: dir.path().to_path_buf(),
+            settings_path: None,
+            hipaa_mode: false,
+            secret_path_enabled: false,
+            bind_all_interfaces: true,
+            public_origin: None,
+            port: 0,
+            auth,
+            on_clients_changed: Arc::new(|| {}),
+        })
+        .await
+        .unwrap();
+        let port = handle.port;
+
+        // Positive control: a complete authenticated request returns 200 before shutdown.
+        let control_body = br#"{"jsonrpc":"2.0","id":0,"method":"ping"}"#;
+        let mut control_stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let control_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-API-Key: {api_key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            control_body.len()
+        );
+        control_stream.write_all(control_req.as_bytes()).await.unwrap();
+        control_stream.write_all(control_body).await.unwrap();
+        control_stream.flush().await.unwrap();
+        let mut control_buf = [0u8; 512];
+        let n_control = tokio::time::timeout(Duration::from_secs(2), control_stream.read(&mut control_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let control_text = String::from_utf8_lossy(&control_buf[..n_control]);
+        assert!(control_text.starts_with("HTTP/1.1 200"), "expected positive control 200, got: {control_text}");
+
+        let part1 = r#"{"jsonrpc":"2.0","id":1,"#;
+        let part2 = r#""method":"tools/list"}"#;
+        let total_len = part1.len() + part2.len();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let partial = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-API-Key: {api_key}\r\nContent-Type: application/json\r\nContent-Length: {total_len}\r\n\r\n{part1}"
+        );
+        stream.write_all(partial.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        assert!(handle.shutdown_async(Duration::from_secs(2)).await);
+
+        let _ = stream.write_all(part2.as_bytes()).await;
+        let _ = stream.flush().await;
+        let mut buf = [0u8; 512];
+        let resp_text = match tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buf)).await {
+            Ok(Ok(n)) => String::from_utf8_lossy(&buf[..n]).to_string(),
+            Ok(Err(_)) | Err(_) => String::new(),
+        };
+        assert!(
+            !resp_text.starts_with("HTTP/1.1 200"),
+            "retired listener must not serve 200 on surviving socket, got: {resp_text}"
+        );
+    }
+
+    #[test]
+    fn lan_peer_allowlist_and_rfc1918_reject_public_addresses() {
+        assert!(is_rfc1918_ipv4(Ipv4Addr::new(10, 0, 0, 1)));
+        assert!(is_rfc1918_ipv4(Ipv4Addr::new(172, 16, 5, 4)));
+        assert!(is_rfc1918_ipv4(Ipv4Addr::new(172, 31, 255, 254)));
+        assert!(!is_rfc1918_ipv4(Ipv4Addr::new(172, 32, 0, 1)));
+        assert!(is_rfc1918_ipv4(Ipv4Addr::new(192, 168, 1, 20)));
+        assert!(!is_rfc1918_ipv4(Ipv4Addr::new(100, 100, 100, 100)));
+        assert!(!is_rfc1918_ipv4(Ipv4Addr::new(8, 8, 8, 8)));
+
+        // Allowed LAN / Tailscale peers (IPv4, ULA/Tailscale IPv6, link-local, mapped private IPv4)
+        assert!(is_allowed_lan_peer_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(is_allowed_lan_peer_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))));
+        assert!(is_allowed_lan_peer_ip(IpAddr::V4(Ipv4Addr::new(100, 90, 1, 2))));
+        assert!(is_allowed_lan_peer_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 1, 2))));
+        assert!(is_allowed_lan_peer_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(is_allowed_lan_peer_ip(IpAddr::V6("fd7a:115c:a1e0::1234".parse().unwrap())));
+        assert!(is_allowed_lan_peer_ip(IpAddr::V6("fe80::1".parse().unwrap())));
+        assert!(is_allowed_lan_peer_ip(IpAddr::V6("::ffff:192.168.1.50".parse().unwrap())));
+
+        // Public IPv4, public IPv4-mapped IPv6, and global IPv6 must all be rejected.
+        assert!(!is_allowed_lan_peer_ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+        assert!(!is_allowed_lan_peer_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))));
+        assert!(!is_allowed_lan_peer_ip(IpAddr::V6("::ffff:8.8.8.8".parse().unwrap())));
+        assert!(!is_allowed_lan_peer_ip(IpAddr::V6("2001:4860:4860::8888".parse().unwrap())));
     }
 }

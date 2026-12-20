@@ -12,6 +12,7 @@ private final class MicroAnchorObserverContext: @unchecked Sendable {
 private struct MicroAnchorObserverRegistration: @unchecked Sendable {
     let pid: pid_t
     let observer: AXObserver
+    let hasCompleteNotifications: Bool
 }
 
 /// CADisplayLink retains its target; this proxy keeps the tracker out of
@@ -86,9 +87,12 @@ final class MicroAnchorTracker {
     private var generation = 0
 
     private var axObserver: AXObserver?
+    private var axObserverComplete = false
     private var observedPid: pid_t?
+    private var revalidationTask: Task<Void, Never>?
     private var activationObserver: NSObjectProtocol?
     private var activityMonitor: Any?
+    private var lastFallbackPointerLocation: NSPoint?
 
     private(set) var isRunning = false
 
@@ -121,7 +125,7 @@ final class MicroAnchorTracker {
         resetReadState()
 
         let link = window.displayLink(target: displayLinkProxy, selector: #selector(MicroAnchorDisplayLinkProxy.step(_:)))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 120)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
         link.add(to: .main, forMode: .common)
         displayLink = link
 
@@ -155,9 +159,11 @@ final class MicroAnchorTracker {
     }
 
     func stop() {
-        guard isRunning || displayLink != nil || axObserver != nil else { return }
+        guard isRunning || displayLink != nil || axObserver != nil || revalidationTask != nil else { return }
         isRunning = false
         generation &+= 1
+        revalidationTask?.cancel()
+        revalidationTask = nil
         displayLink?.invalidate()
         displayLink = nil
         if let activationObserver {
@@ -185,18 +191,44 @@ final class MicroAnchorTracker {
     fileprivate func tick(now: TimeInterval) {
         guard isRunning else { return }
 
-        // Pointer fallback: no AX needed, follow the pointer every frame.
+        // Pointer fallback: no AX needed, follow the pointer when it actually moves.
         if kind == .caret, let lastRead, lastRead.caretRect == nil, lastRead.elementRect == nil {
-            onRead?(lastRead)
+            let mouse = NSEvent.mouseLocation
+            let moved: Bool = if let prev = lastFallbackPointerLocation {
+                hypot(mouse.x - prev.x, mouse.y - prev.y) >= 0.5
+            } else {
+                true
+            }
+            if moved {
+                lastFallbackPointerLocation = mouse
+                onRead?(lastRead)
+            }
         }
 
+        let pressedButtons = NSEvent.pressedMouseButtons
         guard !isReadInFlight,
               MicroAnchorRefreshPolicy.shouldRefresh(
                   now: now,
                   lastRefreshAt: lastRefreshAt,
                   lastActivityAt: lastActivityAt,
-                  isMouseButtonDown: NSEvent.pressedMouseButtons != 0
-              ) else { return }
+                  isMouseButtonDown: pressedButtons != 0
+              ) else {
+            if !isReadInFlight,
+               axObserver != nil,
+               axObserverComplete,
+               cachedElement != nil,
+               !focusInvalidated,
+               pressedButtons == 0,
+               let lastActivityAt,
+               now - lastActivityAt > MicroAnchorRefreshPolicy.burstWindow,
+               let lastFullResolveAt,
+               now - lastFullResolveAt < MicroAnchorRefreshPolicy.focusRevalidationInterval {
+                let remaining = max(0.05, MicroAnchorRefreshPolicy.focusRevalidationInterval - (now - lastFullResolveAt))
+                scheduleRevalidationWakeup(after: remaining)
+                displayLink?.isPaused = true
+            }
+            return
+        }
 
         let isFull = MicroAnchorRefreshPolicy.needsFullResolve(
             now: now,
@@ -249,8 +281,30 @@ final class MicroAnchorTracker {
         onRead?(read)
     }
 
+    private func scheduleRevalidationWakeup(after delaySeconds: TimeInterval) {
+        revalidationTask?.cancel()
+        let generation = self.generation
+        revalidationTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(max(50, Int((delaySeconds * 1000).rounded(.up)))))
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled, self.isRunning, self.generation == generation else { return }
+            self.revalidationTask = nil
+            if self.displayLink?.isPaused == true {
+                self.displayLink?.isPaused = false
+            }
+        }
+    }
+
     private func noteActivity() {
+        revalidationTask?.cancel()
+        revalidationTask = nil
         lastActivityAt = CACurrentMediaTime()
+        if displayLink?.isPaused == true {
+            displayLink?.isPaused = false
+        }
     }
 
     fileprivate func handleAXNotification(_ name: String) {
@@ -268,6 +322,7 @@ final class MicroAnchorTracker {
         lastRefreshAt = nil
         lastActivityAt = nil
         lastFullResolveAt = nil
+        lastFallbackPointerLocation = nil
         focusInvalidated = true
     }
 
@@ -287,10 +342,18 @@ final class MicroAnchorTracker {
             guard AXObserverCreate(pid, Self.axCallback, &created) == .success, let observer = created else { return }
             let appElement = AXUIElementCreateApplication(pid)
             let refcon = Unmanaged.passUnretained(context).toOpaque()
+            var hasCompleteNotifications = true
             for name in Self.observedNotifications {
-                _ = AXObserverAddNotification(observer, appElement, name as CFString, refcon)
+                let status = AXObserverAddNotification(observer, appElement, name as CFString, refcon)
+                if status != .success && status != .notificationAlreadyRegistered {
+                    hasCompleteNotifications = false
+                }
             }
-            let registration = MicroAnchorObserverRegistration(pid: pid, observer: observer)
+            let registration = MicroAnchorObserverRegistration(
+                pid: pid,
+                observer: observer,
+                hasCompleteNotifications: hasCompleteNotifications
+            )
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     self?.install(registration, generation: generation)
@@ -306,13 +369,17 @@ final class MicroAnchorTracker {
               axObserver == nil else { return }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(registration.observer), .commonModes)
         axObserver = registration.observer
+        axObserverComplete = registration.hasCompleteNotifications
     }
 
     private func removeAXObserver() {
+        revalidationTask?.cancel()
+        revalidationTask = nil
         if let axObserver {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(axObserver), .commonModes)
         }
         axObserver = nil
+        axObserverComplete = false
         observedPid = nil
     }
 

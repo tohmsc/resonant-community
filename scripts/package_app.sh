@@ -237,6 +237,17 @@ resonant_assert_source_webui_bundle() {
     fi
 }
 
+resonant_assert_source_audio_cues() {
+    local sounds_dir="$ROOT_DIR/Sources/Resonant/Sounds"
+    local cue_name
+    for cue_name in "${RESONANT_CURATED_AUDIO_CUES[@]}"; do
+        if [[ ! -s "$sounds_dir/${cue_name}.wav" ]]; then
+            echo "Error: missing or empty curated audio cue at $sounds_dir/${cue_name}.wav" >&2
+            return 1
+        fi
+    done
+}
+
 STAGE_DIR=""
 BACKUP_DIR=""
 PACKAGED_INFO_PLIST=""
@@ -275,18 +286,21 @@ trap 'handle_package_signal HUP' HUP
 
 cd "$ROOT_DIR"
 resonant_assert_source_webui_bundle
+resonant_assert_source_audio_cues
 
 SOURCE_WEBUI_INDEX="$ROOT_DIR/Sources/Resonant/WebUIBundle/index.html"
+SOURCE_SOUNDS_DIR="$ROOT_DIR/Sources/Resonant/Sounds"
 SOURCE_PRODUCTS_DIR=""
 APP_PARENT_DIR="${RESONANT_APP_OUTPUT_DIR:-}"
 BUILT_WEBUI_INDEX=""
 
 if [[ -n "${BUILT_PRODUCTS_DIR:-}" && -e "${BUILT_PRODUCTS_DIR}/Resonant" ]]; then
     if BUILT_WEBUI_INDEX="$(resonant_find_webui_index_in_bundle "${BUILT_PRODUCTS_DIR}/Resonant_Resonant.bundle")" && \
-       [[ ! "$SOURCE_WEBUI_INDEX" -nt "$BUILT_WEBUI_INDEX" ]]; then
+       [[ ! "$SOURCE_WEBUI_INDEX" -nt "$BUILT_WEBUI_INDEX" ]] && \
+       resonant_bundle_has_fresh_audio_cues "${BUILT_PRODUCTS_DIR}/Resonant_Resonant.bundle" "$SOURCE_SOUNDS_DIR"; then
         SOURCE_PRODUCTS_DIR="$BUILT_PRODUCTS_DIR"
     else
-        echo "Ignoring BUILT_PRODUCTS_DIR ($BUILT_PRODUCTS_DIR) because Resonant_Resonant.bundle WebUIBundle/index.html is missing or stale; running swift build." >&2
+        echo "Ignoring BUILT_PRODUCTS_DIR ($BUILT_PRODUCTS_DIR) because Resonant_Resonant.bundle WebUIBundle/index.html or Sounds cues are missing or stale; running swift build." >&2
     fi
 fi
 
@@ -295,7 +309,8 @@ if [[ -z "$SOURCE_PRODUCTS_DIR" ]]; then
 
     SOURCE_PRODUCTS_DIR="$(swift build --configuration "$CONFIGURATION" --show-bin-path)"
     if ! BUILT_WEBUI_INDEX="$(resonant_find_webui_index_in_bundle "$SOURCE_PRODUCTS_DIR/Resonant_Resonant.bundle")" || \
-       [[ "$SOURCE_WEBUI_INDEX" -nt "$BUILT_WEBUI_INDEX" ]]; then
+       [[ "$SOURCE_WEBUI_INDEX" -nt "$BUILT_WEBUI_INDEX" ]] || \
+       ! resonant_bundle_has_fresh_audio_cues "$SOURCE_PRODUCTS_DIR/Resonant_Resonant.bundle" "$SOURCE_SOUNDS_DIR"; then
         echo "Refreshing stale SwiftPM resource bundle at $SOURCE_PRODUCTS_DIR/Resonant_Resonant.bundle..." >&2
         /bin/rm -rf "$SOURCE_PRODUCTS_DIR/Resonant_Resonant.bundle"
         swift build --configuration "$CONFIGURATION" >&2
@@ -303,6 +318,10 @@ if [[ -z "$SOURCE_PRODUCTS_DIR" ]]; then
 
     if ! BUILT_WEBUI_INDEX="$(resonant_find_webui_index_in_bundle "$SOURCE_PRODUCTS_DIR/Resonant_Resonant.bundle")"; then
         echo "Error: swift build succeeded without a non-empty WebUIBundle/index.html in $SOURCE_PRODUCTS_DIR/Resonant_Resonant.bundle" >&2
+        exit 1
+    fi
+    if ! resonant_bundle_has_fresh_audio_cues "$SOURCE_PRODUCTS_DIR/Resonant_Resonant.bundle" "$SOURCE_SOUNDS_DIR"; then
+        echo "Error: swift build succeeded without all curated Sounds/*.wav cues in $SOURCE_PRODUCTS_DIR/Resonant_Resonant.bundle" >&2
         exit 1
     fi
 fi
@@ -525,6 +544,10 @@ done
 
 if ! resonant_find_webui_index_in_bundle "$RESOURCES_DIR/Resonant_Resonant.bundle" >/dev/null; then
     echo "Error: packaged app is missing Resonant_Resonant.bundle WebUIBundle/index.html" >&2
+    exit 1
+fi
+if ! resonant_bundle_has_fresh_audio_cues "$RESOURCES_DIR/Resonant_Resonant.bundle" ""; then
+    echo "Error: packaged app is missing curated Sounds/*.wav cues in Resonant_Resonant.bundle" >&2
     exit 1
 fi
 

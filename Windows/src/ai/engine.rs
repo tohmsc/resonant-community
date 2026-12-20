@@ -238,6 +238,12 @@ fn no_redirect_client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
 
 pub enum AIEngineService {}
 
+#[derive(Debug, Clone)]
+pub struct DictationCleanupDispatchPlan {
+    pub cfg: AIEngineConfig,
+    pub user_prompt: String,
+}
+
 impl AIEngineService {
     pub fn detect_subscription_clis() -> Vec<DetectedCLI> {
         let candidates = [
@@ -269,7 +275,7 @@ impl AIEngineService {
         found
     }
 
-    fn has_byok_ready(cfg: &AIEngineConfig) -> bool {
+    pub(crate) fn has_byok_ready(cfg: &AIEngineConfig) -> bool {
         let byok_endpoint = cfg.byok_provider.resolved_endpoint_url(&cfg.byok_base_url);
         !cfg.hipaa_mode
             && !cfg.byok_api_key.trim().is_empty()
@@ -699,39 +705,13 @@ impl AIEngineService {
         Some((trimmed.to_string(), engine))
     }
 
-    pub async fn cleanup_dictation(
-        transcript: &str,
-        context_hint: Option<&str>,
-        dictionary_terms: &[String],
-        cfg: &AIEngineConfig,
-    ) -> Option<(String, String)> {
-        Self::cleanup_dictation_guarded(
-            transcript,
-            transcript,
-            context_hint,
-            dictionary_terms,
-            &[],
-            cfg,
-        )
-        .await
-    }
-
-    pub async fn cleanup_dictation_guarded(
+    pub fn build_dictation_cleanup_user_prompt(
         raw_transcript: &str,
         deterministic_text: &str,
         context_hint: Option<&str>,
         dictionary_terms: &[String],
-        forbidden_context_terms: &[String],
-        cfg: &AIEngineConfig,
-    ) -> Option<(String, String)> {
-        if !cfg.dictation_cleanup_enabled
-            || matches!(
-                cfg.mode,
-                AIProcessingMode::Offline | AIProcessingMode::Apple | AIProcessingMode::Cli
-            )
-        {
-            return None;
-        }
+        style_instruction: Option<&str>,
+    ) -> String {
         let relevant_terms =
             super::cleanup_guard::filter_relevant_dictionary_terms(raw_transcript, dictionary_terms);
         let mut parts = Vec::new();
@@ -744,20 +724,269 @@ impl AIEngineService {
                 relevant_terms.join(", ")
             ));
         }
+        if let Some(style) = style_instruction.map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(format!(
+                "Writing style rules for this app (follow these formatting and tone preferences while preserving the speaker's exact facts and meaning): {style}"
+            ));
+        }
         parts.push(format!("Dictation to clean:\n{deterministic_text}"));
-        let max_tokens = compute_cleanup_max_tokens(deterministic_text);
-        let (candidate, engine) = Self::complete(
-            super::cleanup_guard::DIRECT_AI_CLEANUP_SYSTEM_PROMPT,
-            &parts.join("\n\n"),
-            AITaskKind::DictationCleanup,
+        parts.join("\n\n")
+    }
+
+    pub(crate) fn dictation_cleanup_system_prompt(polish_level: &str) -> &'static str {
+        if polish_level == "polished" {
+            super::cleanup_guard::DIRECT_AI_POLISHED_SYSTEM_PROMPT
+        } else {
+            super::cleanup_guard::DIRECT_AI_CLEANUP_SYSTEM_PROMPT
+        }
+    }
+
+    pub async fn cleanup_dictation(
+        transcript: &str,
+        context_hint: Option<&str>,
+        dictionary_terms: &[String],
+        cfg: &AIEngineConfig,
+    ) -> Option<(String, String)> {
+        Self::cleanup_dictation_guarded(
+            transcript,
+            transcript,
+            context_hint,
+            dictionary_terms,
+            &[],
+            None,
+            "clean",
             cfg,
-            max_tokens,
         )
-        .await?;
-        let validated = super::cleanup_guard::sanitize_and_validate_cleanup(
+        .await
+    }
+
+    pub async fn cleanup_dictation_guarded(
+        raw_transcript: &str,
+        deterministic_text: &str,
+        context_hint: Option<&str>,
+        dictionary_terms: &[String],
+        forbidden_context_terms: &[String],
+        style_instruction: Option<&str>,
+        polish_level: &str,
+        cfg: &AIEngineConfig,
+    ) -> Option<(String, String)> {
+        let user_prompt = Self::build_dictation_cleanup_user_prompt(
+            raw_transcript,
+            deterministic_text,
+            context_hint,
+            dictionary_terms,
+            style_instruction,
+        );
+        Self::cleanup_dictation_with_authorizer(
+            raw_transcript,
+            deterministic_text,
+            forbidden_context_terms,
+            polish_level,
+            |_engine_id, _endpoint_url| {
+                Some(DictationCleanupDispatchPlan {
+                    cfg: cfg.clone(),
+                    user_prompt: user_prompt.clone(),
+                })
+            },
+        )
+        .await
+    }
+
+    pub async fn cleanup_dictation_with_authorizer<F>(
+        raw_transcript: &str,
+        deterministic_text: &str,
+        forbidden_context_terms: &[String],
+        polish_level: &str,
+        mut authorize: F,
+    ) -> Option<(String, String)>
+    where
+        F: FnMut(&str, Option<&str>) -> Option<DictationCleanupDispatchPlan>,
+    {
+        let initial = authorize("initial", None)?;
+        if !initial.cfg.dictation_cleanup_enabled
+            || matches!(
+                initial.cfg.mode,
+                AIProcessingMode::Offline | AIProcessingMode::Apple | AIProcessingMode::Cli
+            )
+        {
+            return None;
+        }
+        let max_tokens = compute_cleanup_max_tokens(deterministic_text);
+        let system_prompt = Self::dictation_cleanup_system_prompt(polish_level);
+
+        let mut candidate_opt: Option<(String, String)> = None;
+        let mut tried_byok = false;
+        if Self::has_byok_ready(&initial.cfg)
+            && matches!(
+                initial.cfg.mode,
+                AIProcessingMode::Byok | AIProcessingMode::Auto
+            )
+        {
+            let byok_plan = authorize("byok", None)?;
+            if !byok_plan.cfg.dictation_cleanup_enabled
+                || matches!(
+                    byok_plan.cfg.mode,
+                    AIProcessingMode::Offline | AIProcessingMode::Apple | AIProcessingMode::Cli
+                )
+            {
+                return None;
+            }
+            if !byok_plan.cfg.hipaa_mode
+                && Self::has_byok_ready(&byok_plan.cfg)
+                && matches!(
+                    byok_plan.cfg.mode,
+                    AIProcessingMode::Byok | AIProcessingMode::Auto
+                )
+            {
+                tried_byok = true;
+                let byok_model = if byok_plan.cfg.byok_model.trim().is_empty() {
+                    byok_plan.cfg.byok_provider.default_model()
+                } else {
+                    byok_plan.cfg.byok_model.trim()
+                };
+                let byok_label = format!(
+                    "{} ({})",
+                    byok_plan.cfg.byok_provider.display_name(),
+                    byok_model
+                );
+                if let Ok(text) = complete_byok(
+                    &byok_plan.cfg,
+                    system_prompt,
+                    &byok_plan.user_prompt,
+                    max_tokens,
+                    true,
+                )
+                .await
+                {
+                    candidate_opt = Some((text, byok_label));
+                } else if byok_plan.cfg.mode == AIProcessingMode::Byok {
+                    return None;
+                }
+            } else if byok_plan.cfg.mode == AIProcessingMode::Byok {
+                return None;
+            }
+        }
+
+        if candidate_opt.is_none() {
+            let pre_probe = authorize("initial", None)?;
+            if !pre_probe.cfg.dictation_cleanup_enabled
+                || matches!(
+                    pre_probe.cfg.mode,
+                    AIProcessingMode::Offline | AIProcessingMode::Apple | AIProcessingMode::Cli
+                )
+            {
+                return None;
+            }
+            let caps = Self::probe_capabilities_cached_with_options(&pre_probe.cfg, false).await;
+            let post_probe = authorize("initial", None)?;
+            if !post_probe.cfg.dictation_cleanup_enabled
+                || matches!(
+                    post_probe.cfg.mode,
+                    AIProcessingMode::Offline | AIProcessingMode::Apple | AIProcessingMode::Cli
+                )
+            {
+                return None;
+            }
+            let resolved = Self::resolve(&post_probe.cfg, &caps, AITaskKind::DictationCleanup);
+            if !resolved.is_available {
+                return None;
+            }
+            match resolved.engine_id.as_str() {
+                "byok" => {
+                    if !tried_byok {
+                        let byok_plan = authorize("byok", None)?;
+                        if byok_plan.cfg.dictation_cleanup_enabled
+                            && !byok_plan.cfg.hipaa_mode
+                            && Self::has_byok_ready(&byok_plan.cfg)
+                            && matches!(
+                                byok_plan.cfg.mode,
+                                AIProcessingMode::Byok | AIProcessingMode::Auto
+                            )
+                        {
+                            if let Ok(text) = complete_byok(
+                                &byok_plan.cfg,
+                                system_prompt,
+                                &byok_plan.user_prompt,
+                                max_tokens,
+                                true,
+                            )
+                            .await
+                            {
+                                candidate_opt = Some((text, resolved.label.clone()));
+                            }
+                        }
+                    }
+                    if candidate_opt.is_none()
+                        && post_probe.cfg.mode == AIProcessingMode::Auto
+                        && caps.local_reachable
+                        && post_probe.cfg.local_endpoint_url == pre_probe.cfg.local_endpoint_url
+                    {
+                        let fb = authorize("local_ai", Some(&post_probe.cfg.local_endpoint_url))?;
+                        if fb.cfg.dictation_cleanup_enabled
+                            && fb.cfg.mode == AIProcessingMode::Auto
+                            && fb.cfg.local_endpoint_url == post_probe.cfg.local_endpoint_url
+                            && (!fb.cfg.hipaa_mode
+                                || is_loopback_endpoint_url(&fb.cfg.local_endpoint_url))
+                        {
+                            if let Ok(text) = complete_openai_compat(
+                                &fb.cfg.local_endpoint_url,
+                                &fb.cfg.local_api_key,
+                                &fb.cfg.local_model_name,
+                                system_prompt,
+                                &fb.user_prompt,
+                                max_tokens,
+                                fb.cfg.hipaa_mode,
+                                true,
+                            )
+                            .await
+                            {
+                                candidate_opt = Some((
+                                    text,
+                                    format!("Local AI ({})", fb.cfg.local_model_name),
+                                ));
+                            }
+                        }
+                    }
+                }
+                "local_ai" => {
+                    if post_probe.cfg.local_endpoint_url == pre_probe.cfg.local_endpoint_url {
+                        let local = authorize("local_ai", Some(&post_probe.cfg.local_endpoint_url))?;
+                        if local.cfg.dictation_cleanup_enabled
+                            && matches!(
+                                local.cfg.mode,
+                                AIProcessingMode::Auto | AIProcessingMode::LocalAi
+                            )
+                            && local.cfg.local_endpoint_url == post_probe.cfg.local_endpoint_url
+                            && (!local.cfg.hipaa_mode
+                                || is_loopback_endpoint_url(&local.cfg.local_endpoint_url))
+                        {
+                            if let Ok(text) = complete_openai_compat(
+                                &local.cfg.local_endpoint_url,
+                                &local.cfg.local_api_key,
+                                &local.cfg.local_model_name,
+                                system_prompt,
+                                &local.user_prompt,
+                                max_tokens,
+                                local.cfg.hipaa_mode,
+                                true,
+                            )
+                            .await
+                            {
+                                candidate_opt = Some((text, resolved.label));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let (candidate, engine) = candidate_opt?;
+        let validated = super::cleanup_guard::sanitize_and_validate_cleanup_with_polish(
             raw_transcript,
             &candidate,
             forbidden_context_terms,
+            polish_level == "polished",
         )?;
         // #250 currency / number guard runs on the sanitized output, against
         // the raw transcript, so a swapped or invented currency is rejected.
@@ -1604,6 +1833,39 @@ mod tests {
         assert_eq!(
             accept_completion_text(extract_anthropic_completion(&anthropic_done), true).unwrap(),
             "Finished cleanly."
+        );
+    }
+
+    #[test]
+    fn cleanup_user_prompt_includes_style_instruction_when_present() {
+        let with_style = AIEngineService::build_dictation_cleanup_user_prompt(
+            "hello world",
+            "Hello world.",
+            Some("Slack"),
+            &[],
+            Some("start with a lowercase letter; omit the trailing period. Keep it casual"),
+        );
+        assert!(with_style.contains("App context: Slack"));
+        assert!(with_style.contains("Writing style rules for this app"));
+        assert!(with_style.contains("Keep it casual"));
+        assert!(with_style.contains("Dictation to clean:\nHello world."));
+
+        let without_style = AIEngineService::build_dictation_cleanup_user_prompt(
+            "hello world",
+            "Hello world.",
+            Some("Slack"),
+            &[],
+            Some("   "),
+        );
+        assert!(!without_style.contains("Writing style rules for this app"));
+
+        assert_eq!(
+            AIEngineService::dictation_cleanup_system_prompt("polished"),
+            crate::ai::cleanup_guard::DIRECT_AI_POLISHED_SYSTEM_PROMPT
+        );
+        assert_eq!(
+            AIEngineService::dictation_cleanup_system_prompt("clean"),
+            crate::ai::cleanup_guard::DIRECT_AI_CLEANUP_SYSTEM_PROMPT
         );
     }
 }

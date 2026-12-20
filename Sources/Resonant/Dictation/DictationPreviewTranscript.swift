@@ -10,9 +10,14 @@ struct DictationPreviewTranscript {
         var end: Double
     }
 
-    private var confirmed = ""
+    private var confirmed: String
+    private var confirmedWords: [Word] = []
     private var confirmedThrough = -Double.infinity
     private var pending: [Word] = []
+
+    init(initialConfirmed: String = "") {
+        self.confirmed = initialConfirmed.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     var text: String {
         let pendingText = pending.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines)
@@ -43,17 +48,36 @@ struct DictationPreviewTranscript {
         guard !words.isEmpty else { return text }
 
         for word in pending.prefix(while: { $0.start < windowStart }) {
-            let value = word.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !value.isEmpty {
-                let needsSpace = !confirmed.isEmpty
-                    && CohereTranscribe2Adapter.shouldInsertSpace(between: confirmed, and: value)
-                confirmed += (needsSpace ? " " : "") + value
-            }
-            confirmedThrough = max(confirmedThrough, word.end)
+            appendConfirmedWord(word)
         }
         // Audio times distinguish overlapping words from real repeated speech.
         // Retain a complete old word crossing the boundary, not its new fragment.
         pending = words.filter { $0.start >= confirmedThrough }
         return text
+    }
+
+    /// Drops preview words starting before `cutTimeSeconds` (now committed by authoritative ASR),
+    /// retaining timestamped words after the cut so forced mid-speech splits never erase live text.
+    mutating func dropWords(before cutTimeSeconds: Double) {
+        let remainingConfirmed = confirmedWords.filter { $0.start >= cutTimeSeconds }
+        let remainingPending = pending.filter { $0.start >= cutTimeSeconds }
+        confirmed = ""
+        confirmedWords = []
+        confirmedThrough = cutTimeSeconds
+        for word in remainingConfirmed {
+            appendConfirmedWord(word)
+        }
+        pending = remainingPending
+    }
+
+    private mutating func appendConfirmedWord(_ word: Word) {
+        confirmedWords.append(word)
+        let value = word.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !value.isEmpty {
+            let needsSpace = !confirmed.isEmpty
+                && CohereTranscribe2Adapter.shouldInsertSpace(between: confirmed, and: value)
+            confirmed += (needsSpace ? " " : "") + value
+        }
+        confirmedThrough = max(confirmedThrough, word.end)
     }
 }

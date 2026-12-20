@@ -18,6 +18,9 @@ final class MacAppPolishTests: XCTestCase {
         @objc func togglePinCirclePosition() {}
         @objc func resetCirclePosition() {}
         @objc func resetPillPosition() {}
+        @objc func togglePinIndicatorToThisScreen(_ sender: Any?) {}
+        @objc func selectFollowActiveScreen() {}
+        @objc func selectIndicatorDisplay(_ sender: Any?) {}
     }
 
     func testMainMenuBuilderCreatesStandardMacOSMenusAndShortcuts() {
@@ -33,7 +36,8 @@ final class MacAppPolishTests: XCTestCase {
                 target: target,
                 togglePinCirclePosition: #selector(DummyMenuTarget.togglePinCirclePosition),
                 resetCirclePosition: #selector(DummyMenuTarget.resetCirclePosition),
-                resetPillPosition: #selector(DummyMenuTarget.resetPillPosition)
+                resetPillPosition: #selector(DummyMenuTarget.resetPillPosition),
+                togglePinIndicatorToThisScreen: #selector(DummyMenuTarget.togglePinIndicatorToThisScreen(_:))
             )
         )
 
@@ -109,6 +113,14 @@ final class MacAppPolishTests: XCTestCase {
         let resetWindowItem = try! XCTUnwrap(built.windowsMenu.items.first { $0.title == "Reset Pill Position" })
         XCTAssertEqual(resetWindowItem.action, #selector(DummyMenuTarget.resetPillPosition))
         XCTAssertTrue(resetWindowItem.target === target)
+        let pinScreenWindowItem = try! XCTUnwrap(built.windowsMenu.items.first { $0.title == "Pin Indicator to This Screen" })
+        XCTAssertEqual(pinScreenWindowItem.action, #selector(DummyMenuTarget.togglePinIndicatorToThisScreen(_:)))
+        XCTAssertTrue(pinScreenWindowItem.target === target)
+        let displayWindowItem = try! XCTUnwrap(built.windowsMenu.items.first {
+            $0.identifier == MainMenuBuilder.indicatorDisplayMenuItemIdentifier
+        })
+        XCTAssertEqual(displayWindowItem.title, "Indicator Display")
+        XCTAssertNotNil(displayWindowItem.submenu)
 
         XCTAssertIdentical(built.helpMenu, built.mainMenu.items[4].submenu)
         XCTAssertTrue(built.helpMenu.items.contains {
@@ -615,5 +627,207 @@ final class MacAppPolishTests: XCTestCase {
         settings.bottomPillPosition = CGPoint(x: 0.15, y: 0.9)
         state.resetBottomPillPosition()
         XCTAssertEqual(settings.bottomPillPosition, BottomPillGeometry.defaultPosition)
+    }
+
+    func testPinIndicatorToThisScreenMenuItemAndDisplaySubmenu() throws {
+        let target = DummyMenuTarget()
+        let mainDisplay = AppDelegate.DisplayMenuEntry(id: 101, name: "Built-in Retina Display", isPrimary: true)
+        let externalDisplay = AppDelegate.DisplayMenuEntry(id: 202, name: "Studio Display", isPrimary: false)
+
+        let allDisplays = [mainDisplay, externalDisplay]
+
+        // Nil display or single unpinned display yields nil pin item.
+        XCTAssertNil(
+            AppDelegate.makePinIndicatorToThisScreenMenuItem(
+                currentDisplay: nil,
+                displays: allDisplays,
+                pinnedDisplayId: nil,
+                target: target,
+                action: #selector(DummyMenuTarget.togglePinIndicatorToThisScreen(_:))
+            )
+        )
+        XCTAssertNil(
+            AppDelegate.makePinIndicatorToThisScreenMenuItem(
+                currentDisplay: mainDisplay,
+                displays: [mainDisplay],
+                pinnedDisplayId: nil,
+                target: target,
+                action: #selector(DummyMenuTarget.togglePinIndicatorToThisScreen(_:))
+            )
+        )
+
+        // Single pinned display still exposes the item so the user can unpin.
+        let singlePinnedItem = try XCTUnwrap(
+            AppDelegate.makePinIndicatorToThisScreenMenuItem(
+                currentDisplay: mainDisplay,
+                displays: [mainDisplay],
+                pinnedDisplayId: 101,
+                target: target,
+                action: #selector(DummyMenuTarget.togglePinIndicatorToThisScreen(_:))
+            )
+        )
+        XCTAssertEqual(singlePinnedItem.state, .on)
+
+        // Unpinned on current display -> unchecked, badge names the current screen.
+        let unpinnedItem = try XCTUnwrap(
+            AppDelegate.makePinIndicatorToThisScreenMenuItem(
+                currentDisplay: externalDisplay,
+                displays: allDisplays,
+                pinnedDisplayId: nil,
+                target: target,
+                action: #selector(DummyMenuTarget.togglePinIndicatorToThisScreen(_:))
+            )
+        )
+        XCTAssertEqual(unpinnedItem.title, "Pin Indicator to This Screen")
+        XCTAssertEqual(unpinnedItem.state, .off)
+        XCTAssertEqual(unpinnedItem.representedObject as? Int, 202)
+        XCTAssertEqual(unpinnedItem.badge?.stringValue, "Studio Display")
+
+        // Pinned to current display -> checked.
+        let pinnedHereItem = try XCTUnwrap(
+            AppDelegate.makePinIndicatorToThisScreenMenuItem(
+                currentDisplay: externalDisplay,
+                displays: allDisplays,
+                pinnedDisplayId: 202,
+                target: target,
+                action: #selector(DummyMenuTarget.togglePinIndicatorToThisScreen(_:))
+            )
+        )
+        XCTAssertEqual(pinnedHereItem.state, .on)
+
+        // Pinned to another display -> unchecked for this display.
+        let pinnedElsewhereItem = try XCTUnwrap(
+            AppDelegate.makePinIndicatorToThisScreenMenuItem(
+                currentDisplay: mainDisplay,
+                displays: allDisplays,
+                pinnedDisplayId: 202,
+                target: target,
+                action: #selector(DummyMenuTarget.togglePinIndicatorToThisScreen(_:))
+            )
+        )
+        XCTAssertEqual(pinnedElsewhereItem.state, .off)
+
+        // Display selector submenu: hidden when single display & unpinned.
+        XCTAssertNil(
+            AppDelegate.makeIndicatorDisplayMenuItem(
+                displays: [mainDisplay],
+                currentDisplayID: 101,
+                pinnedDisplayId: nil,
+                target: target,
+                followAction: #selector(DummyMenuTarget.selectFollowActiveScreen),
+                selectDisplayAction: #selector(DummyMenuTarget.selectIndicatorDisplay(_:))
+            )
+        )
+
+        // Pinned to the current display omits duplicate badge (row above already badges it),
+        // while keeping "(This Screen)" and checkmark in the submenu.
+        let pinnedCurrentDisplayItem = try XCTUnwrap(
+            AppDelegate.makeIndicatorDisplayMenuItem(
+                displays: allDisplays,
+                currentDisplayID: 202,
+                pinnedDisplayId: 202,
+                target: target,
+                followAction: #selector(DummyMenuTarget.selectFollowActiveScreen),
+                selectDisplayAction: #selector(DummyMenuTarget.selectIndicatorDisplay(_:))
+            )
+        )
+        XCTAssertEqual(pinnedCurrentDisplayItem.title, "Indicator Display")
+        XCTAssertNil(pinnedCurrentDisplayItem.badge)
+        let sub = try XCTUnwrap(pinnedCurrentDisplayItem.submenu)
+        XCTAssertEqual(sub.items.first?.title, "Follow Active Screen")
+        XCTAssertEqual(sub.items.first?.state, .off)
+        XCTAssertTrue(sub.items.contains { $0.title == "Built-in Retina Display" && $0.state == .off })
+        XCTAssertTrue(sub.items.contains {
+            $0.title == "Studio Display (This Screen)" && $0.state == .on && ($0.representedObject as? Int) == 202
+        })
+
+        // Pinned to a different display keeps the pinned screen badge on Indicator Display.
+        let pinnedElsewhereDisplayItem = try XCTUnwrap(
+            AppDelegate.makeIndicatorDisplayMenuItem(
+                displays: allDisplays,
+                currentDisplayID: 101,
+                pinnedDisplayId: 202,
+                target: target,
+                followAction: #selector(DummyMenuTarget.selectFollowActiveScreen),
+                selectDisplayAction: #selector(DummyMenuTarget.selectIndicatorDisplay(_:))
+            )
+        )
+        XCTAssertEqual(pinnedElsewhereDisplayItem.badge?.stringValue, "Studio Display")
+
+        // Identical monitor names are disambiguated using isPrimary.
+        let duplicateA = AppDelegate.DisplayMenuEntry(id: 301, name: "Studio Display", isPrimary: true)
+        let duplicateB = AppDelegate.DisplayMenuEntry(id: 302, name: "Studio Display", isPrimary: false)
+        let duplicateMenu = try XCTUnwrap(
+            AppDelegate.makeIndicatorDisplayMenuItem(
+                displays: [duplicateA, duplicateB],
+                currentDisplayID: 301,
+                pinnedDisplayId: 302,
+                target: target,
+                followAction: #selector(DummyMenuTarget.selectFollowActiveScreen),
+                selectDisplayAction: #selector(DummyMenuTarget.selectIndicatorDisplay(_:))
+            )
+        )
+        XCTAssertEqual(duplicateMenu.badge?.stringValue, "Studio Display (2)")
+        let duplicateSub = try XCTUnwrap(duplicateMenu.submenu)
+        XCTAssertTrue(duplicateSub.items.contains { $0.title == "Studio Display (Primary) (This Screen)" })
+        XCTAssertTrue(duplicateSub.items.contains { $0.title == "Studio Display (2)" && $0.state == .on })
+
+        // Disconnected pinned display stays visible even on single display so user can unpin.
+        let disconnectedItem = try XCTUnwrap(
+            AppDelegate.makeIndicatorDisplayMenuItem(
+                displays: [mainDisplay],
+                currentDisplayID: 101,
+                pinnedDisplayId: 999,
+                target: target,
+                followAction: #selector(DummyMenuTarget.selectFollowActiveScreen),
+                selectDisplayAction: #selector(DummyMenuTarget.selectIndicatorDisplay(_:))
+            )
+        )
+        XCTAssertEqual(disconnectedItem.badge?.stringValue, "Disconnected")
+        XCTAssertTrue(disconnectedItem.submenu?.items.contains {
+            $0.title == "Disconnected Display" && !$0.isEnabled && $0.state == .on
+        } == true)
+
+        // Window menu Indicator Display helper hides on single unpinned display and updates on multi-display.
+        let windowDisplayItem = NSMenuItem(title: "Indicator Display", action: nil, keyEquivalent: "")
+        AppDelegate.updateIndicatorDisplayMenuItem(
+            windowDisplayItem,
+            displays: [mainDisplay],
+            currentDisplayID: 101,
+            pinnedDisplayId: nil,
+            target: target,
+            followAction: #selector(DummyMenuTarget.selectFollowActiveScreen),
+            selectDisplayAction: #selector(DummyMenuTarget.selectIndicatorDisplay(_:))
+        )
+        XCTAssertTrue(windowDisplayItem.isHidden)
+        AppDelegate.updateIndicatorDisplayMenuItem(
+            windowDisplayItem,
+            displays: allDisplays,
+            currentDisplayID: 101,
+            pinnedDisplayId: 202,
+            target: target,
+            followAction: #selector(DummyMenuTarget.selectFollowActiveScreen),
+            selectDisplayAction: #selector(DummyMenuTarget.selectIndicatorDisplay(_:))
+        )
+        XCTAssertFalse(windowDisplayItem.isHidden)
+        XCTAssertEqual(windowDisplayItem.badge?.stringValue, "Studio Display")
+
+        // Choosing Follow Active Screen clears stale glassCircleDisplayID while keeping normalized position.
+        let settings = SettingsManager.shared
+        let savedPinned = settings.pinnedDisplayId
+        let savedCircleDisplay = settings.glassCircleDisplayID
+        let savedCirclePos = settings.glassCirclePosition
+        defer {
+            settings.pinnedDisplayId = savedPinned
+            settings.glassCircleDisplayID = savedCircleDisplay
+            settings.glassCirclePosition = savedCirclePos
+        }
+        settings.pinnedDisplayId = 202
+        settings.glassCircleDisplayID = 202
+        settings.glassCirclePosition = CGPoint(x: 0.8, y: 0.2)
+        WebUIBridge.applyIndicatorCustomizationPatch(["pinnedDisplayId": NSNull()], to: settings)
+        XCTAssertNil(settings.pinnedDisplayId)
+        XCTAssertNil(settings.glassCircleDisplayID)
+        XCTAssertEqual(settings.glassCirclePosition, CGPoint(x: 0.8, y: 0.2))
     }
 }

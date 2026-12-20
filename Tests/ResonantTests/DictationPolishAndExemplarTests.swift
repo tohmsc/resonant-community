@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 @testable import Resonant
 
@@ -313,6 +314,505 @@ final class DictationPolishAndExemplarTests: XCTestCase {
         XCTAssertTrue(outcome.cleanup.contextPersonalizationCloudStyleSubmitted)
     }
 
+    @MainActor
+    func testHostedCleanupAndQualityRepairRevalidateNeverBulletsMidFlight() async {
+        let transcript = """
+        The launch plan has three parts. First we need to finish the creator brief and make sure the Stripe talking points are accurate. Second we need to confirm the production timeline with Alexa so everyone knows when drafts are due. Third we need to package the reporting plan so the team can see what is working. I also want to make sure we keep the next steps clear because the last few updates have been scattered across email and chat.
+        """
+        let bulletedCandidate = """
+        The launch plan has three parts:
+        - First, finish the creator brief and make sure the Stripe talking points are accurate.
+        - Second, confirm the production timeline with Alexa so everyone knows when drafts are due.
+        - Third, package the reporting plan so the team can see what is working.
+
+        I also want to make sure we keep the next steps clear because the last few updates have been scattered across email and chat.
+        """
+        let packet = learnedCloudPacket(transcript: transcript)
+
+        // Subtest A: Never bullets enabled while primary hosted cleanup is in flight.
+        var primaryLiveRule: WritingStyleRule?
+        var primaryPipeline = DictationCleanupPipeline(
+            convexClient: ConvexClient(authManager: AuthManager()),
+            cloudProcessingEnabled: true,
+            lowLatencyMode: true,
+            isLoggedIn: true,
+            hasUnlimitedAccess: true,
+            isProEntitlement: true,
+            fallbackSenderName: nil,
+            recentTexts: []
+        )
+        primaryPipeline.livePostAIFormattingProvider = { _ in
+            DirectCleanupPostAIFormattingSnapshot(
+                styleRule: primaryLiveRule,
+                polishLevel: .clean,
+                directAICleanupAllowed: true,
+                autoPunctuationEnabled: true,
+                dictionaryTerms: [],
+                confirmedDictionaryTerms: [],
+                eligibleDictionaryWrittenForms: [],
+                learnedWordCasings: [:],
+                forbiddenContextTerms: [],
+                contextPacket: packet
+            )
+        }
+        primaryPipeline.cleanupResultProvider = {
+            primaryLiveRule = WritingStyleRule(scope: .other, autoBullets: .off)
+            return ConvexClient.DictationCleanupResult(
+                text: bulletedCandidate,
+                trace: DictationQualityTrace.Cleanup(
+                    status: .accepted,
+                    profile: "default",
+                    listIntent: "none",
+                    attempted: true,
+                    accepted: true,
+                    path: "test-primary",
+                    fallbackReason: nil,
+                    sanitizerRejectReason: nil,
+                    clientDurationMs: 1,
+                    serverDurationMs: 1
+                )
+            )
+        }
+
+        let primaryOutcome = await primaryPipeline.resolve(
+            transcript: transcript,
+            result: transcriptionResult(text: transcript, packet: packet),
+            emailMode: .nonEmail
+        )
+        XCTAssertEqual(primaryOutcome.cleanup.status, .fallbackLocal)
+        XCTAssertEqual(primaryOutcome.cleanup.fallbackReason, "disallowed_bullet_list")
+        XCTAssertEqual(WritingStyleRuleEngine.listMarkerLineCount(in: primaryOutcome.text), 0)
+
+        // Subtest B: Never bullets enabled while hosted quality repair is in flight.
+        var repairLiveRule: WritingStyleRule?
+        var repairPipeline = DictationCleanupPipeline(
+            convexClient: ConvexClient(authManager: AuthManager()),
+            cloudProcessingEnabled: true,
+            lowLatencyMode: true,
+            isLoggedIn: true,
+            hasUnlimitedAccess: true,
+            isProEntitlement: true,
+            fallbackSenderName: nil,
+            recentTexts: []
+        )
+        repairPipeline.livePostAIFormattingProvider = { _ in
+            DirectCleanupPostAIFormattingSnapshot(
+                styleRule: repairLiveRule,
+                polishLevel: .clean,
+                directAICleanupAllowed: true,
+                autoPunctuationEnabled: true,
+                dictionaryTerms: [],
+                confirmedDictionaryTerms: [],
+                eligibleDictionaryWrittenForms: [],
+                learnedWordCasings: [:],
+                forbiddenContextTerms: [],
+                contextPacket: packet
+            )
+        }
+        repairPipeline.cleanupResultProvider = {
+            ConvexClient.DictationCleanupResult(
+                text: transcript,
+                trace: DictationQualityTrace.Cleanup(
+                    status: .accepted,
+                    profile: "default",
+                    listIntent: "none",
+                    attempted: true,
+                    accepted: true,
+                    path: "test-primary",
+                    fallbackReason: nil,
+                    sanitizerRejectReason: nil,
+                    clientDurationMs: 1,
+                    serverDurationMs: 1
+                )
+            )
+        }
+        repairPipeline.qualityRepairResultProvider = {
+            repairLiveRule = WritingStyleRule(scope: .other, autoBullets: .off)
+            return ConvexClient.DictationQualityRepairResult(
+                text: bulletedCandidate,
+                attempted: true,
+                accepted: true,
+                rejectReason: nil,
+                clientDurationMs: 1,
+                serverDurationMs: 1
+            )
+        }
+
+        let repairOutcome = await repairPipeline.resolve(
+            transcript: transcript,
+            result: transcriptionResult(text: transcript, packet: packet),
+            emailMode: .nonEmail
+        )
+        XCTAssertEqual(repairOutcome.cleanup.qualityRepairAccepted, false)
+        XCTAssertEqual(repairOutcome.cleanup.qualityRepairRejectReason, "disallowed_bullet_list")
+        XCTAssertEqual(WritingStyleRuleEngine.listMarkerLineCount(in: repairOutcome.text), 0)
+        XCTAssertEqual(repairOutcome.text, transcript)
+    }
+
+    @MainActor
+    func testHostedLiveFormattingSnapshotSeparatesConfirmedAndKnownTerms() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Resonant-ConfirmedTermsSplit-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer {
+            do {
+                try FileManager.default.removeItem(at: tempDir)
+            } catch {}
+        }
+
+        let settings = SettingsManager.shared
+        let prevHipaa = settings.hipaaMode
+        let prevAutoLearn = settings.autoLearnVocabularyEnabled
+        let prevAutoPunct = settings.autoPunctuationEnabled
+        let prevRulesJSON = settings.writingStyleRulesJSON
+        defer {
+            settings.writingStyleRulesJSON = prevRulesJSON
+            settings.autoPunctuationEnabled = prevAutoPunct
+            settings.autoLearnVocabularyEnabled = prevAutoLearn
+            settings.hipaaMode = prevHipaa
+        }
+
+        settings.hipaaMode = false
+        settings.autoLearnVocabularyEnabled = true
+        settings.autoPunctuationEnabled = true
+        settings.writingStyleRules = []
+
+        let storeURL = tempDir.appendingPathComponent("Resonant.store")
+        let dataStore = DataStore(storeURLOverride: storeURL)
+        await dataStore.setup()
+        let derivedMemoryPaths = MemoryStoragePaths.resolve(forStoreURL: storeURL)
+        defer {
+            MemoryQueryService.evictCachedReader(for: derivedMemoryPaths)
+            do {
+                try FileManager.default.removeItem(at: derivedMemoryPaths.workspaceDirectory)
+            } catch {}
+        }
+
+        let appState = AppState(
+            audioInputDeviceManager: AudioInputDeviceManager(
+                deviceProvider: { [] },
+                lidStateProvider: { false },
+                observeHardware: false
+            ),
+            modelRegistry: ModelRegistry(
+                adapters: [],
+                captureAnalytics: { _, _ in },
+                diskSpaceCheck: { _ in }
+            ),
+            dataStore: dataStore,
+            activityStreamWriter: ActivityStreamWriter(fileManager: .default, supportRoot: tempDir),
+            archiveWriter: ArchiveWriter(appSupportRoot: tempDir),
+            recoveryStore: RecoveryStore(rootURL: tempDir)
+        )
+        appState.authManager.onActiveSessionChanged = nil
+        appState.notchCoordinator.voiceOverAnnouncer = VoiceOverAnnouncer(isEnabled: { false })
+        appState.configureDictionarySuppressionProviders()
+        await appState.dictionaryStore.setupAsync(store: dataStore)
+        await appState.personalizationMemoryStore.setupAsync(store: dataStore)
+        defer { appState.shutdown() }
+
+        appState.dictionaryStore.add(spoken: "resonant", written: "Resonant")
+        _ = appState.dictionaryStore.recordAutoCorrection(
+            spoken: "lantern",
+            written: "Lantern",
+            spokenIsRealWord: true,
+            writtenIsProperNoun: false
+        )
+
+        let transcript = "Please send the quarterly update tomorrow morning."
+        let hot = ContextExtractor.HotContext(
+            appName: "Notes",
+            bundleId: "com.apple.Notes",
+            windowTitle: "Project update"
+        )
+        let surface = SurfaceClassifier.classify(hot: hot)
+        var packet = ContextPacketBuilder.build(transcript: transcript, hot: hot, cold: nil)
+        packet.entities.append(ContextEntity(
+            type: .organization,
+            value: "Lantern",
+            normalizedValue: "lantern",
+            spokenForms: [],
+            source: .windowTitle,
+            confidence: 0.9,
+            recencyScore: 1,
+            proximityScore: 1,
+            trustTier: .metadataOnly,
+            isSensitive: false,
+            evidence: "window",
+            surfaceScope: surface.kind.rawValue,
+            appScope: surface.bundleId,
+            siteScope: nil,
+            projectScope: nil
+        ))
+        let result = transcriptionResult(text: transcript, packet: packet)
+        let snapshot = appState.liveDirectAICleanupPostAIFormatting(
+            transcript: transcript,
+            result: result,
+            resolvedSurface: surface
+        )
+
+        XCTAssertTrue(snapshot.dictionaryTerms.contains("Lantern"))
+        XCTAssertFalse(snapshot.confirmedDictionaryTerms.contains("Lantern"))
+        XCTAssertTrue(snapshot.confirmedDictionaryTerms.contains("Resonant"))
+
+        let matcher = DictationCleanupPipeline.TranscriptTokenMatcher(transcript: transcript)
+        let filteredBias = DictationCleanupPipeline.filterHostedBiasTerms(
+            ["Lantern", "Resonant"],
+            confirmedDictionaryTerms: snapshot.confirmedDictionaryTerms,
+            matcher: matcher
+        )
+        XCTAssertEqual(filteredBias, ["Resonant"])
+        XCTAssertFalse(filteredBias.contains("Lantern"))
+
+        let forbidden = DictationCleanupPipeline.forbiddenContextTerms(
+            result: result,
+            confirmedDictionaryTerms: snapshot.confirmedDictionaryTerms,
+            matcher: matcher
+        )
+        XCTAssertTrue(forbidden.contains("Lantern"))
+    }
+
+    @MainActor
+    func testMidFlightPolishLevelChangeFallsBackToLocalInHostedAndDirectCleanup() async {
+        let transcript = "Please review the updated launch schedule before the meeting tomorrow morning."
+        let packet = learnedCloudPacket(transcript: transcript)
+
+        // Direct AI dispatched under `.polished`, switched to `.clean` before completion.
+        var directLivePolish: DictationPolishLevel = .polished
+        var directPipeline = DictationCleanupPipeline(
+            convexClient: ConvexClient(authManager: AuthManager()),
+            cloudProcessingEnabled: false,
+            lowLatencyMode: true,
+            isLoggedIn: false,
+            hasUnlimitedAccess: false,
+            isProEntitlement: false,
+            fallbackSenderName: nil,
+            recentTexts: []
+        )
+        directPipeline.polishSettings = DictationPolishSettings(chat: .clean, email: .clean, other: .polished)
+        directPipeline.directAICleanupWithStyleProvider = { _, _, _, _, _ in
+            directLivePolish = .clean
+            return (text: "Review the updated launch schedule before the meeting tomorrow morning.", engineLabel: "Local AI")
+        }
+        directPipeline.livePostAIFormattingProvider = { _ in
+            DirectCleanupPostAIFormattingSnapshot(
+                styleRule: nil,
+                polishLevel: directLivePolish,
+                directAICleanupAllowed: true,
+                autoPunctuationEnabled: true,
+                dictionaryTerms: [],
+                confirmedDictionaryTerms: [],
+                eligibleDictionaryWrittenForms: [],
+                learnedWordCasings: [:],
+                forbiddenContextTerms: [],
+                contextPacket: packet
+            )
+        }
+        let directOutcome = await directPipeline.resolve(
+            transcript: transcript,
+            result: transcriptionResult(text: transcript, packet: packet),
+            emailMode: .nonEmail
+        )
+        XCTAssertEqual(directOutcome.cleanup.status, .fallbackLocal)
+        XCTAssertEqual(directOutcome.cleanup.fallbackReason, "polish_level_changed")
+        XCTAssertEqual(directOutcome.text, transcript)
+
+        // Hosted cleanup dispatched under `.polished`, switched to `.clean` before completion.
+        var hostedLivePolish: DictationPolishLevel = .polished
+        var hostedPipeline = DictationCleanupPipeline(
+            convexClient: ConvexClient(authManager: AuthManager()),
+            cloudProcessingEnabled: true,
+            lowLatencyMode: true,
+            isLoggedIn: true,
+            hasUnlimitedAccess: true,
+            isProEntitlement: true,
+            fallbackSenderName: nil,
+            recentTexts: []
+        )
+        hostedPipeline.polishSettings = DictationPolishSettings(chat: .clean, email: .clean, other: .polished)
+        hostedPipeline.cleanupResultProvider = {
+            hostedLivePolish = .clean
+            return ConvexClient.DictationCleanupResult(
+                text: "Review the updated launch schedule before the meeting tomorrow morning.",
+                trace: DictationQualityTrace.Cleanup(
+                    status: .accepted,
+                    profile: "default",
+                    listIntent: "none",
+                    attempted: true,
+                    accepted: true,
+                    path: "test-hosted",
+                    fallbackReason: nil,
+                    sanitizerRejectReason: nil,
+                    clientDurationMs: 1,
+                    serverDurationMs: 1
+                )
+            )
+        }
+        hostedPipeline.livePostAIFormattingProvider = { _ in
+            DirectCleanupPostAIFormattingSnapshot(
+                styleRule: nil,
+                polishLevel: hostedLivePolish,
+                directAICleanupAllowed: true,
+                autoPunctuationEnabled: true,
+                dictionaryTerms: [],
+                confirmedDictionaryTerms: [],
+                eligibleDictionaryWrittenForms: [],
+                learnedWordCasings: [:],
+                forbiddenContextTerms: [],
+                contextPacket: packet
+            )
+        }
+        let hostedOutcome = await hostedPipeline.resolve(
+            transcript: transcript,
+            result: transcriptionResult(text: transcript, packet: packet),
+            emailMode: .nonEmail
+        )
+        XCTAssertEqual(hostedOutcome.cleanup.status, .fallbackLocal)
+        XCTAssertEqual(hostedOutcome.cleanup.fallbackReason, "polish_level_changed")
+        XCTAssertEqual(hostedOutcome.text, transcript)
+
+        // Hosted cleanup dispatched under `.clean`, switched to `.verbatim` before completion.
+        var verbatimLivePolish: DictationPolishLevel = .clean
+        var verbatimPipeline = DictationCleanupPipeline(
+            convexClient: ConvexClient(authManager: AuthManager()),
+            cloudProcessingEnabled: true,
+            lowLatencyMode: true,
+            isLoggedIn: true,
+            hasUnlimitedAccess: true,
+            isProEntitlement: true,
+            fallbackSenderName: nil,
+            recentTexts: []
+        )
+        verbatimPipeline.cleanupResultProvider = {
+            verbatimLivePolish = .verbatim
+            return ConvexClient.DictationCleanupResult(
+                text: "Please review the updated launch schedule before the meeting tomorrow morning.",
+                trace: DictationQualityTrace.Cleanup(
+                    status: .accepted,
+                    profile: "default",
+                    listIntent: "none",
+                    attempted: true,
+                    accepted: true,
+                    path: "test-hosted",
+                    fallbackReason: nil,
+                    sanitizerRejectReason: nil,
+                    clientDurationMs: 1,
+                    serverDurationMs: 1
+                )
+            )
+        }
+        verbatimPipeline.livePostAIFormattingProvider = { _ in
+            DirectCleanupPostAIFormattingSnapshot(
+                styleRule: nil,
+                polishLevel: verbatimLivePolish,
+                directAICleanupAllowed: true,
+                autoPunctuationEnabled: true,
+                dictionaryTerms: [],
+                confirmedDictionaryTerms: [],
+                eligibleDictionaryWrittenForms: [],
+                learnedWordCasings: [:],
+                forbiddenContextTerms: [],
+                contextPacket: packet
+            )
+        }
+        let verbatimOutcome = await verbatimPipeline.resolve(
+            transcript: transcript,
+            result: transcriptionResult(text: transcript, packet: packet),
+            emailMode: .nonEmail
+        )
+        XCTAssertEqual(verbatimOutcome.cleanup.status, .fallbackLocal)
+        XCTAssertEqual(verbatimOutcome.cleanup.fallbackReason, "polish_verbatim")
+        XCTAssertEqual(verbatimOutcome.text, transcript)
+    }
+
+    @MainActor
+    func testDirectAICleanupRefreshesSettingsAfterFinalSuspension() async {
+        let transcript = "Please review the updated launch schedule before the meeting tomorrow morning."
+        let packet = learnedCloudPacket(transcript: transcript)
+
+        // Subtest 1: Switched to `.verbatim` after initial direct-AI snapshot during async validation/repair.
+        var verbatimCalls = 0
+        var verbatimPipeline = DictationCleanupPipeline(
+            convexClient: ConvexClient(authManager: AuthManager()),
+            cloudProcessingEnabled: false,
+            lowLatencyMode: true,
+            isLoggedIn: false,
+            hasUnlimitedAccess: false,
+            isProEntitlement: false,
+            fallbackSenderName: nil,
+            recentTexts: []
+        )
+        verbatimPipeline.polishSettings = DictationPolishSettings(chat: .clean, email: .clean, other: .polished)
+        verbatimPipeline.directAICleanupWithStyleProvider = { _, _, _, _, _ in
+            (text: "Review the updated launch schedule before the meeting tomorrow morning.", engineLabel: "Local AI")
+        }
+        verbatimPipeline.livePostAIFormattingProvider = { _ in
+            verbatimCalls += 1
+            return DirectCleanupPostAIFormattingSnapshot(
+                styleRule: nil,
+                polishLevel: verbatimCalls == 1 ? .polished : .verbatim,
+                directAICleanupAllowed: true,
+                autoPunctuationEnabled: true,
+                dictionaryTerms: [],
+                confirmedDictionaryTerms: [],
+                eligibleDictionaryWrittenForms: [],
+                learnedWordCasings: [:],
+                forbiddenContextTerms: [],
+                contextPacket: packet
+            )
+        }
+        let verbatimOutcome = await verbatimPipeline.resolve(
+            transcript: transcript,
+            result: transcriptionResult(text: transcript, packet: packet),
+            emailMode: .nonEmail
+        )
+        XCTAssertEqual(verbatimCalls, 2)
+        XCTAssertEqual(verbatimOutcome.cleanup.status, .fallbackLocal)
+        XCTAssertEqual(verbatimOutcome.cleanup.fallbackReason, "polish_verbatim")
+        XCTAssertEqual(verbatimOutcome.text, transcript)
+
+        // Subtest 2: Direct AI cleanup disabled after initial snapshot during async validation/repair.
+        var disabledCalls = 0
+        var disabledPipeline = DictationCleanupPipeline(
+            convexClient: ConvexClient(authManager: AuthManager()),
+            cloudProcessingEnabled: false,
+            lowLatencyMode: true,
+            isLoggedIn: false,
+            hasUnlimitedAccess: false,
+            isProEntitlement: false,
+            fallbackSenderName: nil,
+            recentTexts: []
+        )
+        disabledPipeline.polishSettings = DictationPolishSettings(chat: .clean, email: .clean, other: .polished)
+        disabledPipeline.directAICleanupWithStyleProvider = { _, _, _, _, _ in
+            (text: "Review the updated launch schedule before the meeting tomorrow morning.", engineLabel: "Local AI")
+        }
+        disabledPipeline.livePostAIFormattingProvider = { _ in
+            disabledCalls += 1
+            return DirectCleanupPostAIFormattingSnapshot(
+                styleRule: nil,
+                polishLevel: .polished,
+                directAICleanupAllowed: disabledCalls == 1,
+                autoPunctuationEnabled: true,
+                dictionaryTerms: [],
+                confirmedDictionaryTerms: [],
+                eligibleDictionaryWrittenForms: [],
+                learnedWordCasings: [:],
+                forbiddenContextTerms: [],
+                contextPacket: packet
+            )
+        }
+        let disabledOutcome = await disabledPipeline.resolve(
+            transcript: transcript,
+            result: transcriptionResult(text: transcript, packet: packet),
+            emailMode: .nonEmail
+        )
+        XCTAssertEqual(disabledCalls, 2)
+        XCTAssertEqual(disabledOutcome.cleanup.status, .fallbackLocal)
+        XCTAssertEqual(disabledOutcome.cleanup.fallbackReason, "ai_cleanup_disabled")
+        XCTAssertEqual(disabledOutcome.text, transcript)
+    }
+
     private func learnedCloudPacket(transcript: String) -> ContextPacket {
         let hot = ContextExtractor.HotContext(
             appName: "Notes",
@@ -511,5 +1011,106 @@ final class PersonalizationLearningLoopTests: XCTestCase {
             browserURL: nil
         )
         XCTAssertFalse(store.formattingPreferences(for: emailSurface).preferLowercaseOpening)
+    }
+
+    func testSanitizerRedactsBareDomainQueriesPortsFragmentsAndLocalhostURLs() throws {
+        let exemplar = DictationEditExemplar(
+            original: "Check x.co?key=plum, docs x.co#secret, api x.co:8443/path?tok=1, and localhost:3000?key=plum today.",
+            edited: "check x.co?key=plum, docs x.co#secret, api x.co:8443/path?tok=1, and localhost:3000?key=plum today"
+        )
+
+        let sanitized = try XCTUnwrap(DictationEditExemplarSanitizer.sanitizedCandidate(exemplar))
+        let instruction = CloudProcessingSupport.editExemplarInstruction(
+            exemplars: [exemplar],
+            profile: .message
+        )
+
+        for surface in [sanitized.original, sanitized.edited, instruction] {
+            XCTAssertTrue(surface.contains("[redacted-url]"))
+            for leaked in ["plum", "secret", "tok=1", "8443", "key=", "x.co", "localhost"] {
+                XCTAssertFalse(surface.contains(leaked))
+            }
+        }
+
+        for (before, after) in [
+            (
+                "Check localhost.:3000/reset?token=plum before the afternoon deployment review.",
+                "check localhost.:3000/reset?token=plum before the afternoon deployment review"
+            ),
+            (
+                "Open localhost./reset?token=plum and verify the deployment status today.",
+                "open localhost./reset?token=plum and verify the deployment status today"
+            ),
+            (
+                "Inspect localhost.?token=plum and localhost.#secret before lunch today.",
+                "inspect localhost.?token=plum and localhost.#secret before lunch today"
+            ),
+        ] {
+            let dotExemplar = DictationEditExemplar(original: before, edited: after)
+            let dotSanitized = try XCTUnwrap(DictationEditExemplarSanitizer.sanitizedCandidate(dotExemplar))
+            let dotInstruction = CloudProcessingSupport.editExemplarInstruction(
+                exemplars: [dotExemplar],
+                profile: .message
+            )
+
+            for surface in [dotSanitized.original, dotSanitized.edited, dotInstruction] {
+                XCTAssertTrue(surface.contains("[redacted-url]"), "Missing redaction in: \(surface)")
+                for leaked in ["localhost", "3000", "reset", "token", "plum", "secret"] {
+                    XCTAssertFalse(surface.contains(leaked), "Leaked \(leaked) in: \(surface)")
+                }
+            }
+        }
+        XCTAssertEqual(
+            DictationEditExemplarSanitizer.sanitize("Run it on localhost. Then deploy."),
+            "Run it on localhost. Then deploy."
+        )
+    }
+
+    func testSanitizerRedactsApostrophePathsAndBareUnicodeOrPunycodeDomains() throws {
+        let cases: [(String, String)] = [
+            (
+                "Open docs.example.com/O'Neil?token=plum and check bücher.de?key=plum before the meeting starts today.",
+                "open docs.example.com/O'Neil?token=plum and check bücher.de?key=plum before the meeting starts today"
+            ),
+            (
+                "Send über.de/O'Neil?token=plum or пример.рф/secret?k=1 and xn--bcher-kva.de?key=plum plus example.xn--p1ai/O'Neil?token=plum after lunch.",
+                "send über.de/O'Neil?token=plum or пример.рф/secret?k=1 and xn--bcher-kva.de?key=plum plus example.xn--p1ai/O'Neil?token=plum after lunch"
+            ),
+            (
+                "Please verify bücher.de./O'Neil?token=plum and review the updated schedule before noon.",
+                "please verify bücher.de./O'Neil?token=plum and review the updated schedule before noon"
+            ),
+        ]
+
+        for (before, after) in cases {
+            let exemplar = DictationEditExemplar(original: before, edited: after)
+            let sanitized = try XCTUnwrap(DictationEditExemplarSanitizer.sanitizedCandidate(exemplar))
+            let instruction = CloudProcessingSupport.editExemplarInstruction(
+                exemplars: [exemplar],
+                profile: .message
+            )
+
+            for surface in [sanitized.original, sanitized.edited, instruction] {
+                XCTAssertTrue(surface.contains("[redacted-url]"))
+                for leaked in [
+                    "O'Neil",
+                    "Neil",
+                    "plum",
+                    "token",
+                    "secret",
+                    "bücher",
+                    "über",
+                    "xn--bcher-kva",
+                    "xn--p1ai",
+                    "пример",
+                ] {
+                    XCTAssertFalse(surface.contains(leaked))
+                }
+            }
+        }
+        XCTAssertEqual(
+            DictationEditExemplarSanitizer.sanitize("'docs.example.com/O'Neil?token=plum'"),
+            "'[redacted-url]'"
+        )
     }
 }

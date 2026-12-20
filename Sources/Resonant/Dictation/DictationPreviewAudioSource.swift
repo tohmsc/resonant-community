@@ -1,3 +1,4 @@
+import Accelerate
 @preconcurrency import AVFoundation
 import CoreMedia
 import Foundation
@@ -157,30 +158,68 @@ final class DictationPreviewAudioSource: NSObject, AVCaptureAudioDataOutputSampl
             return
         }
         guard let description = CMSampleBufferGetFormatDescription(sampleBuffer),
-              let stream = CMAudioFormatDescriptionGetStreamBasicDescription(description) else { return }
-        var asbd = stream.pointee
-        guard asbd.mSampleRate == 16_000, asbd.mChannelsPerFrame == 1,
-              let format = AVAudioFormat(streamDescription: &asbd),
-              format.commonFormat == .pcmFormatInt16 else { return }
+              let streamDesc = CMAudioFormatDescriptionGetStreamBasicDescription(description) else { return }
+        let asbd = streamDesc.pointee
+        guard asbd.mSampleRate == 16_000,
+              asbd.mChannelsPerFrame == 1,
+              asbd.mFormatID == kAudioFormatLinearPCM,
+              asbd.mBitsPerChannel == 16,
+              (asbd.mFormatFlags & kLinearPCMFormatFlagIsFloat) == 0,
+              (asbd.mFormatFlags & kLinearPCMFormatFlagIsBigEndian) == 0 else {
+            return
+        }
         let frames = CMSampleBufferGetNumSamples(sampleBuffer)
-        guard frames > 0, frames <= buffer.capacity,
+        guard frames > 0, frames <= buffer.capacity else { return }
+
+        func forwardChunk(_ chunk: UnsafeBufferPointer<Int16>) {
+            // The recording comes first: nothing optional may delay or drop it.
+            // When `sink` is attached, it forwards pre-roll and recording audio to
+            // `streamingAudio` in exact CAF order so prefix hashes stay aligned.
+            if let sink {
+                sink.append(chunk, arrivalUptime: arrivalUptime)
+            }
+            if buffer.isEnabled || wantsStreamDirectly, let base = chunk.baseAddress {
+                let canonical = [Float](unsafeUninitializedCapacity: chunk.count) { dest, initializedCount in
+                    vDSP_vflt16(base, 1, dest.baseAddress!, 1, vDSP_Length(chunk.count))
+                    var scale: Float = 1.0 / 32_768.0
+                    vDSP_vsmul(dest.baseAddress!, 1, &scale, dest.baseAddress!, 1, vDSP_Length(chunk.count))
+                    initializedCount = chunk.count
+                }
+                if buffer.isEnabled { buffer.append(canonical) }
+                if wantsStreamDirectly { self.stream?.append(canonical, uptime: arrivalUptime) }
+            }
+        }
+
+        // Fast zero-copy path over contiguous CMBlockBuffer samples, avoiding per-buffer AVAudioFormat/AVAudioPCMBuffer allocations.
+        var lengthAtOffset = 0
+        var totalLength = 0
+        var dataPointer: UnsafeMutablePointer<Int8>?
+        if let block = CMSampleBufferGetDataBuffer(sampleBuffer),
+           CMBlockBufferGetDataPointer(
+               block,
+               atOffset: 0,
+               lengthAtOffsetOut: &lengthAtOffset,
+               totalLengthOut: &totalLength,
+               dataPointerOut: &dataPointer
+           ) == kCMBlockBufferNoErr,
+           let dataPointer,
+           lengthAtOffset == totalLength,
+           totalLength == frames * MemoryLayout<Int16>.size {
+            dataPointer.withMemoryRebound(to: Int16.self, capacity: frames) { ptr in
+                forwardChunk(UnsafeBufferPointer(start: ptr, count: frames))
+            }
+            return
+        }
+
+        var mutableASBD = asbd
+        guard let format = AVAudioFormat(streamDescription: &mutableASBD),
+              format.commonFormat == .pcmFormatInt16,
               let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)) else { return }
         pcm.frameLength = AVAudioFrameCount(frames)
         guard CMSampleBufferCopyPCMDataIntoAudioBufferList(
             sampleBuffer, at: 0, frameCount: Int32(frames), into: pcm.mutableAudioBufferList
         ) == noErr, let samples = pcm.int16ChannelData?[0] else { return }
-        let chunk = UnsafeBufferPointer(start: samples, count: frames)
-        // The recording comes first: nothing optional may delay or drop it.
-        // When `sink` is attached, it forwards pre-roll and recording audio to
-        // `streamingAudio` in exact CAF order so prefix hashes stay aligned.
-        if let sink {
-            sink.append(chunk, arrivalUptime: arrivalUptime)
-        }
-        if buffer.isEnabled || wantsStreamDirectly {
-            let canonical = chunk.map { Float($0) / 32_768 }
-            if buffer.isEnabled { buffer.append(canonical) }
-            if wantsStreamDirectly { self.stream?.append(canonical, uptime: arrivalUptime) }
-        }
+        forwardChunk(UnsafeBufferPointer(start: samples, count: frames))
     }
 
     /// Whether any byte of the buffer's PCM is non-zero, read in place without

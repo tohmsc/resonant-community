@@ -81,6 +81,11 @@ describe("Search settings…", () => {
     expect(searchSettings("pin display").pages.map((p) => p.id)).toContain("indicators");
     expect(searchSettings("pin display").sections.some((s) => s.page === "indicators" && s.anchor === "sec-display" && !s.advanced)).toBe(true);
     expect(searchSettings("monitor").sections.some((s) => s.page === "indicators" && s.anchor === "sec-display" && !s.advanced)).toBe(true);
+    for (const query of ["glass circle", "circle", "single dot"]) {
+      const hits = searchSettings(query);
+      expect(hits.pages.map((p) => p.id)).toContain("indicators");
+      expect(hits.sections.some((s) => s.page === "indicators" && s.anchor === "sec-glass-form" && !s.advanced)).toBe(true);
+    }
   });
 
   it("lists main-page matches before Advanced ones", () => {

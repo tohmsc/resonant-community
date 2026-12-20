@@ -314,6 +314,9 @@ final class MeetingOfflineDiarizer: @unchecked Sendable {
                 let byteStart = dataOffset + clampedOffset * MemoryLayout<UInt32>.size
                 guard byteStart + available * MemoryLayout<UInt32>.size <= rawBuffer.count else { return }
                 let sourceBase = basePtr.advanced(by: byteStart)
+                #if _endian(little)
+                memcpy(destination, sourceBase, available * MemoryLayout<Float>.size)
+                #else
                 for index in 0..<available {
                     let rawBits = sourceBase.loadUnaligned(
                         fromByteOffset: index * MemoryLayout<UInt32>.size,
@@ -321,6 +324,7 @@ final class MeetingOfflineDiarizer: @unchecked Sendable {
                     )
                     destination[index] = Float(bitPattern: UInt32(littleEndian: rawBits))
                 }
+                #endif
             }
         }
 

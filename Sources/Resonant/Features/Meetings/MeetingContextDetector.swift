@@ -50,44 +50,60 @@ final class MeetingContextDetector {
             app.bundleID.caseInsensitiveCompare(MeetingContextDetector.calendarOnlyBundleID) == .orderedSame
         }
 
-        var promptSignature: String {
-            let normalizedBundleID = app.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if let calendarEventID = calendarHint?.id.trimmedNilIfEmpty?.lowercased() {
-                return "calendar|\(calendarEventID)"
-            }
-            if let normalizedMeetingURL = MeetingContextDetector.normalizedPromptMeetingURL(
+        var normalizedBundleID: String {
+            app.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+
+        var calendarIdentityKey: String? {
+            MeetingContextDetector.calendarIdentityKey(
+                eventID: calendarHint?.id,
+                startDate: calendarHint?.startDate
+            )
+        }
+
+        var urlIdentityKey: String? {
+            MeetingContextDetector.normalizedPromptMeetingURL(
                 browserURL ?? calendarHint?.conferencingURL
-            ) {
-                return "url|\(normalizedMeetingURL)"
+            ).map { "url|\($0)" }
+        }
+
+        var promptSignature: String {
+            if let calendarIdentityKey {
+                return calendarIdentityKey
             }
-            if let windowTitle = windowTitle?.trimmedNilIfEmpty {
-                let normalizedWindowTitle = MeetingContextDetector.normalizedText(windowTitle)
-                guard !normalizedWindowTitle.isEmpty else {
-                    return "\(normalizedBundleID)|app|\(app.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
-                }
-                return "\(normalizedBundleID)|title|\(normalizedWindowTitle)"
+            if let urlIdentityKey {
+                return urlIdentityKey
             }
             return "\(normalizedBundleID)|app|\(app.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
         }
 
         var promptSuppressionKey: String {
-            let normalizedBundleID = app.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if let calendarEventID = calendarHint?.id.trimmedNilIfEmpty?.lowercased() {
-                return "calendar|\(calendarEventID)"
+            if let calendarIdentityKey {
+                return calendarIdentityKey
             }
-            if let normalizedMeetingURL = MeetingContextDetector.normalizedPromptMeetingURL(
-                browserURL ?? calendarHint?.conferencingURL
-            ) {
-                return "url|\(normalizedMeetingURL)"
+            if let urlIdentityKey {
+                return urlIdentityKey
             }
             return "\(normalizedBundleID)|app"
         }
 
+        var stableIdentityKeys: [String] {
+            var keys: [String] = []
+            if let calendarIdentityKey {
+                keys.append(calendarIdentityKey)
+            }
+            if let urlIdentityKey {
+                keys.append(urlIdentityKey)
+            }
+            return keys
+        }
+
+        var bundleSuppressionKey: String? {
+            isCalendarOnly ? nil : "\(normalizedBundleID)|app"
+        }
+
         var hasStablePromptIdentity: Bool {
-            calendarHint?.id.trimmedNilIfEmpty != nil
-                || MeetingContextDetector.normalizedPromptMeetingURL(
-                    browserURL ?? calendarHint?.conferencingURL
-                ) != nil
+            calendarIdentityKey != nil || urlIdentityKey != nil
         }
 
         /// Whether two sightings are the same call, not just the same app:
@@ -99,8 +115,11 @@ final class MeetingContextDetector {
                a != b {
                 return false
             }
-            if let a = calendarHint?.id.trimmedNilIfEmpty, let b = other.calendarHint?.id.trimmedNilIfEmpty {
-                return a.caseInsensitiveCompare(b) == .orderedSame
+            if let a = calendarIdentityKey, let b = other.calendarIdentityKey {
+                return !MeetingContextDetector.conflictsWithDistinctCalendarEvent(
+                    meetingCalendarKey: a,
+                    storedCalendarKey: b
+                )
             }
             if let a = MeetingContextDetector.normalizedLifecycleURL(browserURL ?? calendarHint?.conferencingURL),
                let b = MeetingContextDetector.normalizedLifecycleURL(other.browserURL ?? other.calendarHint?.conferencingURL) {
@@ -140,6 +159,7 @@ final class MeetingContextDetector {
     var onMeetingDetected: ((DetectedMeeting) async -> Void)?
     var onMeetingPrimed: ((DetectedMeeting) async -> Void)?
     var onDetectedMeetingCleared: (() async -> Void)?
+    var onStopped: (() -> Void)?
     var onMeetingJoined: ((DetectedMeeting) async -> Void)?
     var onLifecycleMeetingUpdated: ((DetectedMeeting) async -> Void)?
     var shouldEndTrackedMeeting: ((MeetingEndCandidate) async -> Bool)?
@@ -167,9 +187,22 @@ final class MeetingContextDetector {
     }
 
     private struct DismissedPromptState {
-        let suppressionKey: String
+        let calendarEventKey: String?
+        let bundleID: String?
         let suppressedUntil: Date
         let survivesDetectionDrop: Bool
+        let wasMicOnlyFallback: Bool
+    }
+
+    private struct PromptCooldownState {
+        let promptedAt: Date
+        let calendarEventKey: String?
+    }
+
+    private struct BundlePromptCooldownState {
+        let promptedAt: Date
+        let calendarEventKey: String?
+        let wasMicFallback: Bool
     }
 
     enum LifecycleSignal: Equatable {
@@ -205,11 +238,13 @@ final class MeetingContextDetector {
     private var lifecycleGeneration = 0
     private let runningApplications: RunningApplicationsProvider
     private let audioDetectionDebounceNanoseconds: UInt64
-    private var lastPromptSignature: String?
+    private var recentPromptedByKey: [String: PromptCooldownState] = [:]
+    private var recentPromptedByBundleID: [String: BundlePromptCooldownState] = [:]
     private var lastPrimedSignature: String?
-    private var lastPromptedAt: Date?
-    private var recordedPromptSignature: String?
-    private var dismissedPromptState: DismissedPromptState?
+    private var recordedPromptKeys: Set<String> = []
+    private var recordedCalendarEventKey: String?
+    private var recordedPromptBundleIDs: Set<String> = []
+    private var dismissedPromptsByKey: [String: DismissedPromptState] = [:]
     private var recentlyCompletedCalendarEventIDs: [String: Date] = [:]
     private var isMicrophoneActive = false
     private(set) var isCameraActive = false
@@ -370,6 +405,7 @@ final class MeetingContextDetector {
         pendingImmediateLifecycleTask?.cancel()
         pendingImmediateLifecycleTask = nil
         setCurrentMeeting(nil)
+        onStopped?()
         stopLifecycleTracking()
         isMicrophoneActive = false
         isCameraActive = false
@@ -416,18 +452,20 @@ final class MeetingContextDetector {
         }
     }
 
-    func evaluateFrontmostApplication() async {
+    @discardableResult
+    func evaluateFrontmostApplication() async -> Bool {
         guard let app = NSWorkspace.shared.frontmostApplication else {
             if !shouldPreserveActiveMicFallbackCurrentMeeting {
                 setCurrentMeeting(nil)
             }
-            return
+            return false
         }
-        await evaluate(app)
+        return await evaluate(app)
     }
 
     func reevaluateDetection() async {
-        await evaluateFrontmostApplication()
+        let handledByFrontmost = await evaluateFrontmostApplication()
+        guard !handledByFrontmost else { return }
         guard Self.shouldScanForActiveMeeting(
             isMicrophoneDetectionReady: isMicrophoneDetectionReady,
             isCameraActive: isCameraActive,
@@ -632,22 +670,49 @@ final class MeetingContextDetector {
     }
 
     func recordPromptDismissal(for meeting: DetectedMeeting, now: Date = Date()) {
-        dismissedPromptState = DismissedPromptState(
-            suppressionKey: meeting.promptSuppressionKey,
-            suppressedUntil: Self.dismissedPromptDeadline(for: meeting, now: now),
-            survivesDetectionDrop: meeting.hasStablePromptIdentity
-        )
+        let deadline = Self.dismissedPromptDeadline(for: meeting, now: now)
+        let calendarEventKey = meeting.calendarIdentityKey
+        for key in meeting.stableIdentityKeys {
+            dismissedPromptsByKey[key] = DismissedPromptState(
+                calendarEventKey: calendarEventKey,
+                bundleID: meeting.isCalendarOnly ? nil : meeting.normalizedBundleID,
+                suppressedUntil: deadline,
+                survivesDetectionDrop: true,
+                wasMicOnlyFallback: meeting.isMicOnlyFallback
+            )
+        }
+        if let bundleKey = meeting.bundleSuppressionKey {
+            dismissedPromptsByKey[bundleKey] = DismissedPromptState(
+                calendarEventKey: calendarEventKey,
+                bundleID: meeting.normalizedBundleID,
+                suppressedUntil: deadline,
+                survivesDetectionDrop: false,
+                wasMicOnlyFallback: meeting.isMicOnlyFallback
+            )
+        }
     }
 
     func markMeetingRecorded(for meeting: DetectedMeeting?) {
-        recordedPromptSignature = meeting?.promptSignature
+        guard let meeting else {
+            recordedPromptKeys.removeAll()
+            recordedCalendarEventKey = nil
+            recordedPromptBundleIDs.removeAll()
+            return
+        }
+        var keys: Set<String> = [meeting.promptSignature, meeting.promptSuppressionKey]
+        keys.formUnion(meeting.stableIdentityKeys)
+        recordedPromptKeys = keys
+        recordedCalendarEventKey = meeting.calendarIdentityKey
+        recordedPromptBundleIDs = meeting.isCalendarOnly ? [] : [meeting.normalizedBundleID]
     }
 
     func clearPromptCooldown() {
-        lastPromptSignature = nil
+        recentPromptedByKey.removeAll()
+        recentPromptedByBundleID.removeAll()
         lastPrimedSignature = nil
-        lastPromptedAt = nil
-        recordedPromptSignature = nil
+        recordedPromptKeys.removeAll()
+        recordedCalendarEventKey = nil
+        recordedPromptBundleIDs.removeAll()
     }
 
     private func handleBrowserURLEvent(_ app: NSRunningApplication) {
@@ -694,22 +759,31 @@ final class MeetingContextDetector {
         } ?? false
     }
 
-    func evaluate(_ app: NSRunningApplication) async {
+    @discardableResult
+    func evaluate(_ app: NSRunningApplication) async -> Bool {
         log.info("evaluate bundle=\(app.bundleIdentifier ?? "nil", privacy: .public)")
         if let ownBundleID = Bundle.main.bundleIdentifier,
            app.bundleIdentifier == ownBundleID {
-            return
+            return false
         }
-
-        let hadCurrentMeetingBeforeEvaluate = currentMeeting != nil
 
         let context = await contextExtractor.extract(
             from: app,
             captureRichContext: true,
             allowBrowserAutomationFallback: false
         )
+        return await evaluateExtractedContext(context, appBundleID: app.bundleIdentifier)
+    }
+
+    @discardableResult
+    func evaluateExtractedContext(
+        _ context: ContextExtractor.Context,
+        appBundleID: String? = nil
+    ) async -> Bool {
+        let hadCurrentMeetingBeforeEvaluate = currentMeeting != nil
         let browserHost = Self.sanitizedLogHost(for: context.browserURL)
         log.info("extracted browserHost=\(browserHost, privacy: .public)")
+        let detectedInFrontContext: DetectedMeeting?
         if let detectedMeeting = Self.detectMeeting(from: context) {
             log.info("detectMeeting=yes bundle=\(detectedMeeting.app.bundleID, privacy: .public) eligible=\(detectedMeeting.autoStartEligible)")
             let matchedHint = Self.bestCalendarHint(
@@ -722,13 +796,9 @@ final class MeetingContextDetector {
             if settingsManager.meetingRecordingEnabled {
                 if enrichedMeeting.isPreJoinLobby {
                     await deliverPrimedIfNeeded(for: enrichedMeeting)
-                    if settingsManager.meetingJoinPromptEnabled,
-                       !settingsManager.meetingAutoStartEnabled,
-                       Self.shouldPromptImmediately(enrichedMeeting) {
-                        await deliverPromptIfNeeded(for: enrichedMeeting)
-                    }
                 } else if settingsManager.meetingAutoStartEnabled,
                           Self.shouldAutoStart(enrichedMeeting),
+                          !shouldSuppressDismissedPrompt(for: enrichedMeeting),
                           isMicrophoneDetectionReady
                               || isCameraActive
                               || Self.isBundleIDHoldingMicrophone(
@@ -736,19 +806,19 @@ final class MeetingContextDetector {
                                   activeMicProcessBundleIDs: activeMicProcessBundleIDs
                               ) {
                     await onMeetingJoined?(enrichedMeeting)
+                    return true
                 } else if settingsManager.meetingJoinPromptEnabled,
                           !settingsManager.meetingAutoStartEnabled,
+                          !isMarkedForAutoRecord(eventID: enrichedMeeting.calendarHint?.id),
                           Self.shouldPromptImmediately(enrichedMeeting) {
                     await deliverPromptIfNeeded(for: enrichedMeeting)
+                    return true
                 }
             }
+            detectedInFrontContext = enrichedMeeting
         } else {
             log.info("detectMeeting=no")
-            // Keep an active mic-only background call intact while its app still holds the mic
-            // so switching to an unrelated app does not erase a "Not now" dismissal.
-            if !shouldPreserveActiveMicFallbackCurrentMeeting {
-                setCurrentMeeting(nil)
-            }
+            detectedInFrontContext = nil
         }
 
         log.info("gating micReady=\(self.isMicrophoneDetectionReady) camera=\(self.isCameraActive) calendarHints=\(self.settingsManager.meetingUseCalendarHints) promptEnabled=\(self.settingsManager.meetingJoinPromptEnabled)")
@@ -757,15 +827,22 @@ final class MeetingContextDetector {
             isCameraActive: isCameraActive,
             isCalendarHintsEnabled: settingsManager.meetingUseCalendarHints
         ) else {
+            if detectedInFrontContext == nil && !shouldPreserveActiveMicFallbackCurrentMeeting {
+                setCurrentMeeting(nil)
+            }
             if hadCurrentMeetingBeforeEvaluate && currentMeeting == nil {
                 await onDetectedMeetingCleared?()
             }
-            return
+            return false
         }
-        await scanRunningApplicationsForActiveMeeting(preferredBundleID: app.bundleIdentifier)
+        let foundInScan = await scanRunningApplicationsForActiveMeeting(preferredBundleID: appBundleID ?? context.bundleId)
+        if detectedInFrontContext == nil && !foundInScan && !shouldPreserveActiveMicFallbackCurrentMeeting {
+            setCurrentMeeting(nil)
+        }
         if hadCurrentMeetingBeforeEvaluate && currentMeeting == nil {
             await onDetectedMeetingCleared?()
         }
+        return detectedInFrontContext != nil || foundInScan
     }
 
     /// Camera activation is a high-confidence meeting signal — no debounce, immediate scan.
@@ -813,6 +890,10 @@ final class MeetingContextDetector {
         let newCallApps = Self.canonicalCallAppBundleIDs(from: bundleIDs)
         activeMicProcessBundleIDs = bundleIDs
         observedLifecycleAudioCanonicalBundleIDs.formUnion(newCallApps)
+        let releasedCallApps = previousCallApps.subtracting(newCallApps)
+        if !releasedCallApps.isEmpty {
+            clearFallbackPromptState(forReleasedBundleIDs: releasedCallApps)
+        }
 
         let isTrackedHoldingMicNow = lifecycleTrackingState.map {
             Self.isBundleIDHoldingMicrophone($0.meeting.app.bundleID, activeMicProcessBundleIDs: bundleIDs)
@@ -881,6 +962,29 @@ final class MeetingContextDetector {
         }
     }
 
+    private func clearFallbackPromptState(forReleasedBundleIDs releasedBundleIDs: Set<String>) {
+        let normalizedReleased = Set(releasedBundleIDs.map { $0.lowercased() })
+        guard !normalizedReleased.isEmpty else { return }
+
+        for bundleID in normalizedReleased {
+            recentPromptedByBundleID.removeValue(forKey: bundleID)
+            let appPrefix = "\(bundleID)|app"
+            let appNamedPrefix = "\(appPrefix)|"
+            recentPromptedByKey = recentPromptedByKey.filter { key, _ in
+                key != appPrefix && !key.hasPrefix(appNamedPrefix)
+            }
+        }
+
+        dismissedPromptsByKey = dismissedPromptsByKey.filter { _, state in
+            if !state.survivesDetectionDrop,
+               let stateBundleID = state.bundleID,
+               normalizedReleased.contains(stateBundleID) {
+                return false
+            }
+            return true
+        }
+    }
+
     private func clearMicOnlyCurrentMeetingIfNeeded() async {
         guard let currentMeeting, currentMeeting.isMicOnlyFallback else {
             return
@@ -916,11 +1020,13 @@ final class MeetingContextDetector {
         await scanRunningApplicationsForActiveMeeting()
     }
 
-    private func scanRunningApplicationsForActiveMeeting(preferredBundleID: String? = nil) async {
-        guard settingsManager.meetingRecordingEnabled else { return }
+    @discardableResult
+    private func scanRunningApplicationsForActiveMeeting(preferredBundleID: String? = nil) async -> Bool {
+        guard settingsManager.meetingRecordingEnabled else { return false }
         let perEventAutoRecord = isMarkedForAutoRecord(preferredBundleID: preferredBundleID)
-        guard settingsManager.meetingJoinPromptEnabled || settingsManager.meetingAutoStartEnabled || perEventAutoRecord else { return }
+        guard settingsManager.meetingJoinPromptEnabled || settingsManager.meetingAutoStartEnabled || perEventAutoRecord else { return false }
         let calendarHints = await activeCalendarHints()
+        guard isMicrophoneDetectionReady || isCameraActive || !calendarHints.isEmpty else { return false }
         let completedEventIDs = activeCompletedCalendarEventIDs()
         let contextDetected = await detectMeetingAcrossRunningApplications(
             preferredBundleID: preferredBundleID,
@@ -940,26 +1046,28 @@ final class MeetingContextDetector {
             ?? micFallbackMeeting
             ?? Self.calendarOnlyMeeting(from: calendarHints)
         else {
-            return
+            return false
         }
 
         let hasRuntimeMeetingSignal = isMicrophoneDetectionReady || isCameraActive
         let calendarPrimed = Self.isCalendarAutomationPrimed(detectedMeeting) || detectedMeeting.isCalendarOnly
-        guard hasRuntimeMeetingSignal || calendarPrimed else { return }
+        guard hasRuntimeMeetingSignal || calendarPrimed else { return false }
 
         setCurrentMeeting(detectedMeeting)
 
         if detectedMeeting.isPreJoinLobby {
             await deliverPrimedIfNeeded(for: detectedMeeting)
-            if settingsManager.meetingJoinPromptEnabled && !settingsManager.meetingAutoStartEnabled {
+            if settingsManager.meetingJoinPromptEnabled
+                && !settingsManager.meetingAutoStartEnabled
+                && !isMarkedForAutoRecord(eventID: detectedMeeting.calendarHint?.id) {
                 await deliverPromptIfNeeded(for: detectedMeeting)
             }
-            return
+            return true
         }
 
         let matchedEventAutoRecord = isMarkedForAutoRecord(eventID: detectedMeeting.calendarHint?.id)
 
-        if matchedEventAutoRecord {
+        if matchedEventAutoRecord, !shouldSuppressDismissedPrompt(for: detectedMeeting) {
             if Self.shouldStartMarkedAutoRecord(
                 detectedMeeting,
                 hasRuntimeMeetingSignal: hasRuntimeMeetingSignal
@@ -968,11 +1076,14 @@ final class MeetingContextDetector {
             } else if detectedMeeting.isMicOnlyFallback, settingsManager.meetingJoinPromptEnabled {
                 await deliverPromptIfNeeded(for: detectedMeeting)
             }
-        } else if settingsManager.meetingAutoStartEnabled && Self.shouldAutoStart(detectedMeeting) {
+        } else if settingsManager.meetingAutoStartEnabled,
+                  Self.shouldAutoStart(detectedMeeting),
+                  !shouldSuppressDismissedPrompt(for: detectedMeeting) {
             await onMeetingJoined?(detectedMeeting)
         } else if settingsManager.meetingJoinPromptEnabled {
             await deliverPromptIfNeeded(for: detectedMeeting)
         }
+        return true
     }
 
     private func deliverPrimedIfNeeded(for detectedMeeting: DetectedMeeting) async {
@@ -1173,23 +1284,72 @@ final class MeetingContextDetector {
         )
     }
 
-    private func deliverPromptIfNeeded(for detectedMeeting: DetectedMeeting) async {
-        let now = Date()
+    func deliverPromptIfNeeded(for detectedMeeting: DetectedMeeting, now: Date = Date()) async {
         if shouldSuppressDismissedPrompt(for: detectedMeeting, now: now) {
+            associateBundleWithMatchedDismissalIfNeeded(for: detectedMeeting)
             return
         }
-        guard Self.shouldPrompt(
-            signature: detectedMeeting.promptSignature,
-            lastSignature: lastPromptSignature,
-            lastPromptedAt: lastPromptedAt,
-            now: now
-        ) else {
+        pruneExpiredPromptCooldowns(now: now)
+
+        if let matchedCooldown = Self.matchedIdentityEntry(
+            for: detectedMeeting,
+            in: recentPromptedByKey,
+            calendarEventKey: \.calendarEventKey
+        ) {
+            if !detectedMeeting.isCalendarOnly, detectedMeeting.hasStablePromptIdentity {
+                recentPromptedByBundleID[detectedMeeting.normalizedBundleID] = BundlePromptCooldownState(
+                    promptedAt: matchedCooldown.promptedAt,
+                    calendarEventKey: detectedMeeting.calendarIdentityKey ?? matchedCooldown.calendarEventKey,
+                    wasMicFallback: detectedMeeting.isMicOnlyFallback
+                )
+            }
             return
         }
 
-        lastPromptSignature = detectedMeeting.promptSignature
-        lastPromptedAt = now
+        let calendarEventKey = detectedMeeting.calendarIdentityKey
+        if !detectedMeeting.isCalendarOnly {
+            let bundleID = detectedMeeting.normalizedBundleID
+            if let recentBundle = recentPromptedByBundleID[bundleID],
+               !Self.conflictsWithDistinctCalendarEvent(
+                   meetingCalendarKey: calendarEventKey,
+                   storedCalendarKey: recentBundle.calendarEventKey
+               ) {
+                if detectedMeeting.isMicOnlyFallback {
+                    return
+                }
+                if recentBundle.wasMicFallback,
+                   Self.isBundleIDHoldingMicrophone(
+                       detectedMeeting.app.bundleID,
+                       activeMicProcessBundleIDs: activeMicProcessBundleIDs
+                   ) {
+                    return
+                }
+            }
+            recentPromptedByBundleID[bundleID] = BundlePromptCooldownState(
+                promptedAt: now,
+                calendarEventKey: calendarEventKey,
+                wasMicFallback: detectedMeeting.isMicOnlyFallback
+            )
+        }
+
+        let keys = Set(
+            [detectedMeeting.promptSignature, detectedMeeting.promptSuppressionKey]
+                + detectedMeeting.stableIdentityKeys
+        )
+        let cooldownState = PromptCooldownState(promptedAt: now, calendarEventKey: calendarEventKey)
+        for key in keys {
+            recentPromptedByKey[key] = cooldownState
+        }
         await onMeetingDetected?(detectedMeeting)
+    }
+
+    private func pruneExpiredPromptCooldowns(now: Date) {
+        recentPromptedByKey = recentPromptedByKey.filter {
+            now.timeIntervalSince($0.value.promptedAt) < Self.repromptCooldown
+        }
+        recentPromptedByBundleID = recentPromptedByBundleID.filter {
+            now.timeIntervalSince($0.value.promptedAt) < Self.repromptCooldown
+        }
     }
 
     private func ensureLifecyclePolling() {
@@ -1391,51 +1551,159 @@ final class MeetingContextDetector {
     private func setCurrentMeeting(_ meeting: DetectedMeeting?) {
         currentMeeting = meeting
         if meeting == nil {
-            if dismissedPromptState?.survivesDetectionDrop != true {
-                dismissedPromptState = nil
+            dismissedPromptsByKey = dismissedPromptsByKey.filter { _, state in
+                if state.survivesDetectionDrop {
+                    return true
+                }
+                guard let bundleID = state.bundleID else { return false }
+                return Self.isBundleIDHoldingMicrophone(
+                    bundleID,
+                    activeMicProcessBundleIDs: activeMicProcessBundleIDs
+                )
             }
-            if let recorded = recordedPromptSignature, recorded == lastPromptSignature {
-                lastPromptSignature = nil
-                lastPromptedAt = nil
-                recordedPromptSignature = nil
+            if !recordedPromptKeys.isEmpty {
+                for key in recordedPromptKeys {
+                    if let state = recentPromptedByKey[key],
+                       !Self.conflictsWithDistinctCalendarEvent(
+                           meetingCalendarKey: recordedCalendarEventKey,
+                           storedCalendarKey: state.calendarEventKey
+                       ) {
+                        recentPromptedByKey.removeValue(forKey: key)
+                    }
+                }
+                recordedPromptKeys.removeAll()
             }
+            if !recordedPromptBundleIDs.isEmpty {
+                for bundleID in recordedPromptBundleIDs {
+                    if let state = recentPromptedByBundleID[bundleID],
+                       !Self.conflictsWithDistinctCalendarEvent(
+                           meetingCalendarKey: recordedCalendarEventKey,
+                           storedCalendarKey: state.calendarEventKey
+                       ) {
+                        recentPromptedByBundleID.removeValue(forKey: bundleID)
+                    }
+                }
+                recordedPromptBundleIDs.removeAll()
+            }
+            recordedCalendarEventKey = nil
         }
     }
 
-    private func shouldSuppressDismissedPrompt(for meeting: DetectedMeeting, now: Date) -> Bool {
-        guard let dismissedPromptState else { return false }
-        guard Self.shouldSuppressDismissedPrompt(
-            suppressionKey: meeting.promptSuppressionKey,
-            dismissedPromptKey: dismissedPromptState.suppressionKey,
-            dismissedUntil: dismissedPromptState.suppressedUntil,
-            now: now
-        ) else {
-            self.dismissedPromptState = nil
+    func shouldSuppressDismissedPrompt(for meeting: DetectedMeeting, now: Date = Date()) -> Bool {
+        dismissedPromptsByKey = dismissedPromptsByKey.filter { _, state in
+            now < state.suppressedUntil
+        }
+        if Self.matchesIdentity(
+            for: meeting,
+            in: dismissedPromptsByKey,
+            calendarEventKey: \.calendarEventKey
+        ) {
+            return true
+        }
+        if let bundleKey = meeting.bundleSuppressionKey,
+           let bundleState = dismissedPromptsByKey[bundleKey],
+           !Self.conflictsWithDistinctCalendarEvent(
+               meetingCalendarKey: meeting.calendarIdentityKey,
+               storedCalendarKey: bundleState.calendarEventKey
+           ) {
+            if meeting.isMicOnlyFallback
+                || !meeting.hasStablePromptIdentity
+                || (bundleState.wasMicOnlyFallback
+                    && Self.isBundleIDHoldingMicrophone(
+                        meeting.app.bundleID,
+                        activeMicProcessBundleIDs: activeMicProcessBundleIDs
+                    )) {
+                return true
+            }
+        }
+        return false
+    }
+
+    nonisolated static func calendarIdentityKey(eventID: String?, startDate: Date?) -> String? {
+        guard let id = eventID?.trimmedNilIfEmpty?.lowercased() else {
+            return nil
+        }
+        if let startDate {
+            let ts = startDate.timeIntervalSince1970
+            if ts >= 0 && ts <= 4_102_444_800 {
+                return "calendar|\(id)#\(Int64(ts))"
+            }
+        }
+        return "calendar|\(id)"
+    }
+
+    nonisolated static func calendarBaseKey(from calendarKey: String) -> String {
+        calendarKey.split(separator: "#", maxSplits: 1).first.map(String.init) ?? calendarKey
+    }
+
+    nonisolated static func conflictsWithDistinctCalendarEvent(
+        meetingCalendarKey: String?,
+        storedCalendarKey: String?
+    ) -> Bool {
+        guard let meetingCalendarKey, let storedCalendarKey else { return false }
+        if meetingCalendarKey == storedCalendarKey {
             return false
         }
-        return true
+        if meetingCalendarKey.contains("#") && storedCalendarKey.contains("#") {
+            return true
+        }
+        return calendarBaseKey(from: meetingCalendarKey) != calendarBaseKey(from: storedCalendarKey)
     }
 
-    static func shouldPrompt(
-        signature: String,
-        lastSignature: String?,
-        lastPromptedAt: Date?,
-        now: Date = Date()
-    ) -> Bool {
-        guard let lastSignature, let lastPromptedAt else { return true }
-        guard lastSignature == signature else { return true }
-        return now.timeIntervalSince(lastPromptedAt) >= repromptCooldown
+    private func associateBundleWithMatchedDismissalIfNeeded(for meeting: DetectedMeeting) {
+        guard !meeting.isCalendarOnly,
+              meeting.hasStablePromptIdentity,
+              let bundleKey = meeting.bundleSuppressionKey,
+              let matched = Self.matchedIdentityEntry(
+                  for: meeting,
+                  in: dismissedPromptsByKey,
+                  calendarEventKey: \.calendarEventKey
+              ) else {
+            return
+        }
+        dismissedPromptsByKey[bundleKey] = DismissedPromptState(
+            calendarEventKey: meeting.calendarIdentityKey ?? matched.calendarEventKey,
+            bundleID: meeting.normalizedBundleID,
+            suppressedUntil: matched.suppressedUntil,
+            survivesDetectionDrop: false,
+            wasMicOnlyFallback: meeting.isMicOnlyFallback
+        )
     }
 
-    static func shouldSuppressDismissedPrompt(
-        suppressionKey: String,
-        dismissedPromptKey: String?,
-        dismissedUntil: Date?,
-        now: Date = Date()
+    private static func matchesIdentity<Entry>(
+        for meeting: DetectedMeeting,
+        in table: [String: Entry],
+        calendarEventKey: (Entry) -> String?
     ) -> Bool {
-        guard let dismissedPromptKey, let dismissedUntil else { return false }
-        guard dismissedPromptKey == suppressionKey else { return false }
-        return now < dismissedUntil
+        matchedIdentityEntry(for: meeting, in: table, calendarEventKey: calendarEventKey) != nil
+    }
+
+    private static func matchedIdentityEntry<Entry>(
+        for meeting: DetectedMeeting,
+        in table: [String: Entry],
+        calendarEventKey: (Entry) -> String?
+    ) -> Entry? {
+        if let calKey = meeting.calendarIdentityKey {
+            if let entry = table[calKey] {
+                return entry
+            }
+            if calKey.contains("#"), let baseEntry = table[calendarBaseKey(from: calKey)] {
+                return baseEntry
+            }
+            if let urlKey = meeting.urlIdentityKey,
+               let urlEntry = table[urlKey],
+               !conflictsWithDistinctCalendarEvent(
+                   meetingCalendarKey: calKey,
+                   storedCalendarKey: calendarEventKey(urlEntry)
+               ) {
+                return urlEntry
+            }
+            return nil
+        }
+        if let urlKey = meeting.urlIdentityKey {
+            return table[urlKey]
+        }
+        return table[meeting.promptSignature] ?? table[meeting.promptSuppressionKey]
     }
 
     static func shouldScanForActiveMeeting(

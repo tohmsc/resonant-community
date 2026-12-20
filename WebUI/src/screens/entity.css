@@ -36,6 +36,11 @@
   }
 }
 @media (prefers-reduced-motion: reduce) { .ent-sub :is(.ent-acts, .md-sep) { transition: none; } }
+/* Project line: always one line. Only the filing link gives way, with an ellipsis. */
+.proj-meta { flex-wrap: nowrap; white-space: nowrap; }
+.proj-meta > * { flex: none; }
+.proj-meta > .md-link { display: block; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ent-sub.proj-meta > .md-link.ent-acts { margin-left: 0; }
 .ent-co-chip { display: inline-flex; align-items: center; gap: 5px; }
 
 /* No rule under the stats: the space around them does the grouping, and the
@@ -95,18 +100,23 @@
 .ent-next { display: flex; align-items: center; gap: var(--s-3); margin-top: var(--s-5); padding: var(--s-2) var(--s-3); border-radius: 10px; background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line); }
 .ent-next-tag { font: 600 10px/1 var(--mono); letter-spacing: .05em; color: var(--ink-2); padding: 3px 6px; border-radius: 4px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line-2); }
 .ent-next-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; font-size: 13px; }
-.ent-next-time { font: 12px var(--mono); color: var(--ink-3); }
+.ent-next-time { flex: none; font: 12px var(--sans); font-variant-numeric: tabular-nums; color: var(--ink-3); }
 
-/* Timeline toolbar */
+/* Timeline toolbar. .no-h drops the heading (the page header already counts the
+   meetings); its left edge stays empty until a filter is on. */
 .ent-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: var(--s-3); margin-top: var(--s-8); padding-bottom: var(--s-2); box-shadow: inset 0 -1px 0 var(--line); }
+.ent-bar.no-h { margin-top: var(--s-5); column-gap: 0; }
+.ent-bar.no-h .ent-tools { margin-left: auto; }
 .ent-bar .md-h { margin: 0; }
+.ent-filtered:has(button) { margin-right: var(--s-3); }
+.ent-filtered { display: inline-flex; align-items: center; gap: var(--s-2); font-size: 12.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ent-tools { display: inline-flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; }
 .ent-tools .md-search input { transition: width .15s ease-out; }
 .ent-tools .md-search input:focus { width: 200px; }
 .ent-tools .btn { max-width: 180px; }
 .ent-filter-l { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @container feed (max-width: 520px) {
-  .ent-sec, .ent-bar { margin-top: var(--s-6); }
+  .ent-sec, .ent-bar:not(.no-h) { margin-top: var(--s-6); }
   .ent-bar { flex-wrap: wrap; row-gap: var(--s-2); }
   .ent-bar .md-h { flex: none; }
   .ent-tools { flex: 1 1 auto; min-width: 0; flex-wrap: wrap; justify-content: flex-end; }
@@ -115,10 +125,26 @@
   .ent-tools .btn { flex: 0 1 auto; min-width: 0; max-width: min(180px, 100%); }
 }
 
-/* Timeline rows (.row.mrow extends .row from styles.css) */
-.row.mrow .row-hit { min-height: calc(var(--row-h) + var(--s-2)); align-items: center; }
-.row.mrow .sub { color: var(--ink-2); }
-.row.mrow .sub.muted { color: var(--ink-3); }
+/* Timeline rows (.row.mrow extends .row from styles.css): date · title and gist ·
+   company and duration. Every row here is a meeting, so there is no icon column. */
+/* Dates need more room than Home's 24h clock: "30. Sept." is 50px. */
+.row.mrow { --row-time: 52px; --row-text: calc(var(--row-pad) + var(--row-time) + var(--s-3)); }
+.row.mrow .row-hit { grid-template-columns: var(--row-time) minmax(0, 1fr) auto; }
+.row.mrow .ttl { line-height: 20px; }
+.row.mrow .sub { font-size: 12.5px; line-height: 18px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* Two lines: the date and the right side sit on the title's line, not between the two. */
+.row.mrow.has-sub .row-hit { align-items: start; padding-block: var(--s-2); }
+.row.mrow.has-sub .t { line-height: 20px; }
+.row.mrow.has-sub .row-right { height: 20px; }
+.mrow-co { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; line-height: 16px; color: var(--ink-3); }
+.mrow-date-m { display: none; font: 12px var(--sans); font-variant-numeric: tabular-nums; color: var(--ink-3); white-space: nowrap; }
+@container feed (max-width: 520px) { .mrow-co { max-width: 96px; } }
+@container feed (max-width: 400px) {
+  .row.mrow { --row-text: var(--row-pad); }
+  .row.mrow .row-hit { grid-template-columns: minmax(0, 1fr) auto; }
+  .row.mrow .mrow-co { display: none; }
+  .mrow-date-m { display: inline; }
+}
 
 /* Popovers (LinkPersonPopover, CompanyPickerPopover, AddDomainPopover) */
 .menu.pop-link { width: 320px; max-width: calc(100vw - 16px); padding: var(--s-2); }
@@ -151,7 +177,11 @@
 
 .ent-folder-mark { background: var(--bg-2); color: var(--ink-2); }
 .ent-folder-mark .ico { width: 18px; height: 18px; }
-.ent-head-w .proj-companies { margin-top: var(--s-2); }
+button.ent-folder-mark { all: unset; box-sizing: border-box; display: inline-grid; place-items: center; width: var(--s-10); height: var(--s-10); border-radius: 10px; background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line-2); color: var(--ink-2); cursor: default; transition: background .15s, box-shadow .15s, scale .15s ease-out; }
+button.ent-folder-mark:hover, button.ent-folder-mark[data-popup-open] { background: var(--bg-3); color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink-3); }
+button.ent-folder-mark:active { scale: .96; }
+button.ent-folder-mark:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { button.ent-folder-mark { transition: none; } }
 
 .co-chip {
   display: inline-flex; align-items: center; gap: 5px;

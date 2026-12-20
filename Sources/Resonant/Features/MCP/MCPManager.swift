@@ -129,7 +129,34 @@ final class MCPManager {
             "~/.claude/local", "~/.opencode/bin", "~/.amp/bin", "~/.factory/bin",
         ]
 
+        private static let installedCacheLock = NSLock()
+        private static var installedCache: [String: (value: Bool, cachedAt: Date)] = [:]
+        private static let installedCacheTTL: TimeInterval = 60
+
+        static func invalidateInstalledClientsCache() {
+            installedCacheLock.lock()
+            installedCache.removeAll()
+            installedCacheLock.unlock()
+        }
+
         var isInstalled: Bool {
+            let now = Date()
+            Self.installedCacheLock.lock()
+            if let entry = Self.installedCache[id],
+               now.timeIntervalSince(entry.cachedAt) < Self.installedCacheTTL {
+                Self.installedCacheLock.unlock()
+                return entry.value
+            }
+            Self.installedCacheLock.unlock()
+
+            let computed = computeIsInstalled()
+            Self.installedCacheLock.lock()
+            Self.installedCache[id] = (computed, Date())
+            Self.installedCacheLock.unlock()
+            return computed
+        }
+
+        private func computeIsInstalled() -> Bool {
             let fm = FileManager.default
             for bundleId in bundleIds where Self.appInstalled(bundleId: bundleId) { return true }
             if detectPaths.contains(where: { fm.fileExists(atPath: Self.expand($0).path) }) { return true }

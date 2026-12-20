@@ -20,6 +20,7 @@ enum AppEnvironment: String, CaseIterable {
     static let productionConvexCloudURL = URL(string: "https://localhost.invalid")!
     static let developmentAuthBaseURL = URL(string: "http://localhost:3000")!
     static let productionAuthBaseURL = URL(string: "https://www.onresonant.com")!
+    static let unconfiguredAuthBaseURL = URL(string: "https://localhost.invalid")!
 
     static var current: AppEnvironment {
         resolve(
@@ -71,15 +72,32 @@ enum AppEnvironment: String, CaseIterable {
         )
     }
 
+    func configuredAuthBaseURL(
+        processEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) -> URL? {
+        if let rawProcessValue = processEnvironment[ProcessEnvironmentKey.authBaseURL],
+           let parsed = Self.parseURL(rawProcessValue) {
+            return parsed
+        }
+        if let rawInfoValue = infoDictionary?[InfoDictionaryKey.authBaseURL] as? String,
+           let parsed = Self.parseURL(rawInfoValue) {
+            return parsed
+        }
+        if Self.isCommunityDistribution(infoDictionary: infoDictionary) {
+            return nil
+        }
+        return defaultAuthBaseURL
+    }
+
     func authBaseURL(
         processEnvironment: [String: String] = ProcessInfo.processInfo.environment,
         infoDictionary: [String: Any]? = Bundle.main.infoDictionary
     ) -> URL {
-        resolveURL(
-            processEnvironmentValue: processEnvironment[ProcessEnvironmentKey.authBaseURL],
-            infoDictionaryValue: infoDictionary?[InfoDictionaryKey.authBaseURL] as? String,
-            defaultURL: defaultAuthBaseURL
-        )
+        configuredAuthBaseURL(
+            processEnvironment: processEnvironment,
+            infoDictionary: infoDictionary
+        ) ?? Self.unconfiguredAuthBaseURL
     }
 
     static func isCommunityDistribution(

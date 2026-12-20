@@ -31,6 +31,9 @@ struct WebCompanionModeStateMachine: Sendable, Equatable {
             case closeToDock
             /// "close" with nothing being captured: hide the companion.
             case closeAndHide
+            /// A stale mode request (such as "detect" while recording) was
+            /// rejected; replay the authoritative native mode without mutating state.
+            case replayCurrentMode
         }
 
         let kind: Kind
@@ -44,7 +47,7 @@ struct WebCompanionModeStateMachine: Sendable, Equatable {
         /// (`false`); tab resizes and closes say nothing (`nil`).
         let userExpandedChoiceDelta: Bool?
 
-        var isClose: Bool { kind != .changeMode }
+        var isClose: Bool { kind == .closeToDock || kind == .closeAndHide }
     }
 
     enum Layout {
@@ -94,6 +97,15 @@ struct WebCompanionModeStateMachine: Sendable, Equatable {
             return Transition(kind: .closeToDock, previousMode: previous, mode: .dock, shouldAnimate: !previous.isTab, userExpandedChoiceDelta: nil)
         }
         let next: Mode = (raw == "dock-open") ? .dock : (Mode(rawValue: raw) ?? .dock)
+        if activeRecording && next == .detect {
+            return Transition(
+                kind: .replayCurrentMode,
+                previousMode: previous,
+                mode: previous,
+                shouldAnimate: false,
+                userExpandedChoiceDelta: nil
+            )
+        }
         let tabResize = previous.isTab && next.isTab
         let delta: Bool?
         if tabResize {

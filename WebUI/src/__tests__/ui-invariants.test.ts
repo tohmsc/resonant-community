@@ -26,7 +26,7 @@ describe("WebUI design & tooltip invariants", () => {
       expect(key).not.toMatch(/^(sparkle|star)/i);
     }
 
-    const bannedGlyphs = /[✨★✦⭐🌟✩✪✫✬✭✮✯✰✴✵✶✷✸✹✧]/;
+    const bannedGlyphs = /[✨★✦⭐🌟✩✪✫✬✭✮✯✰✴✵✶✷✸✹✧]/u;
     for (const file of walkSourceFiles(webUISrc, [".ts", ".tsx", ".css"])) {
       const src = readFileSync(file, "utf8");
       expect(src, `${file} contains a banned sparkle/star glyph`).not.toMatch(bannedGlyphs);

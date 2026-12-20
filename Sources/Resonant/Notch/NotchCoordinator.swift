@@ -17,7 +17,15 @@ enum NotchTab: Equatable {
 @Observable
 final class NotchLiveMeterModel {
     var audioLevel: Float = 0
-    var recordingElapsed: TimeInterval = 0
+    var recordingElapsed: TimeInterval = 0 {
+        didSet {
+            let whole = Int(recordingElapsed)
+            if whole != recordingElapsedSeconds {
+                recordingElapsedSeconds = whole
+            }
+        }
+    }
+    var recordingElapsedSeconds: Int = 0
 }
 
 struct RecordingMicrophoneInfo: Equatable, Sendable {
@@ -206,8 +214,12 @@ final class NotchCoordinator {
             }
         }
     }
-    var recordingHint: String?
-    var runawayWarningHint: String?
+    /// Warnings in the text slot. A loud room is not one (`noiseWarning`),
+    /// and its notice makes way for any that is.
+    var recordingHint: String? { didSet { if recordingHint != nil { noiseWarning.settle() } } }
+    var runawayWarningHint: String? { didSet { if runawayWarningHint != nil { noiseWarning.settle() } } }
+    let noiseWarning = RecordingNoiseWarning()
+    var hasRecognizedRecordingSpeech = false
     /// Word count of the text highlighted when dictation started, when selection
     /// transform is active. Cleared when recording ends.
     var recordingSelectionWordCount: Int?
@@ -243,10 +255,23 @@ final class NotchCoordinator {
         capabilities: IndicatorVisualizationCapabilities,
         modelTransfer: IndicatorModelTransferState?
     ) {
-        dictationAtBottom = capabilities.hidesTopNotchDictation
-        dictationUsesMicroIndicator = capabilities.hidesTopNotchDictation && !capabilities.ownsModelReadyBanner
-        dictationMicroIndicatorShowsIssues = capabilities.hidesTopNotchIssues
-        activeModelTransfer = capabilities.hidesTopNotchDictation ? nil : modelTransfer
+        let nextDictationAtBottom = capabilities.hidesTopNotchDictation
+        let nextMicroIndicator = capabilities.hidesTopNotchDictation && !capabilities.ownsModelReadyBanner
+        let nextMicroIssues = capabilities.hidesTopNotchIssues
+        let nextTransfer = capabilities.hidesTopNotchDictation ? nil : modelTransfer
+
+        if dictationAtBottom != nextDictationAtBottom {
+            dictationAtBottom = nextDictationAtBottom
+        }
+        if dictationUsesMicroIndicator != nextMicroIndicator {
+            dictationUsesMicroIndicator = nextMicroIndicator
+        }
+        if dictationMicroIndicatorShowsIssues != nextMicroIssues {
+            dictationMicroIndicatorShowsIssues = nextMicroIssues
+        }
+        if activeModelTransfer != nextTransfer {
+            activeModelTransfer = nextTransfer
+        }
     }
 
     /// The states the bottom pill takes over from the notch: dictation, memos,
@@ -262,7 +287,9 @@ final class NotchCoordinator {
     }
     /// Best-effort streaming transcript shown while recording (see
     /// DictationLivePreviewController). Cleared whenever recording ends.
-    var recordingLiveText: String?
+    var recordingLiveText: String? {
+        didSet { if hasRecordingWords { noiseWarning.clear() } } // words: you were heard
+    }
     var targetBundleId: String?
     var targetWindowTitle: String?
     var targetBrowserURL: String?
@@ -325,7 +352,7 @@ final class NotchCoordinator {
     func presentLearningPrompt(
         _ prompt: WordLearningPrompt,
         on surface: LearningPromptSurface,
-        countdown: WordLearningCountdown
+        countdown: WordLearningCountdown?
     ) {
         endLearningWhisperAbsorption()
         activeLearningPrompt = prompt
@@ -499,6 +526,7 @@ final class NotchCoordinator {
         modelStatusAutoDismissTask?.cancel()
         modelStatusAutoDismissTask = nil
         activeModelStatus = status
+        if status != nil { noiseWarning.settle() }
         guard let status, let timeout else { return }
         let statusID = status.id
         modelStatusAutoDismissTask = Task { @MainActor [weak self] in
@@ -1056,6 +1084,12 @@ final class NotchCoordinator {
 
     private func onStateChanged(old: NotchOverlayState, new: NotchOverlayState) {
         let oldMicName = recordingMicInfo?.name
+        switch new {
+        case .recording, .command(.listening): break
+        default:
+            noiseWarning.clear()
+            hasRecognizedRecordingSpeech = false
+        }
 
         if Self.isAudioSessionState(new) {
             if !Self.isAudioSessionState(old) {

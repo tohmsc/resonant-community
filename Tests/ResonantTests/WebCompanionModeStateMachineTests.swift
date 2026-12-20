@@ -118,6 +118,40 @@ final class WebCompanionModeStateMachineTests: XCTestCase {
         XCTAssertEqual(machine.mode, .detect)
     }
 
+    func testDetectWhileRecordingIsRejectedAndReplaysAuthoritativeMode() {
+        for start in [Mode.dock, .panel] {
+            var machine = shown(start)
+            let transition = machine.applyClientMode("detect", activeRecording: true)
+            XCTAssertEqual(
+                transition,
+                .init(
+                    kind: .replayCurrentMode,
+                    previousMode: start,
+                    mode: start,
+                    shouldAnimate: false,
+                    userExpandedChoiceDelta: nil
+                )
+            )
+            XCTAssertFalse(transition.isClose)
+            XCTAssertEqual(machine.phase, .visible)
+            XCTAssertEqual(machine.mode, start)
+        }
+
+        var idle = shown(.dock)
+        let allowed = idle.applyClientMode("detect", activeRecording: false)
+        XCTAssertEqual(
+            allowed,
+            .init(
+                kind: .changeMode,
+                previousMode: .dock,
+                mode: .detect,
+                shouldAnimate: true,
+                userExpandedChoiceDelta: nil
+            )
+        )
+        XCTAssertEqual(idle.mode, .detect)
+    }
+
     // MARK: Geometry
 
     func testDockFramesSitOnTheRightEdgeAtTheSavedHeight() {

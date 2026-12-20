@@ -14,6 +14,7 @@ final class IndicatorVisualizationRouter {
     private var observationGeneration: UInt64 = 0
     private var isStarted = false
     private let spaceObserver = IndicatorSpaceTransitionObserver()
+    private var activationPolicyFollowUpTask: Task<Void, Never>?
     private var lastPinnedDisplayId: Int?
     private var hasObservedPinnedDisplayId = false
 
@@ -92,9 +93,12 @@ final class IndicatorVisualizationRouter {
         lastPinnedDisplayId = nil
         hasObservedPinnedDisplayId = false
         spaceObserver.stop()
+        activationPolicyFollowUpTask?.cancel()
+        activationPolicyFollowUpTask = nil
         for style in DictationIndicatorStyle.allCases {
             adapters[style]?.teardown()
         }
+        MicSwitcherPopoverController.shared.dismissNotice()
     }
 
     func isStyleVisible(_ style: DictationIndicatorStyle) -> Bool {
@@ -147,6 +151,9 @@ final class IndicatorVisualizationRouter {
             adapters[style]?.render(snapshot: snapshot, isActiveForSelection: false)
         }
         adapters[activeStyle]?.render(snapshot: snapshot, isActiveForSelection: true)
+        if MicSwitcherPopoverController.shared.hasNoiseNotice {
+            appState.syncNoiseNoticeSurface(indicatorAnchor: activeIndicatorAnchor())
+        }
 
         let currentPinned = appState.settingsManager.pinnedDisplayId
         if hasObservedPinnedDisplayId && lastPinnedDisplayId != currentPinned {
@@ -170,12 +177,46 @@ final class IndicatorVisualizationRouter {
     }
 
     func repositionActiveVisualization() {
+        lastPinnedDisplayId = appState.settingsManager.pinnedDisplayId
+        hasObservedPinnedDisplayId = true
         let activeStyle = appState.settingsManager.dictationIndicatorStyle
         adapters[activeStyle]?.repositionForDisplayChange()
-        if activeStyle != .notch {
+        repositionCompanionSurfacesForDisplayChange()
+    }
+
+    func handleDragRepinnedDisplayChange() {
+        lastPinnedDisplayId = appState.settingsManager.pinnedDisplayId
+        hasObservedPinnedDisplayId = true
+        repositionCompanionSurfacesForDisplayChange()
+    }
+
+    func repositionCompanionSurfacesForDisplayChange() {
+        if appState.settingsManager.dictationIndicatorStyle != .notch {
             adapters[.notch]?.repositionForDisplayChange()
         }
         appState.meetingScratchpadWindowController.repositionForDisplayChange()
+    }
+
+    func handleActivationPolicyChange() {
+        let activeStyle = appState.settingsManager.dictationIndicatorStyle
+        adapters[activeStyle]?.handleActivationPolicyChange()
+        if activeStyle != .notch {
+            adapters[.notch]?.handleActivationPolicyChange()
+        }
+        activationPolicyFollowUpTask?.cancel()
+        activationPolicyFollowUpTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(150))
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled, self.isStarted else { return }
+            let styleNow = self.appState.settingsManager.dictationIndicatorStyle
+            self.adapters[styleNow]?.handleActivationPolicyChange()
+            if styleNow != .notch {
+                self.adapters[.notch]?.handleActivationPolicyChange()
+            }
+        }
     }
 
     @discardableResult
@@ -240,6 +281,10 @@ final class IndicatorVisualizationRouter {
             _ = appState.modelRegistry.active?.id
             _ = appState.modelRegistry.active?.displayName
             _ = appState.modelRegistry.activePreparationSource
+            _ = appState.modelRegistry.stagedDownloadModelID
+            _ = appState.modelRegistry.stagedDownloadProgress
+            _ = appState.modelRegistry.stagedDownloadPhase
+            _ = appState.modelRegistry.stagedDownloadIsLoading
             _ = appState.meetingBackendDownloader.activeKind
             _ = appState.meetingBackendDownloader.progress
 
@@ -248,10 +293,8 @@ final class IndicatorVisualizationRouter {
             _ = coordinator.observedMicroCalloutTextTuple
             _ = coordinator.recordingMicInfo
             _ = coordinator.isAudioInputSilent
-            _ = coordinator.activeLearningPrompt
-            _ = coordinator.learningPromptSurface
+            coordinator.trackLearningWhisperState()
             _ = coordinator.learningPromptCountdown
-            _ = coordinator.isLearningPromptHovered
             _ = coordinator.activePasteRecovery
             _ = coordinator.activeModelStatus
             _ = coordinator.isMeetingRecording
@@ -259,6 +302,7 @@ final class IndicatorVisualizationRouter {
             _ = appState.meetingCompanionState.phase
             _ = appState.meetingCompanionState.errorMessage
             _ = appState.meetingCompanionState.audioHealthMessage
+            _ = appState.meetingFloatingNotesController.isVisible
             if let meetingRecorder = appState.meetingRecorderManager {
                 _ = meetingRecorder.isRecording
                 _ = meetingRecorder.isStartingSession

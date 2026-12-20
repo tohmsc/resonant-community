@@ -26,6 +26,59 @@ use crate::models::catalog::{
 /// matching `ModelRegistry.ensureDiskSpace` in Swift.
 pub const MIN_FREE_DISK_HEADROOM_BYTES: u64 = 300_000_000;
 
+const DOWNLOAD_LOCK_FILE_NAME: &str = ".resonant-download.lock";
+const DOWNLOAD_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Exclusive process/cross-task lock over the models directory matching Mac `ModelDownloadLock`
+/// (`.resonant-download.lock`, 200 ms cancel-aware retry polling, graceful unlocked fallback).
+pub struct ModelDownloadLock {
+    _file: std::fs::File,
+}
+
+impl ModelDownloadLock {
+    pub async fn acquire(
+        models_root: &Path,
+        cancel: &DownloadCancelToken,
+    ) -> std::result::Result<Option<Self>, DownloadError> {
+        if cancel.is_cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
+        if let Err(err) = std::fs::create_dir_all(models_root) {
+            warn!(error = %err, dir = %models_root.display(), "Model cache directory unavailable; proceeding unlocked");
+            return Ok(None);
+        }
+        let lock_path = models_root.join(DOWNLOAD_LOCK_FILE_NAME);
+        let file = match std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            Ok(f) => f,
+            Err(err) => {
+                warn!(error = %err, path = %lock_path.display(), "Model cache lock file unavailable; proceeding unlocked");
+                return Ok(None);
+            }
+        };
+
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(Self { _file: file })),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if cancel.is_cancelled() {
+                        return Err(DownloadError::Cancelled);
+                    }
+                    tokio::time::sleep(DOWNLOAD_LOCK_POLL_INTERVAL).await;
+                }
+                Err(std::fs::TryLockError::Error(err)) => {
+                    warn!(error = %err, path = %lock_path.display(), "Model cache lock unavailable; proceeding unlocked");
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
 /// Cooperative cancellation handle for in-flight model downloads.
 #[derive(Debug, Clone, Default)]
 pub struct DownloadCancelToken {
@@ -215,6 +268,7 @@ impl ModelDownloader {
     ) -> std::result::Result<PathBuf, DownloadError> {
         let spec = dictation_model_spec(model_id)
             .ok_or_else(|| DownloadError::UnknownModel(model_id.to_string()))?;
+        let _lock = ModelDownloadLock::acquire(&self.models_root, &cancel).await?;
         let target_dir = model_dir_for(&self.models_root, model_id);
         self.download_files(&target_dir, &spec.files, cancel, on_progress)
             .await?;
@@ -230,6 +284,7 @@ impl ModelDownloader {
     ) -> std::result::Result<PathBuf, DownloadError> {
         let spec = speaker_model_spec(speaker_id)
             .ok_or_else(|| DownloadError::UnknownModel(speaker_id.to_string()))?;
+        let _lock = ModelDownloadLock::acquire(&self.models_root, &cancel).await?;
         // Store under `speakers/recording` so `room`, `recording`, and `offline` share the
         // downloaded Sortformer v3 ONNX weights without duplicating 190 MB on disk.
         let target_dir = self.models_root.join("speakers").join("recording");
@@ -644,5 +699,35 @@ mod tests {
         std::fs::write(model_dir.join("vocab.txt"), b"hello").unwrap();
         downloader.delete_dictation_model("parakeet-tdt-0.6b-v3").unwrap();
         assert!(!model_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn download_lock_blocks_peer_until_dropped_and_honors_cancel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cancel_a = DownloadCancelToken::new();
+        let lock_a = ModelDownloadLock::acquire(tmp.path(), &cancel_a)
+            .await
+            .unwrap()
+            .expect("first lock acquired");
+
+        // Contention respects cancellation immediately on next poll.
+        let cancel_b = DownloadCancelToken::new();
+        let cancel_b_trigger = cancel_b.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            cancel_b_trigger.cancel();
+        });
+        let err = ModelDownloadLock::acquire(tmp.path(), &cancel_b)
+            .await
+            .err()
+            .expect("cancelled waiter returns Cancelled");
+        assert!(matches!(err, DownloadError::Cancelled));
+
+        drop(lock_a);
+        let cancel_c = DownloadCancelToken::new();
+        let lock_c = ModelDownloadLock::acquire(tmp.path(), &cancel_c)
+            .await
+            .unwrap();
+        assert!(lock_c.is_some());
     }
 }

@@ -555,7 +555,7 @@ final class DeliveryPersonalizationRouterTests: XCTestCase {
             of: "await dataStore.setup()"
         ))
         let memoryStoreSetup = try XCTUnwrap(source.range(
-            of: "personalizationMemoryStore.setup(store: dataStore)"
+            of: "personalizationMemoryStore.setupAsync(store: dataStore)"
         ))
         let outcomeCoordinatorSetup = try XCTUnwrap(source.range(
             of: "await personalizationOutcomeSetupCoordinator.setupOrRetry()"

@@ -243,4 +243,53 @@ describe("mock bridge clamps orb options like the app", () => {
       bottomPillLayout: "minimal",
     });
   });
+
+  it("exposes Pin position in BottomPillOptions and unified paste-chime copy in General settings on Windows", async () => {
+    const { GeneralSettings } = await import("../screens/settings/General");
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const host = document.createElement("div");
+    document.body.append(host);
+    document.documentElement.classList.add("platform-win");
+    const root: Root = createRoot(host);
+    const settle = async () => {
+      for (let i = 0; i < 4; i++) {
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 0));
+        });
+      }
+    };
+    try {
+      act(() => {
+        root.render(
+          createElement(GeneralSettings, {
+            onOpenImport: () => {},
+            onNavigate: () => {},
+          }),
+        );
+      });
+      await settle();
+      expect(host.textContent).toContain("A quiet chime when recording starts, stops, and pastes.");
+      expect(host.textContent).toContain("Volume for start, stop, and paste chimes.");
+
+      act(() => {
+        root.render(
+          createElement(BottomPillOptions, {
+            layout: "glass",
+            glassCircle: true,
+            hideWhenIdle: false,
+            positionPinned: false,
+            isAtHome: true,
+            onChange: () => {},
+            onCircleChange: () => {},
+          }),
+        );
+      });
+      await settle();
+      expect(host.querySelector('[aria-label="Pin position"]')).not.toBeNull();
+    } finally {
+      document.documentElement.classList.remove("platform-win");
+      act(() => root.unmount());
+      host.remove();
+    }
+  });
 });

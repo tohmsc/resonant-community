@@ -10,7 +10,7 @@ enum DeliveryReadiness {
     ) async -> Bool {
         let start = ContinuousClock.now
         let deadline = start.advanced(by: timeout)
-        for fraction in [0.0, 0.25, 0.5, 1.0] {
+        for fraction in [0.0, 0.08, 0.25, 1.0] {
             if fraction > 0 {
                 // A slow accessibility read can itself consume the budget.
                 // Do not replay overdue checks back-to-back in that case.

@@ -1,14 +1,14 @@
 import AppKit
 import SwiftUI
 
-/// A memory whisper as the liquid drop draws it: the row (`MemoryWhisper`)
-/// plus where it is in its short life. The drop hugs whatever is on the row,
-/// so every change here is also a change of width.
+/// A memory whisper as the liquid drop draws it: what it says (`MemoryWhisper`)
+/// plus where it is in its short life. Its layout and size are in
+/// `GlassPillWhisperLayout.swift`.
 struct GlassPillWhisper: Equatable {
     var whisper: MemoryWhisper
     /// The muted spoken form has resolved into the written one.
     var isMorphed = true
-    /// The pointer is on the row: reversible whispers show Undo.
+    /// The pointer is on the drop: its quiet buttons fill in.
     var isHovered = false
 
     init(_ whisper: MemoryWhisper, isMorphed: Bool = true, isHovered: Bool = false) {
@@ -30,9 +30,9 @@ struct GlassPillWhisper: Equatable {
     static let buttonGap: CGFloat = 5
     /// 34 + 21, on the 8 step: a single short word.
     static let minWidth: CGFloat = 56
-    static let maxWidth: CGFloat = GlassPillMenuContent.wordsMaxWidth
-    /// How much of the row either side of the arrow may take.
-    static let maxLeadWidth: CGFloat = 89
+    /// 42 characters of an edit on one line. As wide as a drop can be and stay
+    /// in the Glass Circle's panel when the circle sits at a screen's edge.
+    static let maxWidth: CGFloat = 304
     static let maxTextWidth: CGFloat = 144
 
     static let textFont = GlassPillMenuContent.wordsFont
@@ -51,44 +51,6 @@ struct GlassPillWhisper: Equatable {
 
     static func buttonWidth(_ label: String) -> CGFloat {
         ceil((label as NSString).size(withAttributes: [.font: buttonFont]).width) + 2 * GlassPillMetrics.gap
-    }
-
-    /// The row's contents at their natural width, before stepping.
-    var naturalWidth: CGFloat {
-        if let status = whisper.status {
-            return Self.textWidth(status, max: Self.maxTextWidth) + 2 * Self.inset
-        }
-        var width = Self.inset
-        if let lead = whisper.lead {
-            width += Self.textWidth(lead, max: Self.maxLeadWidth)
-            if !showsLeadOnly {
-                width += 2 * Self.arrowGap + Self.arrowWidth
-                width += Self.textWidth(whisper.text, max: Self.maxTextWidth)
-            }
-        } else {
-            if whisper.symbol != nil {
-                width += Self.symbolWidth + Self.symbolGap
-            }
-            width += Self.textWidth(whisper.text, max: Self.maxTextWidth)
-        }
-        let buttons = actions
-        if buttons.isEmpty {
-            width += Self.inset
-        } else {
-            width += Self.buttonLeadGap
-            width += buttons.map { Self.buttonWidth($0.label) }.reduce(0, +)
-            width += CGFloat(buttons.count - 1) * Self.buttonGap
-            width += Self.buttonTrailingInset
-        }
-        return width
-    }
-
-    /// One row, as tall as the pill, hugging its contents in steps of 8
-    /// (about 56 for a spoken word, 96 once it resolves, 144 with Undo).
-    var size: CGSize {
-        let step = GlassPillMetrics.gap
-        let stepped = ((naturalWidth + 1) / step).rounded(.up) * step
-        return CGSize(width: min(Self.maxWidth, max(Self.minWidth, stepped)), height: Self.height)
     }
 }
 
@@ -112,91 +74,6 @@ extension AnyTransition {
             active: GlassPillWhisperResolve(blur: GlassPillWordsStream.edgeBlur, opacity: 0),
             identity: GlassPillWhisperResolve(blur: 0, opacity: 1)
         )
-    }
-}
-
-/// The inside of a memory whisper's drop: `spoken → written`, or one short
-/// message, with its actions inline. One line, monochrome, no badge, no
-/// countdown, no close button.
-struct GlassPillWhisperRow: View {
-    let whisper: GlassPillWhisper
-    var onAction: (MemoryWhisper.Action) -> Void = { _ in }
-
-    @Environment(\.glassPillPalette) private var palette
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    /// The morph and the reveal of Undo ride the drop's own resize
-    /// (`GlassPillMotion.slideAcross`, 0.19 s).
-    static let resolveAnimation = Animation.easeOut(duration: 0.19)
-    static let calmAnimation = Animation.easeOut(duration: 0.12)
-
-    private var resolve: AnyTransition {
-        reduceMotion ? .opacity : .glassPillWhisperResolve
-    }
-
-    var body: some View {
-        let row = whisper.whisper
-        let buttons = whisper.actions
-        let size = whisper.size
-        HStack(spacing: 0) {
-            if let status = row.status {
-                Text(status)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(palette.detail)
-                    .lineLimit(1)
-                    .transition(resolve)
-            } else {
-                if let lead = row.lead {
-                    Text(lead)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(palette.detail)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .frame(maxWidth: GlassPillWhisper.maxLeadWidth)
-                    if !whisper.showsLeadOnly {
-                        Image(systemName: "arrow.right")
-                            .font(.system(size: 8.5, weight: .bold))
-                            .foregroundStyle(palette.hint)
-                            .frame(width: GlassPillWhisper.arrowWidth)
-                            .padding(.horizontal, GlassPillWhisper.arrowGap)
-                            .transition(resolve)
-                            .accessibilityHidden(true)
-                        message(row.text)
-                            .transition(resolve)
-                    }
-                } else {
-                    if let symbol = row.symbol {
-                        Image(systemName: symbol)
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(palette.symbol)
-                            .frame(width: GlassPillWhisper.symbolWidth)
-                            .padding(.trailing, GlassPillWhisper.symbolGap)
-                            .accessibilityHidden(true)
-                    }
-                    message(row.text)
-                }
-                ForEach(Array(buttons.enumerated()), id: \.element) { index, action in
-                    GlassPillFixButton(label: action.label) { onAction(action) }
-                        .padding(.leading, index == 0 ? GlassPillWhisper.buttonLeadGap : GlassPillWhisper.buttonGap)
-                        .transition(resolve)
-                }
-            }
-        }
-        .padding(.leading, GlassPillWhisper.inset)
-        .padding(.trailing, buttons.isEmpty ? GlassPillWhisper.inset : GlassPillWhisper.buttonTrailingInset)
-        .frame(width: size.width, height: size.height)
-        .animation(reduceMotion ? Self.calmAnimation : Self.resolveAnimation, value: whisper)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(row.plainText)
-    }
-
-    private func message(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(palette.primary)
-            .lineLimit(1)
-            .truncationMode(.tail)
-            .frame(maxWidth: GlassPillWhisper.maxTextWidth)
     }
 }
 

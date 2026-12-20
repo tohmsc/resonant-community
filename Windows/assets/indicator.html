@@ -120,7 +120,7 @@
     bottom: 18px; left: 50%;
     transform: translate(-50%, 8px) scale(.98);
     display: flex; flex-direction: column; align-items: center;
-    max-width: calc(100vw - 16px);
+    max-width: calc(100vw - 32px);
   }
   #pill[data-menu-below="true"] {
     top: 18px; bottom: auto;
@@ -131,7 +131,7 @@
     border-radius: var(--r-ovl);
     padding: 8px 12px;
     min-width: 260px;
-    max-width: min(680px, calc(100vw - 16px));
+    max-width: min(680px, calc(100vw - 32px));
     display: flex; flex-direction: column; gap: 6px;
     cursor: grab;
     transition: border-color .15s var(--ease), background .15s var(--ease);
@@ -169,7 +169,8 @@
     min-width: 0;
     background: rgba(24, 22, 20, .82);
     border: 1px solid rgba(255, 255, 255, .17);
-    box-shadow: 0 12px 30px rgba(0, 0, 0, .44), inset 0 1px 0 rgba(255, 255, 255, .14);
+    /* Reaches 15px down, inside the 18px under the pill: the window cuts anything past it. */
+    box-shadow: var(--shadow), inset 0 1px 0 rgba(255, 255, 255, .14);
     gap: 5px;
   }
   #pill[data-layout="glass"].state-processing #pill-spin,
@@ -238,6 +239,8 @@
   #pill[data-layout="minimal"] .mode-tag,
   #pill[data-layout="minimal"] .text,
   #pill[data-layout="minimal"] .body .x { display: none; }
+  /* A problem takes two rows: a full capsule's curve would cut into the ends of both. */
+  #pill:is([data-layout="compact"], [data-layout="minimal"]).state-error .body { border-radius: var(--r-ovl); padding: 8px 12px; }
   #pill[data-layout="minimal"].state-error .pill-meta,
   #pill[data-layout="minimal"].state-error .text { display: flex; }
 
@@ -327,32 +330,56 @@
   .mic-opt:hover, .model-opt:hover { background: rgba(255,255,255,.09); color: var(--ink); }
   .mic-opt.active, .model-opt.active { background: rgba(255,255,255,.14); color: var(--ink); font-weight: 600; }
   .mic-opt-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .model-opt-tag { font-size: 10.5px; color: var(--ink-3); flex: none; }
+  /* Status/size tag sits in its own column: rows without a check reserve the check's
+     width (11px glyph + 8px gap) so "↓ 420 MB" lines up across every row. */
+  .model-opt:not(.active) { padding-right: 27px; }
+  .model-opt > span:last-child:not(.mic-opt-name):not(.model-opt-tag) { flex: none; width: 11px; display: grid; place-items: center; color: var(--ink); }
+  .model-opt-tag {
+    flex: 0 1 auto; max-width: 55%; min-width: 0;
+    font-size: 10.5px; font-weight: 500; line-height: 14px; color: var(--ink-3);
+    font-variant-numeric: tabular-nums; letter-spacing: .01em;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .model-opt:hover .model-opt-tag, .model-opt.active .model-opt-tag { color: var(--ink-2); }
 
   /* ── Glass Circle Beta Indicator (#218) ────────────────────────────── */
   #circle {
-    top: 10px; left: 50%;
+    /* The orb's center in the window. Near a screen edge the widened status window can't stay
+       centered on the orb, so the host sends how far the orb sits from the window's middle. */
+    --orb-x: calc(50vw + var(--orb-offset, 0px));
+    top: 16px; left: var(--orb-x);
     transform: translate(-50%, 0) scale(.94);
     display: flex; flex-direction: column; align-items: center; gap: 8px;
-    max-width: calc(100vw - 12px);
+    /* max-content: left: 50% would otherwise halve the width the status chip can use. */
+    width: max-content; max-width: calc(100vw - 24px);
+    max-height: calc(100vh - 28px);
   }
   #circle[data-menu-below="false"] {
-    top: auto; bottom: 10px;
+    top: auto; bottom: 16px;
     flex-direction: column-reverse;
   }
   #circle.on { transform: translate(-50%, 0) scale(1); }
+  /* Everything around the orb centers on it, then slides only as far as needed to stay 12px
+     inside the window. Percentages are the element's own width. */
+  #circle > :not(.circle-orb) {
+    translate: clamp(12px - var(--orb-x) + 50%, 0px, 100vw - 12px - var(--orb-x) - 50%);
+  }
+  /* An open menu takes the height that's left and scrolls; nothing else gives way. */
+  #circle > * { flex: none; }
+  #circle > .circle-pop { flex: 0 1 auto; min-height: 0; }
   .circle-orb {
     position: relative;
     width: 60px; height: 60px; border-radius: 50%;
     display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
     background: rgba(24, 22, 20, .84);
     border: 1px solid rgba(255, 255, 255, .20);
-    box-shadow: 0 10px 28px rgba(0, 0, 0, .44), inset 0 1px 0 rgba(255, 255, 255, .16);
+    box-shadow: 0 4px 12px -2px rgba(0, 0, 0, .42), 0 0 2px rgba(0, 0, 0, .24), inset 0 1px 0 rgba(255, 255, 255, .16);
     -webkit-backdrop-filter: blur(24px) saturate(1.2);
     backdrop-filter: blur(24px) saturate(1.2);
     cursor: grab;
     transition: transform .15s var(--ease), border-color .15s var(--ease), width .16s var(--ease), height .16s var(--ease);
   }
+  .circle-orb.pinned { cursor: pointer; }
   .circle-orb.dragging { cursor: grabbing; }
   #circle.state-recording .circle-orb,
   #circle.state-listening .circle-orb,
@@ -516,19 +543,32 @@
   .model-status-chip {
     margin-bottom: 8px;
     max-width: min(420px, calc(100vw - 24px));
-    padding: 4px 8px 4px 10px;
+    min-height: 26px;
+    /* The ring is optically lighter than text, so the leading side gets less padding. */
+    padding: 3px 11px 3px 8px;
     border-radius: 999px;
     display: flex; align-items: center; gap: 7px;
     background: var(--glass-hi); border: 1px solid var(--edge-strong); box-shadow: var(--shadow);
-    font-size: 11.5px; color: var(--ink-2);
+    font-size: 11.5px; font-weight: 500; line-height: 16px; color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
   }
+  .model-status-chip .spinner { width: 12px; height: 12px; border-width: 1.5px; border-color: rgb(255 255 255 / .18); border-top-color: var(--ink); }
+  #pill-ms-text, #circle-ms-text { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* With the fallback action showing, the button nests concentrically in the chip's end. */
+  .model-status-chip:has(> .pill-btn:not([hidden])) { padding-right: 2px; }
+  .model-status-chip .pill-btn { height: 22px; border-radius: 999px; padding: 0 9px; margin-left: 2px; }
+  #circle .model-status-chip { margin: 0; max-width: calc(100vw - 24px); }
+  /* Status only: never swallow clicks. The pill's fallback button stays clickable and is
+     still picked up by flushRegions() through its own "button" match. */
+  #pill-model-status, #circle-model-status, #circle-model-status * { pointer-events: none; }
+  #pill-model-status .pill-btn { pointer-events: auto; }
 
   /* Persistent in-pill paste recovery (#221) */
   #pill.state-pasteRecovery .body {
     border-radius: var(--r-ovl);
     border-color: color-mix(in srgb, var(--warn) 48%, transparent);
-    min-width: min(360px, calc(100vw - 24px));
-    max-width: min(540px, calc(100vw - 20px));
+    min-width: min(360px, calc(100vw - 32px));
+    max-width: min(540px, calc(100vw - 32px));
     cursor: default;
   }
   .recovery-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -544,7 +584,7 @@
   #pill[data-layout="compact"].state-transfer .body,
   #pill[data-layout="minimal"].state-transfer .body,
   #pill[data-layout="glass"].state-transfer .body {
-    border-radius: 999px; padding: 6px 12px; min-width: 220px; max-width: min(360px, calc(100vw - 20px)); cursor: default;
+    border-radius: 999px; padding: 6px 12px; min-width: 220px; max-width: min(360px, calc(100vw - 32px)); cursor: default;
   }
   #pill-transfer .transfer-wrap { flex-direction: row; align-items: center; gap: 10px; }
   #pill-transfer .transfer-head { flex: 1; min-width: 0; }
@@ -567,7 +607,7 @@
   #callout:is(.mode-transfer, .mode-warning)[data-anchor="pip"] { bottom: 24px; top: auto; left: 50%; right: auto; transform: translateX(-50%); }
 
   /* ── Meeting indicators (Bottom-center bar + Right screen-edge tab) ── */
-  #mnotch { bottom: 10px; left: 50%; transform: translate(-50%, 8px); }
+  #mnotch { bottom: 10px; left: 50%; transform: translate(-50%, 8px); display: flex; flex-direction: column; align-items: center; gap: 6px; }
   #mnotch.on { transform: translate(-50%, 0); }
   #mnotch .bar {
     display: flex; align-items: center; gap: 9px; height: 36px; padding: 0 8px 0 14px;
@@ -577,6 +617,33 @@
   .m-time { font-variant-numeric: tabular-nums; font-weight: 600; letter-spacing: .01em; font-size: 12.5px; }
   .m-mic { color: var(--ink-2); display: grid; place-items: center; }
   .m-mic.muted { color: var(--warn); }
+  /* Companion warning pill: amber icon + tinted edge carry the hue, the text stays
+     monochrome ink so it reads crisply at 11.5px. Purely informational, so it and
+     everything inside it (incl. the svg, which "svg" in flushRegions would match) is
+     click-through. */
+  .m-warn {
+    display: flex; align-items: center; gap: 6px; height: 26px;
+    max-width: min(340px, calc(100vw - 24px));
+    padding: 0 11px 0 8px; border-radius: 999px;
+    background: var(--glass-hi);
+    border-color: color-mix(in srgb, var(--warn) 34%, var(--edge));
+    font-size: 11.5px; font-weight: 500; line-height: 16px; letter-spacing: .005em; color: var(--ink);
+    transition: opacity .16s var(--ease), transform .2s var(--ease);
+  }
+  @starting-style { .m-warn { opacity: 0; transform: translateY(3px); } }
+  .m-warn, .m-warn * { pointer-events: none; }
+  .m-warn-ico { display: grid; place-items: center; flex: none; width: 13px; height: 13px; color: var(--warn); }
+  .m-warn-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* Still recording: the dot keeps its live red core; an amber halo flags the warning
+     (a solid amber dot is the error/stopped look). */
+  .has-warning .dot {
+    background: var(--live);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn) 55%, transparent);
+  }
+  /* The waveform keeps moving in its own ink; only the tips pick up amber. */
+  .has-warning .wave i {
+    background: linear-gradient(to bottom, var(--warn) 0, color-mix(in srgb, var(--warn) 40%, currentColor) 24%, currentColor 40%, currentColor 60%, color-mix(in srgb, var(--warn) 40%, currentColor) 76%, var(--warn) 100%);
+  }
   .icon-btn { all: unset; width: 28px; height: 28px; border-radius: var(--r-ctl); display: grid; place-items: center; color: var(--ink-2); cursor: pointer; }
   .icon-btn:hover { background: rgba(255,255,255,.12); color: var(--ink); }
   .icon-btn.stop { color: var(--live); }
@@ -590,23 +657,32 @@
   #mnotch.paused .m-mic { display: none; }
   #mnotch.paused .m-pause-ico { display: grid; }
   #mnotch.paused:not(:hover):not(:focus-within) .icon-btn { display: none; }
+  #mnotch.has-warning .bar { border-color: color-mix(in srgb, var(--warn) 34%, var(--edge)); }
   .phase-starting .dot, .phase-processing .dot { animation: breathe 1s ease-in-out infinite; }
 
-  #medge { right: 0; top: 50%; transform: translate(8px, -50%); }
+  #medge { right: 0; top: 50%; transform: translate(8px, -50%); display: flex; align-items: center; gap: 6px; }
   #medge.on { transform: translate(0, -50%); }
   #medge .tab { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 12px 8px; border-radius: var(--r-ovl) 0 0 var(--r-ovl); border-right: 0; color: var(--ink); }
+  #medge.has-warning .tab { border-color: color-mix(in srgb, var(--warn) 34%, var(--edge)); border-right: 0; }
+  /* Beside the edge tab there is less room: keep the pill short and slide it in from the tab. */
+  #medge .m-warn { max-width: min(280px, calc(100vw - 64px)); }
+  @starting-style { #medge .m-warn { opacity: 0; transform: translateX(4px); } }
   #medge .m-time { writing-mode: vertical-rl; transform: rotate(180deg); font-size: 12px; }
+  #medge .wave.sm { height: 10px; gap: 1.5px; color: var(--ink-2); }
+  #medge.paused .wave.sm { display: none; }
   #medge .more { display: none; flex-direction: column; gap: 4px; }
   #medge:hover .more, #medge:focus-within .more { display: flex; }
 
   /* ── Memory Whisper (word learning) + Paste Hint Toast ─────────────── */
-  #learn, #hint { bottom: 14px; left: 50%; transform: translate(-50%, 8px); }
+  /* 16px of room on every side: a shadow past the window's edge is cut off square. */
+  #learn, #hint { bottom: 16px; left: 50%; width: max-content; transform: translate(-50%, 8px); }
   #learn.on, #hint.on { transform: translate(-50%, 0); }
-  /* One monochrome row: what was heard, what is written from now on.
-     Nothing to press on a passive learn until the pointer is over it. */
+  /* The same two lines the Glass Pill's drop has: the kind of thing learned and its
+     actions, then what changed. Long edits put before over after. */
   #learn .card {
-    height: 34px; max-width: min(390px, calc(100vw - 20px)); border-radius: 999px; padding: 0 13px;
-    display: flex; align-items: center; background: var(--glass-hi); position: relative; overflow: hidden;
+    max-width: min(390px, calc(100vw - 32px)); border-radius: var(--r-ovl); padding: 5px 13px 8px;
+    display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; align-items: center; row-gap: 3px;
+    background: var(--glass-hi); position: relative; overflow: hidden;
   }
   #learn .card.absorbing { animation: absorbPulse .22s var(--ease) forwards; }
   @keyframes absorbPulse {
@@ -614,23 +690,20 @@
     50% { transform: scale(.96); opacity: .9; }
     100% { transform: scale(.9); opacity: 0; }
   }
-  #learn .q, #learn .meta { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-  #learn .pair { display: flex; align-items: center; gap: 5px; font-size: 12.5px; font-weight: 600; min-width: 0; }
-  #learn .pair s { color: var(--ink-3); text-decoration: none; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  #learn .pair b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
-  #learn .pair .ask { color: var(--ink); margin-left: -5px; }
-  #learn .pair svg { flex: none; color: var(--ink-3); }
-  #learn .acts {
-    display: flex; flex: none; align-items: center; gap: 5px; margin: 0 -6.5px 0 8px;
-    transition: margin .19s var(--ease);
-  }
-  #learn .acts .btn { height: 21px; padding: 0 8px; border-radius: 999px; font-size: 11px; white-space: nowrap; }
-  #learn .acts .reveal {
-    max-width: 0; padding: 0; margin-left: -5px; opacity: 0; overflow: hidden;
-    transition: max-width .19s var(--ease), padding .19s var(--ease), margin .19s var(--ease), opacity .12s linear;
-  }
-  #learn .card:hover .reveal, #learn .card:focus-within .reveal { max-width: 96px; padding: 0 8px; margin-left: 0; opacity: 1; }
-  #learn .card.passive:not(:hover):not(:focus-within) .acts { margin: 0; }
+  #learn .ico { width: 13px; height: 13px; margin-right: 5px; display: grid; place-items: center; color: var(--ink-2); }
+  #learn .q { font-size: 11px; font-weight: 600; white-space: nowrap; color: var(--ink); }
+  #learn .meta { min-width: 0; margin-left: 4px; font-size: 11px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #learn .pair { grid-column: 1 / -1; position: relative; display: flex; align-items: center; gap: 5px; padding-left: 18px; font-size: 12.5px; line-height: 18px; font-weight: 600; min-width: 0; }
+  #learn .pair s { color: var(--ink-2); text-decoration: none; font-weight: 500; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #learn .pair b { min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+  #learn .pair svg { flex: none; color: var(--ink-2); }
+  #learn .pair.tall { display: grid; gap: 3px; }
+  #learn .pair.tall svg { position: absolute; left: 0; bottom: 3px; }
+  #learn .acts { display: flex; flex: none; align-items: center; gap: 5px; margin: 0 -8px 0 13px; }
+  #learn .acts .btn { height: 21px; padding: 0 8px; border-radius: var(--r-ctl); font-size: 11px; white-space: nowrap; }
+  /* Its room is always held, left of Keep: a card that grew under the pointer put Never where Skip was. */
+  #learn .acts .reveal { order: -1; opacity: 0; transition: opacity .12s linear; }
+  #learn .card:hover .reveal, #learn .card:focus-within .reveal { opacity: 1; }
   #learn .countdown-bar { display: none; }
   .btn { all: unset; height: 28px; padding: 0 12px; border-radius: var(--r-ctl); font-weight: 600; font-size: 12px; display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
   .btn.p { background: var(--ink); color: #111318; }
@@ -640,9 +713,11 @@
 
   #hint .toast {
     display: flex; align-items: center; gap: 12px; border-radius: var(--r-ovl); padding: 8px 8px 8px 16px;
-    max-width: min(500px, calc(100vw - 20px)); background: var(--glass-hi); position: relative; overflow: hidden;
+    max-width: min(484px, calc(100vw - 32px)); background: var(--glass-hi); position: relative; overflow: hidden;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, .34), 0 0 1px rgba(0, 0, 0, .24);
   }
-  #hint .hint-text { color: var(--ink); font-size: 12.5px; white-space: nowrap; }
+  #hint .hint-text { min-width: 0; color: var(--ink); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #hint .icon-btn { flex: none; }
   #hint-kbd { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; flex: none; }
   kbd {
     font: 600 11px/1 var(--font); padding: 3px 6px; border-radius: var(--r-ctl);
@@ -650,7 +725,7 @@
   }
 
   /* ── Completion notice (recording saved or stopped for the user) ────── */
-  #notice { bottom: 14px; left: 50%; width: max-content; max-width: min(460px, calc(100vw - 20px)); transform: translate(-50%, 8px); --tone: var(--warn); }
+  #notice { bottom: 16px; left: 50%; width: max-content; max-width: min(460px, calc(100vw - 32px)); transform: translate(-50%, 8px); --tone: var(--warn); }
   #notice.on { transform: translate(-50%, 0); }
   #notice.saved { --tone: var(--ok); }
   #notice .toast {
@@ -674,14 +749,24 @@
      One geometry, each size the one before it over the golden ratio:
      34 · 21 · 13 · 8 · 5, the disc 6.5 from the edge. Matches
      GlassDictationPill.swift; change both together. */
-  #gpill { inset: 0; --gp-ink: #fff; --gp-warn: #ffb23e; --gp-hazard: #ee6a3a; }
+  #gpill {
+    inset: 0; --gp-rgb: 255 255 255; --gp-ink: #fff; --gp-paper: #141312; --gp-mark: #fff; --gp-warn: #ffb23e; --gp-hazard: #ee6a3a;
+    --gp-fill: rgb(24 22 20 / .88); --gp-rim: url(#gp-rim-g); --gp-dim: .62;
+    --gp-well: rgb(0 0 0 / .34); --gp-well-edge: inset 0 1px 1.5px rgb(0 0 0 / .6), 0 .5px 0 rgb(255 255 255 / .2);
+  }
+  /* Clear glass by day: GlassPillPalette.clearLight, warm ink on light glass. */
+  #gpill.light {
+    --gp-rgb: 20 19 18; --gp-ink: #141312; --gp-paper: #fff; --gp-mark: #141312; --gp-warn: #d97a00; --gp-hazard: #d97a00;
+    --gp-fill: rgb(250 249 247 / .93); --gp-rim: rgb(20 19 18 / .16); --gp-dim: .66;
+    --gp-well: rgb(0 0 0 / .055); --gp-well-edge: inset 0 1px 1.5px rgb(0 0 0 / .16), 0 .5px 0 rgb(255 255 255 / .85);
+  }
   #gpill svg.gp-glass { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; filter: drop-shadow(0 3px 5px rgb(0 0 0 / .3)) drop-shadow(0 0 1px rgb(0 0 0 / .35)); }
-  #gpill .gp-fill { fill: rgb(24 22 20 / .88); }
-  #gpill .gp-rim { fill: none; stroke: url(#gp-rim-g); stroke-width: .75; }
+  #gpill .gp-fill { fill: var(--gp-fill); }
+  #gpill .gp-rim { fill: none; stroke: var(--gp-rim); stroke-width: .75; }
   #gp-row { position: absolute; height: 34px; overflow: hidden; border-radius: 17px; }
   #gp-in { display: flex; width: max-content; align-items: center; gap: 8px; height: 34px; padding: 0 6.5px; white-space: nowrap; }
   #gp-in > * { flex: none; }
-  .gp-well { position: relative; width: 21px; height: 21px; border-radius: 50%; display: grid; place-items: center; background: rgb(0 0 0 / .34); box-shadow: inset 0 1px 1.5px rgb(0 0 0 / .6), 0 .5px 0 rgb(255 255 255 / .2); }
+  .gp-well { position: relative; width: 21px; height: 21px; border-radius: 50%; display: grid; place-items: center; background: var(--gp-well); box-shadow: var(--gp-well-edge); }
   .gp-well > * { grid-area: 1 / 1; }
   .gp-well canvas { width: 21px; height: 21px; }
   .gp-mark { display: grid; place-items: center; width: 21px; height: 21px; }
@@ -689,53 +774,118 @@
   .gp-well.ring::after { content: ""; position: absolute; inset: .9px; border-radius: 50%; border: 1.5px solid transparent; border-top-color: var(--gp-accent, #fff); animation: spin .8s linear infinite; }
   #gp-wave { display: block; width: 73px; height: 21px; }
   #gpill.k-working #gp-wave { margin-right: -26px; -webkit-mask: linear-gradient(to right, #000 23px, transparent 41.5px); mask: linear-gradient(to right, #000 23px, transparent 41.5px); }
-  #gp-text { font: 500 12px/18px var(--font); color: rgb(255 255 255 / .92); max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
+  #gp-text { font: 500 12px/18px var(--font); color: rgb(var(--gp-rgb) / .92); max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
+  /* The 6.5 inset fits a disc. A row that ends in words keeps them 13 from the curve. */
+  #gp-in > :is(#gp-text, #gp-time):not([hidden]):not(:has(~ :not([hidden]))) { margin-right: 6.5px; }
   #gp-text.warn { color: var(--gp-warn); }
-  #gp-time { font: 500 11px/1 var(--font); font-variant-numeric: tabular-nums; color: rgb(255 255 255 / .6); }
+  #gp-time { font: 500 11px/1 var(--font); font-variant-numeric: tabular-nums; color: rgb(var(--gp-rgb) / .6); }
   #gp-slot { all: unset; width: 21px; height: 21px; display: grid; place-items: center; color: var(--gp-ink); }
   #gp-slot.warn { color: var(--gp-warn); opacity: 1 !important; }
   #gp-slot.hazard { color: var(--gp-hazard); opacity: 1 !important; }
   #gpill .tap { cursor: pointer; }
 
-  #gp-menu { position: absolute; box-sizing: border-box; transform-origin: 50% 100%; font: 500 12px/1 var(--font); color: rgb(255 255 255 / .92); }
+  #gp-menu { position: absolute; box-sizing: border-box; transform-origin: 50% 100%; font: 500 12px/1 var(--font); color: rgb(var(--gp-rgb) / .92); }
   .gp-list { box-sizing: border-box; height: 100%; padding: 5px; overflow-y: auto; scrollbar-width: none; }
   .gp-list::-webkit-scrollbar { display: none; }
-  .gp-opt { all: unset; box-sizing: border-box; width: 100%; height: 26px; padding: 0 14.5px; border-radius: 8px; display: flex; align-items: center; gap: 8px; color: rgb(255 255 255 / .8); cursor: pointer; }
-  .gp-opt:hover, .gp-opt:focus-visible { background: rgb(255 255 255 / .12); }
-  .gp-opt[aria-selected="true"] { color: rgb(255 255 255 / .96); }
-  .gp-opt:disabled { color: rgb(255 255 255 / .5); background: none; cursor: default; }
+  .gp-opt { all: unset; box-sizing: border-box; width: 100%; height: 26px; padding: 0 14.5px; border-radius: 8px; display: flex; align-items: center; gap: 8px; color: rgb(var(--gp-rgb) / .8); cursor: pointer; }
+  .gp-opt:hover, .gp-opt:focus-visible { background: rgb(var(--gp-rgb) / .12); }
+  .gp-opt[aria-selected="true"] { color: rgb(var(--gp-rgb) / .96); }
+  .gp-opt:disabled { color: rgb(var(--gp-rgb) / .5); background: none; cursor: default; }
   .gp-opt:disabled .i { opacity: .55; }
   .gp-opt .n { flex: 1; min-width: 0; line-height: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .gp-opt .d { flex: none; font-size: 11px; color: rgb(255 255 255 / .5); }
+  .gp-opt .d { flex: none; font-size: 11px; color: rgb(var(--gp-rgb) / .5); }
   .gp-opt .i, .gp-opt .c { flex: none; width: 21px; height: 21px; display: grid; place-items: center; }
-  .gp-opt .c { color: rgb(255 255 255 / .9); }
+  .gp-opt .c { color: rgb(var(--gp-rgb) / .9); }
   .gp-opt[aria-selected="false"] .c { display: none; }
   .gp-opt[aria-selected="false"] .i.mic { opacity: .7; }
   .gp-mics .gp-opt { flex-direction: row-reverse; }
   .gp-mics .n { text-align: right; }
-  .gp-note { height: 21px; padding: 0 14.5px; line-height: 21px; font-size: 11px; color: rgb(255 255 255 / .5); text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .gp-note { height: 21px; padding: 0 14.5px; line-height: 21px; font-size: 11px; color: rgb(var(--gp-rgb) / .5); text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .gp-words { position: relative; height: 34px; overflow: hidden; }
   .gp-words span { position: absolute; inset: 0; line-height: 34px; white-space: pre; display: flex; justify-content: center; }
   .gp-words b { font-weight: 500; }
-  .gp-words.hint { color: rgb(255 255 255 / .62); }
+  .gp-words.hint { color: rgb(var(--gp-rgb) / .62); }
   .gp-words .soft { display: none; }
   .gp-words.over span { justify-content: flex-end; padding-right: 21px; }
   .gp-words.over .crisp { -webkit-mask: linear-gradient(to right, transparent 8px, #000 34px, #000 calc(100% - 21px), transparent calc(100% - 5px)); mask: linear-gradient(to right, transparent 8px, #000 34px, #000 calc(100% - 21px), transparent calc(100% - 5px)); }
   .gp-words.over .soft { display: flex; filter: blur(2.5px); -webkit-mask: linear-gradient(to right, transparent, rgb(0 0 0 / .8) 8px, rgb(0 0 0 / .4) 22px, transparent 34px); mask: linear-gradient(to right, transparent, rgb(0 0 0 / .8) 8px, rgb(0 0 0 / .4) 22px, transparent 34px); }
-  .gp-issue { box-sizing: border-box; height: 100%; padding: 5px; display: grid; justify-items: center; align-content: start; text-align: center; }
-  .gp-issue .m { display: grid; align-items: center; min-height: 26px; padding: 0 14.5px; line-height: 15px; overflow-wrap: anywhere; }
-  .gp-issue .m span { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
-  .gp-issue .d { height: 18px; line-height: 14px; font-size: 11px; color: rgb(255 255 255 / .5); white-space: nowrap; max-width: 205px; overflow: hidden; text-overflow: ellipsis; }
-  .gp-issue .a { display: flex; align-items: center; justify-content: center; gap: 8px; height: 26px; }
-  .gp-fix { all: unset; box-sizing: border-box; height: 21px; padding: 0 8px; border-radius: 11px; font: 600 11px/1 var(--font); color: #fff; background: rgb(255 255 255 / .13); box-shadow: inset 0 0 0 .5px rgb(255 255 255 / .18); display: grid; place-items: center; cursor: pointer; }
-  .gp-fix.x { width: 21px; padding: 0; }
-  .gp-fix:hover { background: rgb(255 255 255 / .2); }
-  #gpill :is(.gp-opt, .gp-fix, #gp-slot):focus-visible { outline: 1.5px solid rgb(255 255 255 / .9); outline-offset: -1px; }
-  .gp-prog { display: flex; align-items: center; gap: 8px; height: 13px; font-size: 11px; font-variant-numeric: tabular-nums; color: rgb(255 255 255 / .6); }
-  .gp-track { position: relative; width: 89px; height: 5px; border-radius: 3px; background: rgb(255 255 255 / .14); overflow: hidden; }
-  .gp-track i { position: absolute; inset: 0 auto 0 0; min-width: 5px; border-radius: 3px; background: rgb(255 255 255 / .9); transition: width .2s linear; }
-  .gp-track.busy i { width: 32px; animation: gp-busy 1.25s linear infinite; }
-  @keyframes gp-busy { from { transform: translateX(-32px); } to { transform: translateX(89px); } }
+  /* A problem, a download or a model's status. Sizes come from dropLayout(), which
+     mirrors GlassPillIssue.LayoutMetrics in GlassPillStates.swift; change both together.
+     Plain figures, not the page's tabular ones: the canvas that measures has no tnum. */
+  .gp-issue { position: relative; height: 100%; text-align: left; font-feature-settings: normal; }
+  .gp-line { display: flex; align-items: flex-start; gap: 8px; padding: 0 12px; }
+  .gp-line > span:first-child { flex: 1; min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+  .gp-title { padding-top: 11px; line-height: 15px; }
+  .gp-title .m { font: 500 12px/15px var(--font); color: rgb(var(--gp-rgb) / .92); -webkit-line-clamp: var(--title-lines, 2); }
+  .gp-issue.dismissable .gp-title { padding-right: 36px; }
+  .gp-sub { margin-top: 3px; }
+  .gp-sub .d { font: 400 11px/14px var(--font); color: rgb(var(--gp-rgb) / .66); -webkit-line-clamp: var(--detail-lines, 2); }
+  /* "100%" wide from the start, so 9% becoming 42% moves nothing. */
+  .gp-pct { flex: none; width: 30px; font: 500 11px/14px var(--font); font-variant-numeric: tabular-nums; text-align: right; color: rgb(var(--gp-rgb) / .6); }
+  .gp-title .gp-pct { line-height: 15px; }
+  .gp-prog { margin: 8px 12px 0; width: calc(100% - 24px); height: 5px; }
+  .gp-track { position: relative; height: 5px; border-radius: 999px; background: rgb(var(--gp-rgb) / .14); overflow: hidden; }
+  .gp-track i { position: absolute; top: 0; bottom: 0; left: 0; min-width: 5px; border-radius: 999px; background: rgb(var(--gp-rgb) / .9); transition: width .2s linear; }
+  .gp-track.busy i { width: 36%; transition: none; animation: gp-busy 1.25s linear infinite; }
+  @keyframes gp-busy { from { left: -36%; } to { left: 100%; } }
+  /* Tiles sit one 5px gutter inside the 13px drop, so their corner is 8px: concentric. */
+  .gp-actions { display: flex; gap: 5px; margin-top: 10px; padding: 0 5px 5px; }
+  .gp-fix {
+    all: unset; box-sizing: border-box; flex: 1 1 0; min-width: 0; height: 34px; padding: 0 10px; border-radius: 8px;
+    display: grid; align-items: center; text-align: center; cursor: pointer;
+    font: 500 11.5px/1 var(--font); color: rgb(var(--gp-rgb) / .92);
+    background: rgb(var(--gp-rgb) / .13); box-shadow: inset 0 0 0 .5px rgb(var(--gp-rgb) / .18);
+    transition: transform .12s ease-out, opacity .12s ease-out;
+  }
+  .gp-fix span { line-height: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .gp-fix:hover { background: rgb(var(--gp-rgb) / .2); }
+  .gp-fix.primary { font-weight: 600; color: var(--gp-paper); background: rgb(var(--gp-rgb) / .92); box-shadow: none; }
+  .gp-fix.primary:hover { background: var(--gp-ink); }
+  .gp-fix:active { transform: scale(.985); opacity: .86; }
+  /* Two long labels: each tile takes what its own needs, and they share what is left. */
+  .gp-actions.uneven .gp-fix { flex: 1 1 auto; }
+  .gp-dismiss { all: unset; position: absolute; top: 6px; right: 6px; width: 24px; height: 24px; display: grid; place-items: center; color: rgb(var(--gp-rgb) / .66); cursor: pointer; }
+  .gp-dismiss::before { content: ""; position: absolute; inset: 1px; border-radius: 50%; }
+  .gp-dismiss svg { position: relative; display: block; }
+  .gp-dismiss:hover { color: rgb(var(--gp-rgb) / .92); }
+  .gp-dismiss:hover::before { background: rgb(var(--gp-rgb) / .12); }
+  /* #gp-slot stays out of the :is(): its ID would outrank the .gp-fix and .gp-dismiss rules below. */
+  #gpill :is(.gp-opt, .gp-fix, .gp-act, .gp-dismiss):focus-visible, #gp-slot:focus-visible { outline: 1.5px solid rgb(var(--gp-rgb) / .9); outline-offset: -1px; }
+  /* An ink ring on an ink tile is no ring: draw it in the gutter. */
+  #gpill :is(.gp-fix, .gp-act.yes):focus-visible { outline-offset: 1.5px; }
+  #gpill .gp-dismiss:focus-visible { border-radius: 50%; }
+
+  /* Something Resonant just learned (GlassPillWhisperLayout.swift). Two lines, 55 = 34 + 21:
+     what kind of thing it was and its Undo, then what changed. A long edit puts
+     before over after, 76 = 55 + 21. Buttons are 8 inside the drop's 13, 5 in. */
+  .gp-learn { height: 100%; padding: 5px 5px 0 13px; white-space: nowrap; }
+  .gp-learn .h { display: flex; align-items: center; height: 21px; font-size: 11px; }
+  .gp-learn .i { flex: none; width: 13px; height: 13px; margin-right: 5px; display: grid; place-items: center; color: rgb(var(--gp-rgb) / .86); }
+  .gp-learn .k { flex: none; font-weight: 600; color: rgb(var(--gp-rgb) / .92); }
+  .gp-learn .s { flex: 0 1 auto; min-width: 0; margin-left: 4px; line-height: 21px; overflow: hidden; text-overflow: ellipsis; color: rgb(var(--gp-rgb) / var(--gp-dim)); }
+  .gp-learn .a { flex: none; display: flex; gap: 5px; margin-left: auto; padding-left: 13px; }
+  .gp-learn .p { position: relative; display: flex; align-items: center; margin-top: 3px; padding: 0 8px 0 18px; line-height: 18px; }
+  .gp-learn .b, .gp-learn .w { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .gp-learn .b { color: rgb(var(--gp-rgb) / var(--gp-dim)); }
+  .gp-learn .w { font-weight: 600; color: rgb(var(--gp-rgb) / .96); }
+  .gp-learn .r { flex: none; width: 9px; height: 18px; margin: 0 5px; display: grid; place-items: center; color: rgb(var(--gp-rgb) / var(--gp-dim)); }
+  .gp-learn .p.tall { display: block; }
+  .gp-learn .p.tall > span { display: block; }
+  .gp-learn .p.tall .w { margin-top: 3px; }
+  .gp-learn .p.tall .r { position: absolute; left: 2px; bottom: 0; margin: 0; display: grid; }
+  /* The written form resolves a beat after what was heard. */
+  .gp-learn .r, .gp-learn .w { transition: opacity .19s var(--ease), filter .19s var(--ease); }
+  .gp-learn.heard .r, .gp-learn.heard .w { opacity: 0; filter: blur(2.5px); }
+  .gp-learn.done { display: flex; align-items: center; justify-content: center; padding: 0 2px 0 0; font-weight: 600; color: rgb(var(--gp-rgb) / .92); animation: gp-said .19s var(--ease); }
+  @keyframes gp-said { from { opacity: 0; filter: blur(2.5px); } }
+  .gp-act { all: unset; box-sizing: border-box; position: relative; height: 21px; padding: 0 8px; border-radius: 8px; display: grid; place-items: center; font: 600 11px/1 var(--font); color: rgb(var(--gp-rgb) / .76); box-shadow: inset 0 0 0 .5px rgb(var(--gp-rgb) / .2); cursor: pointer; transition: background-color .12s linear, color .12s linear, scale .12s var(--ease); }
+  .gp-act::before { content: ""; position: absolute; inset: -5px -2px; }
+  #gp-menu:is(:hover, :focus-within) .gp-act { background: rgb(var(--gp-rgb) / .11); color: var(--gp-ink); }
+  #gp-menu .gp-act:hover { background: rgb(var(--gp-rgb) / .2); }
+  #gp-menu .gp-act.yes { background: rgb(var(--gp-rgb) / .92); color: var(--gp-paper); box-shadow: none; }
+  #gp-menu .gp-act.yes:hover { background: var(--gp-ink); }
+  .gp-act:active { scale: .96; }
+  #gp-slot.rest { visibility: hidden; }
 
   .btn:focus-visible, .icon-btn:focus-visible, .pill-btn:focus-visible, .mic-chip:focus-visible, .mic-opt:focus-visible, #pill .x:focus-visible,
   .model-chip:focus-visible, .model-opt:focus-visible, .circle-ctl:focus-visible, .circle-orb:focus-visible {
@@ -756,11 +906,21 @@
     .surface { transition: opacity .1s linear; }
     .spinner, .dot { animation: none !important; }
     .transfer-fill { transition: none; }
-    #learn .acts, #learn .acts .reveal { transition: opacity .1s linear; }
+    #learn .acts .reveal { transition: opacity .1s linear; }
     .state-processing .model-chip .d7-mark, .state-transcribing .model-chip .d7-mark { animation: none !important; }
     #learn .card.absorbing { animation: none; opacity: 0; transition: opacity .1s linear; }
     .circle-orb, .circle-bar, .model-chip { transition: opacity .1s linear; }
     .circle-bar { transform: none; }
+    .m-warn { transition: opacity .1s linear; }
+    .gp-fix { transition: opacity .12s ease-out; }
+    .gp-fix:active { transform: none; }
+    .gp-track i { transition: none; }
+    .gp-track.busy i { left: 0; width: 45%; opacity: .65; animation: none; }
+    @starting-style { .m-warn, #medge .m-warn { transform: none; } }
+    .gp-learn .r, .gp-learn .w { transition: opacity .1s linear; }
+    .gp-learn.heard .r, .gp-learn.heard .w { filter: none; }
+    .gp-learn.done { animation: none; }
+    .gp-act:active { scale: none; }
   }
 
   /* Windows High Contrast: keep the transfer row, warnings and notice legible with system colors. */
@@ -777,17 +937,34 @@
     .live-track { -webkit-mask-image: none; mask-image: none; }
     .model-chip, .circle-ctl, .pill-btn { border: 1px solid ButtonText; background: ButtonFace; color: ButtonText; }
     .circle-ctl.primary, .pill-btn.primary { forced-color-adjust: none; background: ButtonText; color: ButtonFace; }
+    :is(.circle-ctl, .pill-btn).primary:hover { background: Highlight; color: HighlightText; }
     .mic-opt.active, .model-opt.active { forced-color-adjust: none; background: Highlight; color: HighlightText; }
-    .recovery-title, .circle-timer, .circle-status, .model-opt-tag { color: CanvasText; }
+    .recovery-title, .circle-timer, .circle-status, .model-opt-tag, .m-warn { color: CanvasText; }
     /* These marks are background-only, which high contrast would erase: keep "recording" visible. */
     .wave i, .dot, #caret, #pip, #bezel, #sliver { forced-color-adjust: none; background: Highlight; box-shadow: none; }
+    .has-warning .wave i, .has-warning .dot { background: Highlight; box-shadow: none; }
+    .m-warn { background: Canvas; border-color: CanvasText; }
+    .model-status-chip .spinner { forced-color-adjust: none; border-color: GrayText; border-top-color: Highlight; }
     .state-idle .dot, .paused .dot { background: GrayText; }
-    .pill-btn, .btn, .gp-fix { box-sizing: border-box; border: 1px solid ButtonText; }
-    #gpill { --gp-ink: CanvasText; --gp-warn: CanvasText; --gp-hazard: CanvasText; }
-    #gpill .gp-fill { fill: Canvas; } #gpill .gp-sheen { display: none; } #gpill .gp-rim { stroke: CanvasText; stroke-width: 1; }
-    #gpill :is(#gp-text, #gp-time, .gp-words, .gp-issue .m, .gp-issue .d, .gp-prog) { color: CanvasText; }
+    .pill-btn, .btn, .gp-fix, .gp-act { box-sizing: border-box; border: 1px solid ButtonText; }
+    .gp-fix { padding: 0 9px; }
+    #gpill, #gpill.light { --gp-ink: CanvasText; --gp-warn: CanvasText; --gp-hazard: CanvasText; --gp-mark: #fff; --gp-fill: Canvas; --gp-rim: CanvasText; }
+    #gpill .gp-sheen { display: none; } #gpill .gp-rim { stroke-width: 1; }
+    #gpill :is(#gp-text, #gp-time, .gp-words, .gp-issue .m, .gp-issue .d, .gp-pct, .gp-prog, .gp-learn, .gp-learn span) { color: CanvasText; }
     #gpill .gp-well { forced-color-adjust: none; background: #181614; }
+    #gpill .gp-track { forced-color-adjust: none; background: Canvas; box-shadow: inset 0 0 0 1px CanvasText; }
     #gpill .gp-track i { forced-color-adjust: none; background: Highlight; }
+    #gpill .gp-fix.primary { forced-color-adjust: none; background: ButtonText; color: ButtonFace; }
+    #gpill .gp-dismiss { color: ButtonText; }
+    #gpill :is(.gp-fix, .gp-dismiss):hover { forced-color-adjust: none; background: Highlight; color: HighlightText; }
+    #gpill .gp-dismiss:hover { border-radius: 50%; }
+    /* The filled tile keeps its own colors, so its focus ring would vanish on a light theme. */
+    .btn:focus-visible, #gpill :is(.gp-fix, .gp-act):focus-visible { outline-color: CanvasText; }
+    #gp-menu .gp-act, #gp-menu:is(:hover, :focus-within) .gp-act { background: ButtonFace; color: ButtonText; }
+    /* Keep is filled, and Highlight is only ever the button under the pointer. */
+    .btn.p, #gp-menu .gp-act.yes { forced-color-adjust: none; background: ButtonText; color: ButtonFace; }
+    .btn:is(.p, .g):hover, #gp-menu .gp-act:hover, #gp-menu .gp-act.yes:hover { forced-color-adjust: none; background: Highlight; color: HighlightText; }
+    #learn .card :is(#learn-title, .meta, .pair, .pair s, .pair b, svg) { color: CanvasText; }
     .gp-opt:hover, .gp-opt[aria-selected="true"] { forced-color-adjust: none; background: Highlight; color: HighlightText; }
   }
 </style>
@@ -808,7 +985,7 @@
 
 <div id="pill" class="surface interactive" data-layout="classic" data-menu-below="false" aria-live="polite">
   <div id="pill-live-bubble" hidden><div class="live-track" id="pill-live-track"></div></div>
-  <div id="pill-model-status" class="model-status-chip" hidden>
+  <div id="pill-model-status" class="model-status-chip" aria-live="off" hidden>
     <span class="spinner" id="pill-ms-spin"></span>
     <span id="pill-ms-text"></span>
     <button class="pill-btn" id="pill-ms-fallback" type="button" data-action="modelStatus.useFallback" hidden></button>
@@ -877,10 +1054,14 @@
   <div class="circle-orb glass" id="circle-orb" role="button" aria-label="Start dictation">
     <span class="d7-host" id="circle-mark" data-mark="resonant-dots"></span>
     <span class="wave sm" id="circle-wave" data-bars="5" hidden></span>
-    <span class="circle-timer" id="circle-timer" hidden>0:00</span>
+    <span class="circle-timer" id="circle-timer" aria-live="off" hidden>0:00</span>
     <span class="circle-status" id="circle-status" hidden>Done</span>
   </div>
   <div class="circle-err" id="circle-err" hidden></div>
+  <div id="circle-model-status" class="model-status-chip" aria-live="off" hidden>
+    <span class="spinner" id="circle-ms-spin"></span>
+    <span id="circle-ms-text"></span>
+  </div>
   <div id="circle-transfer" class="glass" style="border-radius:10px;padding:6px 10px;" hidden></div>
   <div class="circle-bar" id="circle-bar">
     <button class="circle-ctl" id="circle-model-btn" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="Speech model" data-win-tip="Switch speech model">Model</button>
@@ -940,6 +1121,10 @@
 
 <!-- meeting -->
 <div id="mnotch" class="surface interactive">
+  <div id="mnotch-warn" class="m-warn glass" role="status" hidden>
+    <span class="m-warn-ico" id="mnotch-warn-ico" aria-hidden="true"></span>
+    <span class="m-warn-text" id="mnotch-warn-text"></span>
+  </div>
   <div class="bar glass">
     <span class="m-pause-ico" id="mnotch-pause-ico" aria-hidden="true"></span>
     <span class="dot"></span>
@@ -958,9 +1143,14 @@
 </div>
 
 <div id="medge" class="surface interactive">
+  <div id="medge-warn" class="m-warn glass" role="status" hidden>
+    <span class="m-warn-ico" id="medge-warn-ico" aria-hidden="true"></span>
+    <span class="m-warn-text" id="medge-warn-text"></span>
+  </div>
   <div class="tab glass">
     <span class="dot"></span>
     <span class="m-time">0:00</span>
+    <span class="wave sm" data-bars="5"></span>
     <span class="m-mic" aria-hidden="true"></span>
     <div class="more">
       <button class="icon-btn" type="button" data-action="meeting.togglePause" aria-label="Pause recording" data-win-tip="Pause / Resume"></button>
@@ -978,21 +1168,21 @@
 </div>
 
 <!-- word learning + paste hint -->
-<div id="learn" class="surface interactive" role="dialog" aria-labelledby="learn-title" aria-describedby="learn-meta">
+<div id="learn" class="surface interactive" role="dialog" aria-labelledby="learn-title" aria-describedby="learn-meta learn-pair">
   <div class="card glass">
-    <div class="q" id="learn-title">Always write it this way?</div>
-    <div class="pair">
-      <s class="spoken"></s>
-      <svg width="12" height="12" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 7h10M8 3l4 4-4 4"/></svg>
-      <b class="written"></b>
-      <span class="ask" id="learn-ask" aria-hidden="true">?</span>
-    </div>
+    <span class="ico" id="learn-ico" aria-hidden="true"></span>
+    <div class="q" id="learn-title">Save word?</div>
     <div class="meta" id="learn-meta"></div>
     <div class="acts" id="learn-acts">
       <button class="btn p" type="button" data-action="wordLearn.save" id="learn-save">Keep</button>
       <button class="btn g" type="button" data-action="wordLearn.dismiss" id="learn-dismiss">Skip</button>
       <button class="btn g reveal" type="button" data-action="wordLearn.suppress" id="learn-suppress" aria-label="Never learn this word">Never</button>
-      <button class="btn g reveal" type="button" data-action="wordLearn.undo" id="learn-undo" hidden>Undo</button>
+      <button class="btn g" type="button" data-action="wordLearn.undo" id="learn-undo" hidden>Undo</button>
+    </div>
+    <div class="pair" id="learn-pair">
+      <s class="spoken"></s>
+      <svg width="12" height="12" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 7h10M8 3l4 4-4 4"/></svg>
+      <b class="written"></b>
     </div>
     <div class="countdown-bar" id="learn-bar"></div>
   </div>
@@ -1327,6 +1517,7 @@
   }
 
   let current = { kind: "hidden" };
+  let learnActed = false;
   let targetLevel = 0, level = 0, phase = 0, live = false;
   let micPickerOpen = false;
   let modelPickerOpen = false;
@@ -1475,12 +1666,14 @@
       span.className = "mic-opt-name";
       span.textContent = m.name || m.id;
       b.appendChild(span);
-      if (!m.downloaded) {
+      const statusTag = m.statusText || (m.isDownloaded ? "" : m.sizeLabel ? `↓ ${m.sizeLabel.replace("~", "")}` : "Download");
+      if (statusTag) {
         const tag = document.createElement("span");
         tag.className = "model-opt-tag";
-        tag.textContent = "Download";
+        tag.textContent = statusTag;
         b.appendChild(tag);
-      } else if (isCur) {
+      }
+      if (isCur) {
         const chk = document.createElement("span");
         chk.innerHTML = '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 6.5l2.5 2.5L10 3"/></svg>';
         b.appendChild(chk);
@@ -1557,6 +1750,14 @@
     if (r.detail.textContent !== detail) r.detail.textContent = detail;
   }
 
+  const ERROR_ACTIONS = {
+    openAudioSettings: "error.openAudioSettings",
+    openModelsSettings: "error.openModelsSettings",
+    openMicPrivacy: "error.openMicPrivacy",
+    useFallback: "modelStatus.useFallback",
+    retry: "dictation.retry",
+  };
+
   function renderPill(s, st, text, runaway) {
     const p = $("pill");
     const locked = !!s.locked;
@@ -1621,21 +1822,25 @@
 
     const ms = s.modelStatus;
     if (ms && (isLive || isProc)) {
-      const pct = typeof ms.progress === "number" && isFinite(ms.progress)
+      const pct = !ms.isLoading && typeof ms.progress === "number" && isFinite(ms.progress)
         ? ` ${Math.round(clamp01(ms.progress) * 100)}%`
         : "";
+      const verb = ms.isLoading ? "Loading" : "Downloading";
+      const curNote = ms.currentModelName ? ` · Continuing with ${ms.currentModelName}` : "";
       const label =
         ms.kind === "bufferingAtStop"
           ? `Finishing ${ms.modelName}…`
           : ms.kind === "downloadingForNext"
-            ? `Downloading ${ms.modelName}${pct}`
+            ? `${verb} ${ms.modelName} for next${pct}${curNote}`
             : `Preparing ${ms.modelName}…`;
       $("pill-ms-text").textContent = label;
       const fbBtn = $("pill-ms-fallback");
       if (ms.fallbackModelName) {
         fbBtn.textContent = `Use ${ms.fallbackModelName}`;
+        fbBtn.dataset.modelId = ms.fallbackModelId || "";
         fbBtn.hidden = false;
       } else {
+        fbBtn.dataset.modelId = "";
         fbBtn.hidden = true;
       }
       modelStatusEl.hidden = false;
@@ -1735,12 +1940,10 @@
     const errBtn = $("pill-err-btn");
     if (isErr && s.errorActionLabel && s.errorActionKind) {
       errBtn.textContent = s.errorActionLabel;
-      errBtn.dataset.action =
-        s.errorActionKind === "openAudioSettings" ? "error.openAudioSettings"
-        : s.errorActionKind === "openModelsSettings" ? "error.openModelsSettings"
-        : "dictation.retry";
+      errBtn.dataset.action = ERROR_ACTIONS[s.errorActionKind] || "dictation.retry";
       errBtn.hidden = false;
     } else {
+      errBtn.dataset.modelId = "";
       errBtn.hidden = true;
     }
 
@@ -1804,21 +2007,45 @@
     c.dataset.menuBelow = s.pillMenuBelow === false ? "false" : "true";
     c.classList.toggle("state-locked", !!s.locked && isLive);
     c.classList.toggle("menu-open", micPickerOpen || modelPickerOpen);
+    const orbOffset = `${Number.isFinite(s.glassCircleOrbOffsetX) ? s.glassCircleOrbOffsetX : 0}px`;
+    const orbMoved = (c.style.getPropertyValue("--orb-offset") || "0px") !== orbOffset;
+    if (orbMoved) c.style.setProperty("--orb-offset", orbOffset);
 
     const ct = $("circle-transfer");
+    const circleMs = $("circle-model-status");
     if (isTransfer) {
       pillTimerStart = null;
       closePickers();
       $("circle-orb").hidden = true;
       $("circle-bar").hidden = true;
       $("circle-err").hidden = true;
+      circleMs.hidden = true;
       ct.hidden = false;
       renderTransferInto(ct, s.modelTransfer);
+      if (orbMoved) queueRegions(true);
       return;
     }
     ct.hidden = true;
     $("circle-orb").hidden = false;
     $("circle-bar").hidden = false;
+
+    const cms = s.modelStatus;
+    if (cms && (isLive || isProc)) {
+      const pct = !cms.isLoading && typeof cms.progress === "number" && isFinite(cms.progress)
+        ? ` ${Math.round(clamp01(cms.progress) * 100)}%`
+        : "";
+      const verb = cms.isLoading ? "Loading" : "Downloading";
+      const curNote = cms.currentModelName ? ` · Continuing with ${cms.currentModelName}` : "";
+      $("circle-ms-text").textContent =
+        cms.kind === "bufferingAtStop"
+          ? `Finishing ${cms.modelName}…`
+          : cms.kind === "downloadingForNext"
+            ? `${verb} ${cms.modelName} for next${pct}${curNote}`
+            : `Preparing ${cms.modelName}…`;
+      circleMs.hidden = false;
+    } else {
+      circleMs.hidden = true;
+    }
 
     const markEl = $("circle-mark");
     const waveEl = $("circle-wave");
@@ -1854,9 +2081,11 @@
     }
 
     const orbEl = $("circle-orb");
+    const pinned = !!s.glassCirclePositionPinned;
+    orbEl.classList.toggle("pinned", pinned);
     orbEl.setAttribute(
       "data-win-tip",
-      isLive ? "Click to finish · Drag to move" : `Click or press ${s.hotkeyLabel || "Right Alt"} to dictate · Drag to move`
+      (isLive ? "Click to finish" : `Click or press ${s.hotkeyLabel || "Right Alt"} to dictate`) + (pinned ? "" : " · Drag to move")
     );
     orbEl.setAttribute("aria-label", isLive ? "Finish dictation" : "Start dictation");
     $("circle-model-btn").textContent = s.activeModelName ? s.activeModelName.split(" ")[0] : "Model";
@@ -1870,6 +2099,30 @@
     else $("circle-mic-popover").hidden = true;
     if (modelPickerOpen) renderModelPopoverInto($("circle-model-popover"), $("circle-model-btn"), s, true);
     else $("circle-model-popover").hidden = true;
+    if (orbMoved) queueRegions(true);
+  }
+
+  // ── Something Resonant learned ────────────────────────────────────────
+  const LEARN_ICONS = {
+    word: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/><path d="M9.5 12.5 12.5 6l3 6.5M10.5 10.5h4"/></svg>',
+    edit: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.5 3.5a2.83 2.83 0 0 1 4 4L7.5 20.5 2.5 21.5l1-5zM14 6l4 4"/></svg>',
+    saved: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"/></svg>',
+    undone: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 4 4 8.5 8.5 13M4 8.5h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>',
+  };
+  /** One learning, whichever surface draws it. Anything that is not already learned is a question. */
+  function learning(s) {
+    const line = (v) => String(v ?? "").replace(/\s+/g, " ").trim();
+    const feedback = s.wordLearnFeedback === "saved" || s.wordLearnFeedback === "undone" ? s.wordLearnFeedback : "";
+    const kind = s.wordLearnKind === "autoLearned" || s.wordLearnKind === "editLearned" ? s.wordLearnKind : "confirm";
+    const app = line(s.wordLearnAppName);
+    return {
+      feedback, kind,
+      icon: feedback || (kind === "editLearned" ? "edit" : "word"),
+      label: feedback ? { saved: "Saved", undone: "Undone" }[feedback] : { confirm: "Save word?", autoLearned: "Learned word", editLearned: "Learned edit" }[kind],
+      scope: app ? `in ${app}` : "",
+      before: line(s.spoken), after: line(s.written),
+      undo: kind === "editLearned" ? "wordLearn.undoEdit" : "wordLearn.undo",
+    };
   }
 
   // ── Glass Pill ────────────────────────────────────────────────────────
@@ -1890,6 +2143,7 @@
     const I_MIC = '<rect x="8.5" y="2.5" width="7" height="12" rx="3.5"/><path d="M5 11.5a7 7 0 0 0 14 0M12 18.5v3"/>';
     const I_CHECK = '<path d="M5 12.5l4.5 4.5L19 7"/>';
     const I_X = '<path d="M6 6l12 12M18 6L6 18"/>';
+    const X_SMALL = '<svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M1.75 1.75l6.5 6.5M8.25 1.75l-6.5 6.5"/></svg>';
     const I_CMD = '<path d="M5 7l5 5-5 5M12.5 18H19"/>';
     const SLOT = {
       mic: line(14, I_MIC),
@@ -1909,15 +2163,75 @@
       fluid: { name: "FluidAudio", tint: "#38bdf8", size: 13, box: "0 0 24 24", body: '<path d="M12 2.5c3.4 4 5.6 7.1 5.6 10a5.6 5.6 0 0 1-11.2 0c0-2.9 2.2-6 5.6-10Z" fill="#0EA5E9"/><path d="M2.5 15.5c1.6 0 1.6-2 3.2-2s1.6 2 3.2 2 1.6-2 3.1-2 1.6 2 3.2 2 1.6-2 3.2-2 1.6 2 3.1 2" fill="none" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round"/>' },
     };
     // Same fallback as the Mac: no mark of its own gets a neutral glyph and Resonant's orange.
-    const NEUTRAL = { name: "", tint: "#ee6a3a", ink: "#fff", size: 11, box: "0 0 24 24", body: '<path d="M3 10v4M7.5 7v10M12 3.5v17M16.5 7v10M21 10v4" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>' };
+    const NEUTRAL = { name: "", tint: "#ee6a3a", ink: "var(--gp-mark)", size: 11, box: "0 0 24 24", body: '<path d="M3 10v4M7.5 7v10M12 3.5v17M16.5 7v10M21 10v4" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>' };
     const maker = (id) => MAKERS[id] || NEUTRAL;
     const mark = (id, scale = 1) => {
       const m = maker(id), px = (m.size * scale).toFixed(2);
-      return `<svg width="${px}" height="${px}" viewBox="${m.box}" fill="currentColor" style="color:${m.ink || "#fff"}" aria-hidden="true">${m.body}</svg>`;
+      return `<svg width="${px}" height="${px}" viewBox="${m.box}" fill="currentColor" style="color:${m.ink || "var(--gp-mark)"}" aria-hidden="true">${m.body}</svg>`;
     };
 
     const ruler = document.createElement("canvas").getContext("2d");
-    const textWidth = (t) => { ruler.font = `500 12px ${getComputedStyle(document.body).fontFamily}`; return Math.ceil(ruler.measureText(t).width); };
+    const textWidth = (t, font = "500 12px") => { ruler.font = `${font} ${getComputedStyle(document.body).fontFamily}`; return Math.ceil(ruler.measureText(t).width); };
+
+    // ── the size of a problem's drop: GlassPillIssue.layout on the Mac ──
+    const DROP = { min: 144, max: 268, maxTwoTiles: 300, side: 12, top: 11, bottom: 11, line: 15, detailLine: 14, detailGap: 3, trackGap: 8, track: 5, pct: 30, pctGap: 8, dismiss: 24, tileGap: 5, tilePad: 10, tile: 34, actionGap: 10, gutter: 5, slack: 2 };
+    const FACE = { title: "500 12px", detail: "400 11px", tile: "600 11.5px" };
+    let family = "", widths = new Map();
+    function inkWidth(text, face) {
+      const key = face + text;
+      let w = widths.get(key);
+      if (w === undefined) {
+        if (widths.size > 600) widths.clear();
+        ruler.font = `${face} ${family ||= getComputedStyle(document.body).fontFamily}`;
+        widths.set(key, w = ruler.measureText(text).width);
+      }
+      return w;
+    }
+    /** How many lines `text` takes in `room`, broken where the browser breaks it. */
+    function lineCount(text, face, room, limit) {
+      const parts = text.split(/(?<=\s)(?=\S)|(?<=[^\s-]-)(?=[^\s\d])|(?<=[–—])|(?=—)|(?<=\?)(?=\w)|(?=[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af])/);
+      let lines = 1, row = "";
+      for (const part of parts) {
+        if (inkWidth((row + part).trimEnd(), face) <= room) { row += part; continue; }
+        if (row) { lines++; row = ""; }
+        // A word longer than the column breaks wherever it has to.
+        for (const ch of part) {
+          if (row && inkWidth((row + ch).trimEnd(), face) > room) { lines++; row = ""; }
+          row += ch;
+        }
+        if (lines >= limit) return limit;
+      }
+      return Math.min(limit, lines);
+    }
+    /** The drop hugs what it says: from the pill's own width up to 268, or 300 for two long actions. */
+    function dropLayout({ title, detail = "", progress = null, dismiss = false, actions = [] }) {
+      const D = DROP, tiles = actions.map((a) => Math.ceil(inkWidth(a.label, FACE.tile)) + 2 * D.tilePad);
+      const chrome = 2 * D.gutter + Math.max(0, tiles.length - 1) * D.tileGap, widest = Math.max(0, ...tiles);
+      const evenW = tiles.length * widest + chrome;
+      const tilesW = !tiles.length ? 0 : evenW <= D.maxTwoTiles ? evenW : tiles.reduce((a, b) => a + b, 0) + chrome;
+      const most = Math.min(innerWidth - 24, tiles.length > 1 ? clamp(tilesW, D.max, D.maxTwoTiles) : D.max);
+      const pct = progress?.known ? D.pct + D.pctGap : 0;
+      const titleTaken = 2 * D.side + (dismiss ? D.dismiss : 0) + (detail ? 0 : pct), detailTaken = 2 * D.side + pct;
+      const need = (text, face, taken) => Math.ceil(inkWidth(text, face)) + D.slack + taken;
+      const w = Math.min(most, Math.max(D.min, Math.ceil(targetW), need(title, FACE.title, titleTaken), detail ? need(detail, FACE.detail, detailTaken) : 0, tilesW));
+      // Two lines, as on the Mac. The clamp is visual only: the alert keeps its full text for screen readers.
+      const titleLines = lineCount(title, FACE.title, w - titleTaken, 2);
+      const detailLines = detail ? lineCount(detail, FACE.detail, w - detailTaken, 2) : 0;
+      const h = D.top + titleLines * D.line + (detail ? D.detailGap + detailLines * D.detailLine : 0)
+        + (progress ? D.trackGap + D.track : 0) + (tiles.length ? D.actionGap + D.tile + D.gutter : D.bottom);
+      const even = widest * tiles.length + chrome <= w;
+      return { w, h, titleLines, detailLines, even };
+    }
+    /** Everything the three kinds of drop share. `key` changes when its parts do, not its numbers. */
+    function dropContent(type, zone, spec) {
+      const actions = spec.actions || [], p = spec.progress;
+      return {
+        ...spec, ...dropLayout(spec), type, zone, actions, centred: true, live: !!spec.dismiss || actions.length > 0,
+        key: [type, spec.title, !!spec.detail, p ? p.known : "", !!spec.dismiss, ...actions.map((a) => a.action + a.label + (a.modelId || ""))].join("|"),
+      };
+    }
+    const progressOf = (known, value) => ({ known, pct: Math.round(clamp(Number(value) || 0) * 100) });
+    const errorAction = (label, kind) => (label && kind ? [{ label, action: ERROR_ACTIONS[kind] || "dictation.retry" }] : []);
 
     // Springs, described as Apple does: response in seconds, damping 1 = no overshoot.
     const spring = (v) => ({ v, vel: 0 });
@@ -1939,7 +2253,7 @@
     const root = $("gpill");
     const el = { row: $("gp-row"), in: $("gp-in"), disc: $("gp-disc"), mark: $("gp-mark"), dots: $("gp-dots"), text: $("gp-text"), wave: $("gp-wave"), time: $("gp-time"), slot: $("gp-slot"), menu: $("gp-menu"), status: $("gp-status"), shape: $("gp-shape") };
     const width = spring(0), rise = spring(0), spread = spring(0), slide = spring(1);
-    let targetW = 144, kind = "", makerId = null, ink = "#fff", models = [], startedAt = null;
+    let targetW = 144, kind = "", makerId = null, ink = "#fff", markInk = "#fff", models = [], startedAt = null;
     let hover = null, closeTimer = null, dismissed = "";
     let menu = null, menuKey = "", open = false, from = null, resizing = false;
     let gather = 0, shapeKey = "";
@@ -1967,22 +2281,135 @@
     }
     const listHeight = (n) => Math.min(5, n) * ROW + 2 * PAD;
 
+    function modelStatusCopy(ms) {
+      const title = ms.kind === "bufferingAtStop"
+        ? `Finishing ${ms.modelName || "model"}…`
+        : ms.kind === "downloadingForNext"
+          ? `${ms.isLoading ? "Loading" : "Downloading"} ${ms.modelName || "model"} for next`
+          : `Preparing ${ms.modelName || "model"}…`;
+      const detail = ms.kind === "downloadingForNext" && ms.currentModelName ? `Continuing with ${ms.currentModelName}` : "";
+      return { title, detail };
+    }
+
+    // ── something learned ──
+    // Its drop comes out by itself, holds while it is being read, and flows back in. What was
+    // kept ends with one beat of the mark (GlassPillAbsorptionPulse.swift); what was taken
+    // back, skipped or left unanswered just recedes.
+    const LEARN_MIN = 176, LEARN_MAX = 320, HEARD_MS = 400, LINGER_MS = 1200, RECEDE_MS = 240, PULSE_DELAY = 120, PULSE_MS = 250;
+    let learn = null;
+    const settling = () => RECEDE_MS + (learn.pulses ? PULSE_DELAY + PULSE_MS - 130 : 0);
+    function learnContent() {
+      const m = learn.said, stepped = (w, least) => clamp(Math.ceil((w + 1) / 8) * 8, least, LEARN_MAX);
+      const key = `learn|${learn.id}|${m.feedback}`, base = { key, type: "learn", zone: "waveform", centred: true, said: m };
+      if (m.feedback) return { ...base, live: false, w: stepped(13 + 13 + 5 + textWidth(m.label, "600 12px") + 13, 56), h: H };
+      const small = "600 11px", pill = (label) => textWidth(label, small) + 16;
+      const acts = m.kind === "confirm" ? pill("Keep") + 5 + pill("Skip") : pill("Undo");
+      const head = 13 + 18 + textWidth(m.label, small) + (m.scope ? 4 + Math.min(89, textWidth(m.scope, "500 11px")) : 0) + 13 + acts + 5;
+      const before = textWidth(m.before), after = textWidth(m.after, "600 12px"), edge = 13 + 18 + 13;
+      const across = edge + before + (m.before ? 19 : 0) + after, tall = !!m.before && across > LEARN_MAX;
+      return { ...base, key: key + tall, live: true, tall, w: stepped(Math.max(head, tall ? edge + Math.max(before, after) : across), LEARN_MIN), h: tall ? 76 : 55 };
+    }
+    function fillLearn(m) {
+      const { said } = m, icon = `<span class="i" aria-hidden="true">${LEARN_ICONS[said.icon]}</span>`;
+      if (said.feedback) { el.menu.innerHTML = `<div class="gp-learn done">${icon}<span>${said.label}</span></div>`; return; }
+      const act = (action, label, name, yes) => `<button type="button" class="gp-act${yes ? " yes" : ""}" data-action="${action}" aria-label="${esc(name)}">${label}</button>`;
+      const acts = said.kind === "confirm"
+        ? act("wordLearn.save", "Keep", `Keep ${said.after}`, true) + act("wordLearn.dismiss", "Skip", `Skip ${said.after}`)
+        : act(said.undo, "Undo", `Undo ${said.label.toLowerCase()}`);
+      const before = said.before ? `<span class="b">${esc(said.before)}</span><span class="r" aria-hidden="true">${line(9, '<path d="M3 12h18M13 4l8 8-8 8"/>', 3.2)}</span>` : "";
+      const heard = said.before && !calm() && !learn.resolved ? " heard" : "";
+      el.menu.innerHTML = `<div class="gp-learn${heard}" role="group" aria-label="${esc(learnLine(said))}"><div class="h">${icon}<span class="k">${said.label}</span>`
+        + (said.scope ? `<span class="s">${esc(said.scope)}</span>` : "") + `<span class="a">${acts}</span></div>`
+        + `<div class="p${m.tall ? " tall" : ""}">${before}<span class="w">${esc(said.after)}</span></div></div>`;
+    }
+    /** The same thing in one sentence, for a screen reader. */
+    function learnLine(m) {
+      if (m.feedback) return m.label;
+      const what = [m.label.replace("?", ""), m.scope].filter(Boolean).join(" "), change = m.before ? `${m.before} to ${m.after}` : m.after;
+      return `${what}: ${change}${m.kind === "confirm" ? "?" : ""}`;
+    }
+    /** Runs the life of a learning. Reading it pauses the clock; after that the pill, not the app, ends it. */
+    function tickLearn(now) {
+      const passed = now - learn.at;
+      learn.at = now;
+      if (!learn.resolved && now >= learn.resolveAt) {
+        learn.resolved = true;
+        el.menu.querySelector(".gp-learn")?.classList.remove("heard");
+      }
+      if (!learn.leaving) {
+        if (!learn.said.feedback && reading()) { learn.touched = true; learn.left = Math.max(learn.left, LINGER_MS); report(); return; }
+        learn.left -= passed;
+        if (learn.left <= 0) leaveLearn(now);
+      } else if (!learn.ended && now >= learn.endsAt) {
+        learn.ended = true;
+        if (learn.then) learn.then();
+        else if (learn.touched) post({ indicatorAction: "wordLearn.dismiss", ...(learn.epoch ? { epoch: learn.epoch } : {}) });
+        report();
+      }
+    }
+    function leaveLearn(now, then = null) {
+      learn.leaving = true;
+      learn.then = then;
+      learn.pulseAt = learn.pulses ? now + PULSE_DELAY : null;
+      learn.endsAt = now + settling();
+      hover = null;
+      aim();
+    }
+    /** Skip: the drop goes back in, then the answer is sent (the app hides the window at once). */
+    function recedeLearn(then) {
+      if (kind !== "learn") return false;
+      if (learn.leaving) return true;
+      learn.pulses = false;
+      leaveLearn(performance.now(), then);
+      return true;
+    }
+
+    /** Something else is taking the window: an answer still on its way out goes now. */
+    function flushLearn() {
+      if (!learn?.then || learn.ended) return;
+      learn.ended = true;
+      learn.then();
+    }
+
     /** What the drop over `zone` holds, or null. */
     function contentFor(zone) {
       if (!zone) return null;
+      if (kind === "learn") return learn.leaving ? null : learnContent();
       if (kind === "issue") {
         if (zone !== "mic") return null;
-        const message = problem(), lines = clamp(Math.ceil(textWidth(message) / 190), 1, 3);
-        return { key: "issue|" + message, type: "issue", zone, centred: true, live: true, w: MENU_W, h: 2 * PAD + Math.max(ROW, lines * 15 + 8) + ROW, message };
+        return dropContent("issue", zone, {
+          title: problem(),
+          dismiss: true,
+          actions: [
+            ...errorAction(current.errorActionLabel, current.errorActionKind),
+            ...errorAction(current.errorSecondaryActionLabel, current.errorSecondaryActionKind),
+          ],
+        });
       }
       if (kind === "transfer") {
         const t = current.modelTransfer || {};
-        return { key: `transfer|${t.statusText}|${!!t.detailText}`, type: "transfer", zone: "mic", centred: true, live: false, w: MENU_W, h: 2 * PAD + ROW + (t.detailText ? 18 : 0) + 18 };
+        return dropContent("transfer", "mic", {
+          title: t.statusText || "Downloading…",
+          detail: t.detailText || "",
+          progress: progressOf(!t.isLoading && Number.isFinite(t.progress), t.progress),
+        });
       }
       if (zone === "model") {
         const list = models;
-        if (!isLive() || !list.length) return null;
-        return { key: "models|" + list.map((m) => m.id + m.isActive + m.isDownloaded + m.statusText).join(), type: "models", zone, live: true, w: MENU_W, h: listHeight(list.length), list };
+        if (hover === "model" && isLive() && list.length) {
+          return { key: "models|" + list.map((m) => m.id + m.isActive + m.isDownloaded + m.statusText).join(), type: "models", zone, live: true, w: MENU_W, h: listHeight(list.length), list };
+        }
+        const ms = current.modelStatus;
+        if (ms && (isLive() || kind === "working")) {
+          return dropContent("modelStatus", zone, {
+            ...modelStatusCopy(ms),
+            progress: progressOf(ms.kind === "downloadingForNext" && !ms.isLoading && Number.isFinite(ms.progress), ms.progress),
+            actions: ms.fallbackModelName
+              ? [{ label: `Use ${ms.fallbackModelName}`, action: "modelStatus.useFallback", modelId: ms.fallbackModelId || "" }]
+              : [],
+          });
+        }
+        return null;
       }
       if (zone === "mic") {
         if (!isLive()) return null;
@@ -2007,7 +2434,10 @@
     function restingZone() {
       if (kind === "issue") return dismissed === problem() ? null : "mic";
       if (kind === "transfer") return "mic";
-      return spoken() ? "waveform" : null;
+      if (kind === "learn") return "waveform";
+      if (spoken()) return "waveform";
+      if (current.modelStatus && (isLive() || kind === "working")) return "model";
+      return null;
     }
 
     function placement(m) {
@@ -2055,8 +2485,7 @@
       const rows = m.list.map((o) => {
         const on = mics ? o.on : o.isActive;
         const detail = mics ? "" : o.statusText || (o.isDownloaded ? "" : o.sizeLabel ? `↓ ${o.sizeLabel.replace("~", "")}` : "Download");
-        // Fetching a model means leaving the app being dictated into, so that stays in Settings.
-        const action = mics ? `data-gp-mic="${esc(o.id)}"` : o.isDownloaded ? `data-gp-model="${esc(o.id)}"` : "disabled";
+        const action = mics ? `data-gp-mic="${esc(o.id)}"` : `data-gp-model="${esc(o.id)}"`;
         return `<button type="button" class="gp-opt" role="option" aria-selected="${!!on}" ${action}>`
           + `<span class="i ${mics ? "mic" : ""}">${mics ? line(13, I_MIC) : mark(o.maker, 13 / 15)}</span><span class="n">${esc(o.name)}</span>`
           + (detail ? `<span class="d">${esc(detail)}</span>` : "") + `<span class="c">${line(12, I_CHECK, 2.6)}</span></button>`;
@@ -2065,27 +2494,30 @@
       if (m.note) el.menu.firstChild.style.height = m.h - NOTE - PAD + "px";
       el.menu.firstChild.scrollTop = keep;
     }
-    function fillIssue(m) {
-      const action = { openAudioSettings: "error.openAudioSettings", openModelsSettings: "error.openModelsSettings" }[current.errorActionKind] || "dictation.retry";
-      const fix = current.errorActionLabel && current.errorActionKind ? `<button type="button" class="gp-fix" data-action="${action}">${esc(current.errorActionLabel)}</button>` : "";
-      el.menu.innerHTML = `<div class="gp-issue" role="alert"><div class="m"><span>${esc(m.message)}</span></div><div class="a">${fix}<button type="button" class="gp-fix x" data-action="dictation.cancel" aria-label="Dismiss">${line(10, I_X, 2.8)}</button></div></div>`;
-    }
-    function fillTransfer(m) {
-      const t = current.modelTransfer || {}, known = !t.isLoading && Number.isFinite(t.progress), pct = Math.round(clamp(Number(t.progress) || 0) * 100);
-      if (menuKey !== m.key || !el.menu.querySelector(".gp-prog")) {
-        const label = esc(t.statusText || "Downloading…");
-        el.menu.innerHTML = `<div class="gp-issue"><div class="m"><span>${label}</span></div>${t.detailText ? '<div class="d"></div>' : ""}<div class="gp-prog" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="${label}"><span></span><div class="gp-track"><i></i></div></div></div>`;
+    function fillDrop(m) {
+      const p = m.progress;
+      if (menuKey !== m.key || !el.menu.querySelector(".gp-issue")) {
+        const pct = p?.known ? '<span class="gp-pct" aria-hidden="true"></span>' : "";
+        el.menu.innerHTML = `<div class="gp-issue ${m.dismiss ? "dismissable" : ""}" ${m.type === "issue" ? 'role="alert"' : ""}>`
+          + `<div class="gp-line gp-title"><span class="m">${esc(m.title)}</span>${m.detail ? "" : pct}</div>`
+          + (m.detail ? `<div class="gp-line gp-sub"><span class="d"></span>${pct}</div>` : "")
+          + (p ? `<div class="gp-prog" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="${esc(m.title)}"><div class="gp-track ${p.known ? "" : "busy"}"><i></i></div></div>` : "")
+          + (m.actions.length ? `<div class="gp-actions ${m.even ? "" : "uneven"}">${m.actions.map((a, i) => `<button type="button" class="gp-fix ${i ? "" : "primary"}" data-action="${a.action}" data-model-id="${esc(a.modelId || "")}"><span>${esc(a.label)}</span></button>`).join("")}</div>` : "")
+          + (m.dismiss ? `<button type="button" class="gp-dismiss" data-action="dictation.cancel" aria-label="Dismiss">${X_SMALL}</button>` : "")
+          + "</div>";
       }
-      const p = el.menu.querySelector(".gp-prog"), d = el.menu.querySelector(".d");
-      if (d) setText(d, t.detailText || "");
-      p.firstChild.hidden = !known;
-      setText(p.firstChild, pct + "%");
-      p.querySelector(".gp-track").classList.toggle("busy", !known);
-      p.querySelector("i").style.width = known ? pct + "%" : "";
-      if (known) { p.setAttribute("aria-valuenow", String(pct)); p.removeAttribute("aria-busy"); }
-      else { p.removeAttribute("aria-valuenow"); p.setAttribute("aria-busy", "true"); }
+      const box = el.menu.firstChild, d = box.querySelector(".d"), bar = box.querySelector(".gp-prog");
+      box.style.setProperty("--title-lines", m.titleLines);
+      box.style.setProperty("--detail-lines", m.detailLines);
+      if (d) setText(d, m.detail);
+      if (!bar) return;
+      if (p.known) {
+        setText(box.querySelector(".gp-pct"), p.pct + "%");
+        bar.querySelector("i").style.width = p.pct + "%";
+        bar.setAttribute("aria-valuenow", String(p.pct));
+      } else bar.setAttribute("aria-busy", "true");
     }
-    const fill = { words: fillWords, models: fillList, mics: fillList, issue: fillIssue, transfer: fillTransfer };
+    const fill = { words: fillWords, models: fillList, mics: fillList, issue: fillDrop, transfer: fillDrop, modelStatus: fillDrop, learn: fillLearn };
 
     /** Picks which drop should be out, and starts it moving there. */
     function aim() {
@@ -2098,23 +2530,25 @@
       if (!next) { if (open) { open = false; queueRegions(); } return; }
       if (menu && rise.v > .05 && (next.key !== menuKey || next.w !== menu.w || next.h !== menu.h)) {
         from = currentPlacement();
-        resizing = next.type === menu.type && next.type === "words";
+        resizing = next.type === menu.type && (next.type === "words" || next.type === "learn");
         slide.v = 0; slide.vel = 0;
       }
       const changed = next.key !== menuKey || !open;
       menu = next; open = true;
       el.menu.hidden = false;
-      if (changed || next.type === "words" || next.type === "transfer") fill[next.type](next);
+      if (changed || fill[next.type] !== fillList) fill[next.type](next);
       menuKey = next.key;
       queueRegions();
     }
 
     let told = { menu: false, use: false }, inside = false, shut = null;
+    const reading = () => inside || document.hasFocus() && !!root.querySelector(":focus-visible");
     /** Esc belongs to an open menu first, and a problem stays up while it is being read. */
     function report() {
       const on = shown.has("gpill");
       const menuOpen = on && open && (menu.type === "models" || menu.type === "mics");
-      const use = on && kind === "issue" && (inside || document.hasFocus() && !!root.querySelector(":focus-visible"));
+      const card = $("learn"), overCard = shown.has("learn") && (card.matches(":hover") || document.hasFocus() && !!card.querySelector(":focus-visible"));
+      const use = overCard || on && (kind === "issue" && reading() || kind === "learn" && !learn.said.feedback && !learn.ended && (learn.touched || reading()));
       if (menuOpen !== told.menu) post({ indicatorMenuOpen: menuOpen });
       if (use !== told.use) post({ indicatorInUse: use });
       told = { menu: menuOpen, use };
@@ -2243,8 +2677,30 @@
       c.globalAlpha = 1;
     }
 
+    /** Resonant's own 1 + 6 while it says what it learned, with one 250 ms beat as that lands. */
+    function drawLearnMark(now) {
+      const c = prepare(el.dots, DISC, DISC), s = 13 / (2 * 12.95), m = DISC / 2, at = learn.pulseAt;
+      const p = at === null || now < at || now > at + PULSE_MS ? null : (now - at) / PULSE_MS;
+      const swell = p === null ? 0 : Math.sin(Math.PI * p);
+      el.dots.dataset.on = "1";
+      el.mark.style.opacity = "0";
+      c.fillStyle = c.strokeStyle = markInk;
+      const dot = (x, y, r, o) => { c.globalAlpha = o; c.beginPath(); c.arc(x, y, r, 0, 7); c.fill(); };
+      if (p !== null) {
+        c.globalAlpha = .35 * (1 - p) ** 2; c.lineWidth = 1;
+        c.beginPath(); c.arc(m, m, 6.5 + 4 * (1 - (1 - p) ** 2), 0, 7); c.stroke();
+      }
+      dot(m, m, 4.5 * s * (1 + .12 * swell), 1);
+      for (let i = 0; i < 6; i++) {
+        const a = i / 6 * 2 * Math.PI - Math.PI / 2, out = 10 * s * (1 + .24 * swell);
+        dot(m + Math.cos(a) * out, m + Math.sin(a) * out, 2.95 * s, .85);
+      }
+      c.globalAlpha = 1;
+    }
+
     /** The maker's logo gives way to the Resonant mark while the model works. */
     function drawDisc(now, dt) {
+      if (kind === "learn") { drawLearnMark(now); return; }
       const working = kind === "working" && current.mode !== "command", still = calm();
       gather = clamp(gather + (working ? dt / .26 : -dt / .2));
       const g = ease(gather), away = still ? g : ramp(0, .5, g);
@@ -2257,7 +2713,7 @@
       el.dots.dataset.on = "1";
       const c = prepare(el.dots, DISC, DISC), s = 13 / (2 * 12.95), m = DISC / 2, phase = still ? 0 : (now / 1200) % 1;
       const dot = (x, y, r, o) => { c.globalAlpha = o; c.beginPath(); c.arc(x, y, r, 0, 7); c.fill(); };
-      c.fillStyle = "#fff";
+      c.fillStyle = markInk;
       const core = still ? g : ramp(.15, .55, g);
       dot(m, m, 4.5 * s * (still ? 1 : .6 + .4 * core), core);
       const out = still ? 1 : 1 - (1 - clamp((g - .25) / .75)) ** 3, seen = still ? g : ramp(.25, .7, g);
@@ -2318,6 +2774,7 @@
       if (longer) measure();
     }
     function frame(now, dt) {
+      if (kind === "learn") tickLearn(now);
       tick(now);
       drawWave(now, dt); drawDisc(now, dt); layout(dt);
       if (isLive()) el.slot.style.opacity = (.6 + .4 * clamp(targetLevel)).toFixed(2);
@@ -2339,9 +2796,11 @@
       return `Microphone: ${s.micName || "Automatic"}` + (s.micFallback && s.micUnavailableName ? `. ${s.micUnavailableName} isn’t available` : "");
     }
 
-    function render(s, st, runaway) {
+    /** Takes the pill over for `next`. True when it was not on screen before. */
+    function become(s, next) {
       const was = kind, fresh = !shown.has("gpill");
-      kind = kindOf(st);
+      kind = next;
+      if (kind !== "learn") learn = null;
       if (fresh) { hover = shut = null; inside = false; open = false; menu = null; menuKey = ""; from = null; startedAt = null; rise.v = rise.vel = spread.v = spread.vel = 0; el.menu.hidden = true; }
       root.hidden = false; // it has no size to measure until then
       if (kind !== was) {
@@ -2350,11 +2809,48 @@
         if (!isLive()) startedAt = null;
         if (kind !== "issue") dismissed = "";
       }
-      ink = getComputedStyle(root).getPropertyValue("--gp-ink").trim() || "#fff";
+      root.classList.toggle("light", s.glassPillSurface === "clear-light" || document.documentElement.dataset.surface === "clear-light");
+      const style = getComputedStyle(root);
+      ink = style.getPropertyValue("--gp-ink").trim() || "#fff";
+      markInk = style.getPropertyValue("--gp-mark").trim() || "#fff";
+      return fresh;
+    }
+
+    let learnings = 0;
+    function renderLearn(s) {
+      const said = learning(s), now = performance.now();
+      const same = JSON.stringify([said, s.wordLearnId, s.wordLearnEpoch, s.glassPillSurface]);
+      if (kind === "learn" && shown.has("gpill") && learn.same === same && !learn.leaving) return; // the same one again
+      const pulses = !calm() && (said.feedback ? said.feedback === "saved" : said.kind !== "confirm");
+      const stays = Number(s.wordLearnDurationMs) || (said.feedback ? 900 : said.kind === "confirm" ? 8000 : 4200);
+      learn = {
+        same, id: said.feedback ? learnings : ++learnings, said, pulses, at: now, resolved: !said.before || calm(), resolveAt: now + HEARD_MS,
+        left: 0, touched: false, leaving: false, ended: false, pulseAt: null, endsAt: 0, then: null,
+        epoch: Number(s.wordLearnEpoch) || undefined,
+      };
+      // Back in, beat and all, by the time the app hides the window.
+      learn.left = Math.max(0, stays - settling() - 40);
+      const fresh = become(s, "learn");
+      makerId = null;
+      el.disc.classList.remove("ring");
+      el.disc.setAttribute("aria-label", "Resonant");
+      el.text.hidden = el.time.hidden = true;
+      el.wave.hidden = el.slot.hidden = false;
+      el.wave.classList.remove("tap");
+      el.slot.className = "rest";
+      el.slot.innerHTML = ""; el.slot.dataset.icon = "";
+      setText(el.status, learnLine(said));
+      measure();
+      if (fresh) { width.v = targetW; width.vel = 0; }
+      aim();
+    }
+
+    function render(s, st, runaway) {
+      const fresh = become(s, kindOf(st));
       const command = kind === "working" && s.mode === "command", id = command ? "command" : s.modelMaker || "";
       if (id !== makerId) { makerId = id; el.mark.innerHTML = command ? SLOT.command : mark(id); }
-      el.disc.classList.toggle("ring", command || (kind === "transfer" && !!s.modelTransfer?.isLoading));
-      el.disc.style.setProperty("--gp-accent", command ? "#fff" : maker(id).tint);
+      el.disc.classList.toggle("ring", command || (kind === "transfer" && !!s.modelTransfer?.isLoading) || !!s.modelStatus?.isLoading);
+      el.disc.style.setProperty("--gp-accent", command ? "var(--gp-mark)" : maker(id).tint);
       el.disc.setAttribute("aria-label", ["Speech model", maker(id).name].filter(Boolean).join(": "));
 
       const say = kind === "done" ? s.doneText || "Pasted" : (isLive() && runaway) || "";
@@ -2386,7 +2882,12 @@
     root.addEventListener("pointermove", (e) => {
       const z = e.target.closest("[data-zone]"), overMenu = e.target.closest("#gp-menu");
       enter(!!(z || overMenu || e.target.closest("#gp-row")));
-      if (overMenu) { clearTimeout(closeTimer); if (open) hover = menu.zone; return; }
+      if (overMenu) {
+        clearTimeout(closeTimer);
+        // A status drop holds its own place; hovering its zone would swap it for the model list.
+        if (open && menu.type !== "modelStatus") hover = menu.zone;
+        return;
+      }
       // Crossing the gaps between zones keeps what is open.
       if (z) setHover(z.dataset.zone); else if (e.target.closest("#gp-row")) clearTimeout(closeTimer); else setHover(null);
     });
@@ -2420,10 +2921,15 @@
       }
       return out;
     }
-    const closeMenu = () => { if (!hover) return false; shut = hover; hover = null; aim(); return true; };
+    // Widths taken before Geist has loaded are another font's: measure again once it is in.
+    document.fonts?.addEventListener("loadingdone", () => { widths.clear(); if (shown.has("gpill")) { measure(); aim(); } });
+    // Text is measured on a canvas, which gets the fallback font until Geist is in. Fetch it
+    // now, and size again anything learned before it arrived.
+    document.fonts?.load('600 12px "Geist Variable"').then(() => { widths.clear(); if (kind === "learn") { measure(); aim(); } }).catch(() => {});
+    const closeMenu = () => { if (!hover || kind === "learn") return false; shut = hover; hover = null; aim(); return true; };
     window.__resonantIndicatorCloseMenu = closeMenu;
     window.__resonantIndicatorModels = (list) => { models = Array.isArray(list) ? list : []; if (hover === "model") aim(); };
-    return { render, frame, regions, closeMenu, report };
+    return { render, renderLearn, recedeLearn, flushLearn, frame, regions, closeMenu, report };
   })();
 
   // Micro styles open this on hover: current mode, microphone and a Stop button.
@@ -2455,12 +2961,17 @@
     $("pill").classList.remove("has-runaway");
     $("runaway-chip").hidden = true;
     setText($("runaway-live"), "");
+    for (const mid of ["mnotch", "medge"]) {
+      $(mid).classList.remove("has-warning");
+      $(`${mid}-warn`).hidden = true;
+    }
   }
 
   function renderDictation(s) {
     const st = String(s.state || "recording");
-    const useCircle = !!s.glassCircleEnabled && st !== "pasteRecovery";
-    const style = useCircle ? "glassCircle" : (DICTATION_SURFACES[s.style] ? s.style : "bottomPill");
+    const resolvedStyle = DICTATION_SURFACES[s.style] ? s.style : "bottomPill";
+    const useCircle = !!s.glassCircleEnabled && st !== "pasteRecovery" && resolvedStyle === "bottomPill" && (s.bottomPillLayout || "glass") === "glass";
+    const style = useCircle ? "glassCircle" : resolvedStyle;
     // The default bottom pill is the Glass Pill. Paste recovery keeps the pill's card, which
     // has room for the snippet and its Copy / Paste / Dismiss buttons.
     const glass = !useCircle && st !== "pasteRecovery" && style === "bottomPill" && (s.bottomPillLayout || "glass") === "glass";
@@ -2565,12 +3076,28 @@
 
   function renderMeeting(s) {
     const id = s.style === "notch" ? "mnotch" : "medge";
+    const otherId = id === "mnotch" ? "medge" : "mnotch";
     const el = $(id);
     const paused = !!s.paused, muted = !!s.muted;
+    const warnMsg = !paused && typeof s.audioHealthWarning === "string" ? s.audioHealthWarning.trim() : "";
     setAccent(s.hue, "recording");
     targetLevel = paused || muted ? 0 : clamp01(s.level);
     live = !paused;
     el.classList.toggle("paused", paused);
+    el.classList.toggle("has-warning", !!warnMsg);
+    $(otherId).classList.remove("has-warning");
+    $(`${otherId}-warn`).hidden = true;
+    const warnEl = $(`${id}-warn`);
+    const warnIco = $(`${id}-warn-ico`);
+    const warnTxt = $(`${id}-warn-text`);
+    if (warnMsg) {
+      if (!warnIco.innerHTML) warnIco.innerHTML = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.4 14 13.2H2L8 2.4Z"/><path d="M8 6.4v3"/><circle cx="8" cy="11.3" r=".55" fill="currentColor" stroke="none"/></svg>';
+      setText(warnTxt, warnMsg);
+      warnEl.hidden = false;
+    } else {
+      setText(warnTxt, "");
+      warnEl.hidden = true;
+    }
     stateClass(el, "phase-", s.phase ? String(s.phase) : "");
     for (const t of el.querySelectorAll(".m-time")) t.textContent = paused ? "Paused" : fmt(s.durationSeconds);
     const title = el.querySelector(".m-title"); if (title) { title.textContent = s.title || ""; title.hidden = !s.title; }
@@ -2601,27 +3128,32 @@
   }
 
   function renderWordLearn(s) {
-    const el = $("learn");
-    const autoLearned = s.wordLearnKind === "autoLearned";
-    $("learn-title").textContent = autoLearned ? "Added to your dictionary" : "Always write it this way?";
-    el.querySelector(".spoken").textContent = s.spoken || "";
-    el.querySelector(".written").textContent = s.written || "";
-    const n = Number(s.count) || 0;
-    el.querySelector(".meta").textContent = autoLearned
-      ? "Resonant auto-learned this spelling from your edit."
-      : n > 1 ? `You’ve corrected this ${n} times.` : "Resonant will use your spelling from now on.";
-    // Confirm: "spoken → written?" with Keep and Skip standing, Never under
-    // the pointer. Auto-learned: the pair alone, Undo under the pointer.
-    const cardEl = el.querySelector(".card");
-    cardEl.classList.remove("absorbing");
-    cardEl.classList.toggle("passive", autoLearned);
-    $("learn-ask").hidden = autoLearned;
-    $("learn-save").hidden = autoLearned;
-    $("learn-dismiss").hidden = autoLearned;
-    $("learn-suppress").hidden = autoLearned;
-    $("learn-undo").hidden = !autoLearned;
     live = false; targetLevel = 0;
+    // The Glass Pill says it itself; every other look uses the card.
+    if (s.style === "bottomPill" && (s.bottomPillLayout || "glass") === "glass" && !s.glassCircleEnabled) {
+      glassPill.renderLearn(s);
+      show(["gpill"]);
+      return;
+    }
+    const el = $("learn"), m = learning(s), confirm = m.kind === "confirm" && !m.feedback;
+    $("learn-ico").innerHTML = LEARN_ICONS[m.icon];
+    $("learn-title").textContent = m.label;
+    const n = Number(s.count) || 0;
+    el.querySelector(".meta").textContent = m.scope || (confirm && n > 1 ? `Corrected ${n} times` : "");
+    el.querySelector(".spoken").textContent = m.before;
+    el.querySelector(".written").textContent = m.after;
+    el.querySelector(".pair svg").toggleAttribute("hidden", !m.before);
+    const pair = $("learn-pair");
+    pair.hidden = !m.after;
+    // Confirm: Keep and Skip stand, Never comes out under the pointer. Learned: Undo.
+    el.querySelector(".card").classList.remove("absorbing");
+    for (const id of ["learn-save", "learn-dismiss", "learn-suppress"]) $(id).hidden = !confirm;
+    $("learn-undo").hidden = confirm || !!m.feedback;
+    $("learn-undo").dataset.action = m.undo;
     show(["learn"]);
+    // Side by side while both fit whole; otherwise before over after.
+    pair.classList.remove("tall");
+    pair.classList.toggle("tall", !!m.before && [...pair.querySelectorAll("s, b")].some((x) => x.scrollWidth > x.clientWidth));
     // The whisper draws no countdown; the host times it (wordLearnDurationMs).
     startCountdown($("learn-bar"), 0, el);
   }
@@ -2686,6 +3218,8 @@
     let s = input;
     if (typeof s === "string") { try { s = JSON.parse(s); } catch { return; } }
     if (!s || typeof s !== "object") return;
+    glassPill.flushLearn();
+    if (s.kind !== "wordLearn" || !s.wordLearnFeedback) learnActed = false;
     current = s;
     if (s.kind !== "dictation") clearDictationExtras();
     switch (s.kind) {
@@ -2755,15 +3289,29 @@
     const b = e.target.closest?.("[data-action]");
     if (!b || !b.dataset.action) return;
     const action = b.dataset.action;
-    if (action === "wordLearn.save" || action === "wordLearn.undo") {
+    if (action.startsWith("wordLearn.")) {
+      if (learnActed) return;
+      learnActed = true;
+    }
+    if (action === "wordLearn.save" || action === "wordLearn.undo" || action === "wordLearn.undoEdit") {
       $("learn")?.querySelector(".card")?.classList.add("absorbing");
     }
+    const learnEpoch = Number(current.wordLearnEpoch) || undefined;
     const extra = action.startsWith("wordLearn.")
-      ? { spoken: current.spoken, written: current.written }
+      ? {
+          spoken: current.spoken,
+          written: current.written,
+          eventId: (action === "wordLearn.undoEdit" || action === "wordLearn.undo") ? current.wordLearnId || undefined : undefined,
+          ...(learnEpoch ? { epoch: learnEpoch } : {}),
+        }
       : action === "command.openReply"
         ? { itemId: current.commandItemId || null }
-        : {};
-    post({ indicatorAction: action, ...extra });
+        : b.dataset.modelId
+          ? { modelId: b.dataset.modelId }
+          : {};
+    const send = () => post({ indicatorAction: action, ...extra });
+    if ((action === "wordLearn.suppress" || action === "wordLearn.dismiss") && glassPill.recedeLearn(send)) return;
+    send();
   });
 
   // Escape closes Popovers first without canceling live dictation
@@ -2776,7 +3324,15 @@
       queueRegions(true);
       return;
     }
-    if (shown.has("learn")) post({ indicatorAction: "wordLearn.dismiss" });
+    if (shown.has("learn") || current.kind === "wordLearn") {
+      e.preventDefault();
+      if (!learnActed && !current.wordLearnFeedback) {
+        learnActed = true;
+        const learnEpoch = Number(current.wordLearnEpoch) || undefined;
+        post({ indicatorAction: "wordLearn.dismiss", ...(learnEpoch ? { epoch: learnEpoch } : {}) });
+      }
+      return;
+    }
     else if (shown.has("hint")) post({ indicatorAction: "pasteHint.dismiss" });
     else if (shown.has("notice")) post({ indicatorAction: "notice.dismiss" });
     else if (shown.has("cmd-reply")) post({ indicatorAction: "command.dismissReply" });
@@ -2812,92 +3368,118 @@
   });
 
   let orbDrag = null;
+  function stopOrbDrag(cancelled) {
+    if (!orbDrag) return;
+    const d = orbDrag;
+    if (d.raf) cancelAnimationFrame(d.raf);
+    orbDrag = null;
+    queueRegions(true);
+    if (d.moved) {
+      post({ indicatorDrag: cancelled ? "cancel" : "end" });
+      return true;
+    }
+    return false;
+  }
   $("orb").addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
-    orbDrag = { sx: e.screenX, sy: e.screenY, moved: false };
+    orbDrag = { sx: e.screenX, sy: e.screenY, moved: false, raf: 0 };
     $("orb").setPointerCapture?.(e.pointerId);
     queueRegions(true);
   });
   $("orb").addEventListener("pointermove", (e) => {
     if (!orbDrag) return;
-    if (Math.hypot(e.screenX - orbDrag.sx, e.screenY - orbDrag.sy) > 5) orbDrag.moved = true;
+    if (!orbDrag.moved && Math.hypot(e.screenX - orbDrag.sx, e.screenY - orbDrag.sy) > 5) {
+      orbDrag.moved = true;
+      post({ indicatorDrag: "start", dragTarget: "orb" });
+    }
+    if (orbDrag.moved && !orbDrag.raf) {
+      orbDrag.raf = requestAnimationFrame(() => {
+        if (orbDrag) {
+          orbDrag.raf = 0;
+          post({ indicatorDrag: "move" });
+        }
+      });
+    }
   });
-  $("orb").addEventListener("pointerup", (e) => {
+  $("orb").addEventListener("pointerup", () => {
     if (!orbDrag) return;
-    const moved = orbDrag.moved;
-    orbDrag = null;
-    queueRegions(true);
-    if (moved) {
-      const aw = Math.max(800, screen.availWidth || 1920), ah = Math.max(600, screen.availHeight || 1080);
-      const nx = Math.max(0.02, Math.min(0.98, e.screenX / aw));
-      const ny = Math.max(0.05, Math.min(0.95, 1.0 - (e.screenY / ah)));
-      post({ indicatorAction: "orb.move", x: nx, y: ny });
-    } else {
+    if (!stopOrbDrag(false)) {
       post({ indicatorAction: current.state === "idle" ? "startDictation" : "dictation.stop" });
     }
   });
 
   let dragActive = false;
-  function bindDragOrClick(el, ignoreSelector, actionName, clickAction, onMoved) {
+  /** `canDrag` is asked as the pointer moves: while it says no, a press can only be a click. */
+  function bindDragOrClick(el, ignoreSelector, dragTarget, clickAction, onMoved, canDrag = () => true) {
     let drag = null;
+    const finishDrag = (cancelled) => {
+      if (!drag) return null;
+      const d = drag;
+      if (d.raf) cancelAnimationFrame(d.raf);
+      drag = null;
+      dragActive = false;
+      el.classList.remove("dragging");
+      queueRegions(true);
+      if (d.moved) post({ indicatorDrag: cancelled ? "cancel" : "end" });
+      return d;
+    };
     el.addEventListener("pointerdown", (e) => {
       if (e.button !== 0 || (ignoreSelector && e.target.closest?.(ignoreSelector))) return;
-      drag = { sx: e.screenX, sy: e.screenY, wx: window.screenX, wy: window.screenY, moved: false };
+      drag = { sx: e.screenX, sy: e.screenY, moved: false, draggedBeyondSlop: false, raf: 0 };
       el.setPointerCapture?.(e.pointerId);
       dragActive = true;
       queueRegions(true);
     });
     el.addEventListener("pointermove", (e) => {
       if (!drag) return;
-      if (Math.hypot(e.screenX - drag.sx, e.screenY - drag.sy) > 5) {
+      const pastSlop = Math.hypot(e.screenX - drag.sx, e.screenY - drag.sy) > 5;
+      if (pastSlop) drag.draggedBeyondSlop = true;
+      if (!drag.moved && !canDrag()) return;
+      if (!drag.moved && pastSlop) {
         drag.moved = true;
         el.classList.add("dragging");
+        post({ indicatorDrag: "start", dragTarget });
+      }
+      if (drag.moved && !drag.raf) {
+        drag.raf = requestAnimationFrame(() => {
+          if (drag) {
+            drag.raf = 0;
+            post({ indicatorDrag: "move" });
+          }
+        });
       }
     });
-    el.addEventListener("pointerup", (e) => {
-      if (!drag) return;
-      const d = drag;
-      const moved = d.moved;
-      drag = null;
-      dragActive = false;
-      el.classList.remove("dragging");
-      queueRegions(true);
-      if (moved) {
-        // The host places the window at workArea + (workArea - window) * n, so
-        // normalise the window's new top-left (not the cursor) to keep the
-        // surface under the pointer instead of jumping toward the screen centre.
-        const left = Number(screen.availLeft) || 0, top = Number(screen.availTop) || 0;
-        const spanX = (screen.availWidth || 1920) - innerWidth;
-        const spanY = (screen.availHeight || 1080) - innerHeight;
-        const wx = d.wx + (e.screenX - d.sx) - left;
-        const wy = d.wy + (e.screenY - d.sy) - top;
-        const nx = Math.max(0.02, Math.min(0.98, spanX > 0 ? wx / spanX : 0.5));
-        const ny = Math.max(0.02, Math.min(0.98, spanY > 0 ? wy / spanY : 0.5));
-        post({ indicatorAction: actionName, x: nx, y: ny });
+    el.addEventListener("pointerup", () => {
+      const d = finishDrag(false);
+      if (!d) return;
+      if (d.moved) {
         onMoved?.();
-      } else if (clickAction) {
+      } else if (!d.draggedBeyondSlop && clickAction) {
         const act = clickAction();
         if (act) post({ indicatorAction: act });
       }
     });
-    el.addEventListener("pointercancel", () => { drag = null; dragActive = false; el.classList.remove("dragging"); queueRegions(true); });
+    el.addEventListener("pointercancel", () => { finishDrag(true); });
+    el.addEventListener("lostpointercapture", () => { finishDrag(true); });
   }
   bindDragOrClick(
     $("pill").querySelector(".body"),
     "button, .pill-btn, .mic-chip, .model-chip, .x",
-    "pill.move",
+    "pill",
     () => (current.state === "idle" && !current.modelTransfer ? "startDictation" : null)
   );
   bindDragOrClick(
     $("circle-orb"),
     null,
-    "circle.move",
-    () => (current.state === "idle" ? "startDictation" : (current.state === "recording" || current.state === "listening" ? "dictation.stop" : null))
+    "circle",
+    () => (current.state === "idle" ? "startDictation" : (current.state === "recording" || current.state === "listening" ? "dictation.stop" : null)),
+    null,
+    () => !current.glassCirclePositionPinned
   );
   // The Glass Pill moves the same way (#220). Its disc and mic slot keep their menus, and a
   // drag must not also count as the click that locks or stops the dictation.
   let gpillJustDragged = false;
-  bindDragOrClick($("gp-row"), "#gp-disc, #gp-slot", "pill.move", null, () => { gpillJustDragged = true; });
+  bindDragOrClick($("gp-row"), "#gp-disc, #gp-slot", "pill", null, () => { gpillJustDragged = true; });
   $("gp-row").addEventListener("click", (e) => {
     if (!gpillJustDragged) return;
     gpillJustDragged = false;
@@ -2905,7 +3487,7 @@
   }, true);
   $("gp-row").addEventListener("pointerdown", () => { gpillJustDragged = false; }, true);
 
-  $("orb").addEventListener("lostpointercapture", () => { orbDrag = null; queueRegions(true); });
+  $("orb").addEventListener("lostpointercapture", () => { stopOrbDrag(true); });
 
   // Hit-testing interactive regions so transparent background passes clicks through
   let regionsTimer = null, lastRegions = "";
@@ -2924,9 +3506,20 @@
         if (r.width && r.height) rects.push({ x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) });
       }
       if (id === "circle" && getComputedStyle($("circle-bar")).pointerEvents !== "none") {
-        // Orb, gap and bar as one region so moving from the orb to the bar keeps hover.
-        const r = el.getBoundingClientRect();
-        if (r.width && r.height) rects.push({ x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) });
+        // Orb, gap and bar as one region so moving from the orb to the bar keeps hover. Measured
+        // from the controls: #circle's own box is as wide as the click-through status chip and
+        // ignores how far the controls slid in from the window edge.
+        const parts = [...el.querySelectorAll(".circle-orb, .circle-bar, .circle-err, .circle-pop")]
+          .filter((p) => p.offsetParent !== null)
+          .map((p) => p.getBoundingClientRect());
+        if (parts.length) {
+          const x = Math.round(Math.min(...parts.map((p) => p.left))), y = Math.round(Math.min(...parts.map((p) => p.top)));
+          rects.push({
+            x, y,
+            width: Math.round(Math.max(...parts.map((p) => p.right))) - x,
+            height: Math.round(Math.max(...parts.map((p) => p.bottom))) - y,
+          });
+        }
       }
       if (id === "orb") {
         // The canvas is 2.8x the ball (glow and shadow). Only the ball takes clicks, or the
@@ -2962,9 +3555,11 @@
     $(id).addEventListener("mouseenter", () => queueRegions(true));
     $(id).addEventListener("mouseleave", () => queueRegions(true));
   }
+  // The circle scales in and its orb grows while recording: measure again at the final size.
+  $("circle").addEventListener("transitionend", () => queueRegions());
   // The whisper widens under the pointer (or focus) to show its quiet action.
   for (const type of ["mouseenter", "mouseleave", "focusin", "focusout", "transitionend"]) {
-    $("learn").addEventListener(type, () => queueRegions(true));
+    $("learn").addEventListener(type, () => { queueRegions(true); setTimeout(glassPill.report); });
   }
 
   // The notice gets no further updates, so measure again once it has slid into place.
@@ -3085,7 +3680,10 @@
       { kind: "dictation", style: "glassOrb", glassOrbSize: "large", glassOrbTint: "indigo", glassOrbOpacity: .95, state: "recording" },
       { kind: "meeting", style: "notch", phase: "recording", title: "Weekly product sync", durationSeconds: 754, muted: false, paused: false },
       { kind: "meeting", style: "screenEdge", phase: "recording", title: "Design review", durationSeconds: 3725, muted: true, paused: false },
-      { kind: "wordLearn", wordLearnKind: "confirm", spoken: "resonance", written: "Resonant", count: 3 },
+      { kind: "wordLearn", style: "bottomPill", wordLearnKind: "confirm", spoken: "resonance", written: "Resonant", count: 3 },
+      { kind: "wordLearn", style: "bottomPill", wordLearnKind: "autoLearned", spoken: "kuber netes", written: "Kubernetes", wordLearnAppName: "Slack" },
+      { kind: "wordLearn", style: "bottomPill", wordLearnKind: "editLearned", spoken: "I will send it", written: "I’ll send it", wordLearnAppName: "Slack", wordLearnId: "demo" },
+      { kind: "wordLearn", style: "notch", wordLearnKind: "editLearned", spoken: "I will send it", written: "I’ll send it", wordLearnAppName: "Slack", wordLearnId: "demo" },
       { kind: "pasteHint", text: "Copied to clipboard. Press Ctrl+V to paste." },
       { kind: "notice", noticeTitle: "Recording saved to History", noticeDetail: "No voice detected for 1 minute", noticeSaved: true },
     ];

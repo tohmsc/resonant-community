@@ -209,7 +209,8 @@ struct GlassPillDiscMark: View {
             if let fixedFrame {
                 Self.draw(vendor: vendor, frame: fixedFrame, ink: palette.ink)
             } else if isWorking || isExiting {
-                TimelineView(.animation) { context in
+                let interval = SystemLoadMonitor.shared.level.animationInterval(1.0 / 30.0)
+                TimelineView(.animation(minimumInterval: interval, paused: reduceMotion && !isExiting)) { context in
                     Self.draw(vendor: vendor, frame: frame(at: context.date), ink: palette.ink)
                 }
             } else {
@@ -333,9 +334,9 @@ struct GlassPillIssue: Equatable, Sendable {
     /// Keeps the drop open by default without needing pointer hover.
     var staysOpen: Bool = false
 
-    /// True when the issue drop renders a clickable control (fix button or dismiss button).
+    /// True when the issue drop renders a clickable control (a footer tile or the corner dismiss).
     var isInteractive: Bool {
-        solution != nil || showsDismiss
+        hasActionTiles || showsDismiss
     }
 
     static func makeDetectedMeeting(
@@ -376,7 +377,8 @@ struct GlassPillIssue: Equatable, Sendable {
         mics: [MicSwitcherOption] = [],
         pasteRecovery: PasteRecoveryContext? = nil,
         fallbackModel: ModelSwitchFallbackOption? = nil,
-        activeModelDownloadTarget: (id: String, name: String, isDownloaded: Bool, sizeLabel: String)? = nil
+        activeModelDownloadTarget: (id: String, name: String, isDownloaded: Bool, sizeLabel: String)? = nil,
+        isRecordingActive: Bool = false
     ) -> GlassPillIssue {
         if subtype == .paste, let pasteRecovery {
             let copyLabel = pasteRecovery.didUserExplicitlyCopy ? "Copied" : "Copy"
@@ -468,7 +470,9 @@ struct GlassPillIssue: Equatable, Sendable {
         }
 
         return GlassPillIssue(
-            message: shortMessage(card.title, subtype: subtype),
+            message: isRecordingActive
+                ? recordingMessage(card.title, subtype: subtype, rawMessage: message)
+                : shortMessage(card.title, subtype: subtype),
             solution: solution(
                 card,
                 subtype: subtype,
@@ -545,13 +549,13 @@ struct GlassPillIssue: Equatable, Sendable {
                 staysOpen: true
             )
 
-        case .downloadingForNext(_, let modelName, let progress, let currentModelName):
+        case .downloadingForNext(_, let modelName, let isLoading, let progress, let currentModelName):
             return GlassPillIssue(
-                message: "Downloading \(modelName) for next",
+                message: isLoading ? "Loading \(modelName) for next" : "Downloading \(modelName) for next",
                 detail: currentModelName.map { "Continuing with \($0)" },
                 solution: nil,
-                progress: progress,
-                isIndeterminateProgress: progress == nil,
+                progress: isLoading ? nil : progress,
+                isIndeterminateProgress: isLoading || progress == nil,
                 showsDismiss: true,
                 staysOpen: false
             )
@@ -573,6 +577,42 @@ struct GlassPillIssue: Equatable, Sendable {
             return "The model isn’t ready"
         default:
             return title
+        }
+    }
+
+    /// A warning while a meeting keeps recording. The first words say the
+    /// recording is still running, so a hazard never reads as "stopped".
+    /// Two lines at most: device names are shortened to fit.
+    private static func recordingMessage(
+        _ title: String,
+        subtype: NotchOverlayState.ErrorSubtype?,
+        rawMessage: String
+    ) -> String {
+        switch subtype {
+        case .meetingSystemAudio:
+            if rawMessage.lowercased().contains("not hearing") {
+                return "Still recording. No call audio detected"
+            }
+            return "Recording you, not others"
+        case .microphone:
+            if let device = DictationMicrophoneGuidance.silentMicrophoneDeviceName(in: rawMessage) {
+                if device == "your microphone" {
+                    return "Still recording. No sound from your mic"
+                }
+                let compact = MicLabelFormatter.compactName(device)
+                return "Still recording. No sound from \(compact.isEmpty ? device : compact)"
+            }
+            let short = shortMessage(title, subtype: subtype)
+            if short == "Microphone access is off" || title == "No microphone found" {
+                return short
+            }
+            if rawMessage.lowercased().contains("isn't responding")
+                || rawMessage.lowercased().contains("isn’t responding") {
+                return "Still recording. Mic isn’t responding"
+            }
+            return short
+        default:
+            return shortMessage(title, subtype: subtype)
         }
     }
 
@@ -629,105 +669,233 @@ struct GlassPillIssue: Equatable, Sendable {
         return mics.first { !$0.isSelected && !lowered.contains($0.name.lowercased()) }
     }
 
-    /// The drop's size: one line of message (two for a long one) over optional detail, progress, and fixes.
+    // MARK: Layout
+
+    /// Every measure of the drop, shared by the view and its tests. The
+    /// footer tiles sit one gutter inside the drop, so their corner is the
+    /// drop's less that gutter: 13 − 5 = 8, concentric.
+    enum LayoutMetrics {
+        static let footerGutter: CGFloat = 5
+        static let tileCornerRadius: CGFloat = GlassPillMenuGeometry.cornerRadius - footerGutter
+        static let tileHeight: CGFloat = 34
+        static let tileGap: CGFloat = 5
+        /// Inside a tile: the label's side padding, and an icon's slot and gap.
+        static let tileHorizontalPadding: CGFloat = 10
+        static let tileIconWidth: CGFloat = 14
+        static let tileIconSpacing: CGFloat = 5
+
+        static let headerHorizontalInset: CGFloat = 12
+        static let headerTopInset: CGFloat = 11
+        /// Under the text or the track when there are no tiles.
+        static let infoBottomInset: CGFloat = 11
+        static let detailGap: CGFloat = 3
+        static let detailLineHeight: CGFloat = 14
+        static let maxMessageLines = 2
+        static let maxDetailLines = 2
+        static let progressGap: CGFloat = 8
+        static let progressTrackHeight: CGFloat = GlassPillIssueProgress.trackHeight
+        /// Between the percentage and the text that shares its row.
+        static let percentGap: CGFloat = 8
+        /// Between the text (or the track) and the tiles.
+        static let actionGap: CGFloat = 10
+
+        /// The corner `×`: its hit area, the disc it shows on hover, and how
+        /// far the hit area sits from the drop's top and trailing edges.
+        static let dismissHitSize: CGFloat = 24
+        static let dismissHoverDisc: CGFloat = 22
+        static let dismissEdgeInset: CGFloat = 6
+        static let dismissClearance: CGFloat = 6
+        /// What the `×` takes from the message's column: 24.
+        static let dismissReservation: CGFloat =
+            dismissEdgeInset + dismissHitSize + dismissClearance - headerHorizontalInset
+
+        /// Never narrower than the listening pill it grew from.
+        static let minWidth: CGFloat = GlassPillMetrics.listeningWidth
+        static let maxWidth: CGFloat = 268
+        /// Only two long actions may widen the drop this far.
+        static let maxExpandedWidth: CGFloat = 300
+    }
+
     static let font = NSFont.systemFont(ofSize: 12, weight: .medium)
     static let detailFont = NSFont.systemFont(ofSize: 11, weight: .regular)
+    static let buttonFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+    static let percentFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
     static let lineHeight: CGFloat = 15
-    static let detailHeight: CGFloat = 16
-    static let progressRowHeight: CGFloat = 18
-    /// The widest the message may run: the menu less its padding, the rows'
-    /// insets, and the hazard's slot.
-    static var messageWidth: CGFloat {
-        GlassPillMenuGeometry.width - 2 * GlassPillMenuGeometry.padding - 2 * GlassPillMenuGeometry.rowInset
-            - GlassPillMetrics.disc - GlassPillMetrics.gap
+    static let measureSlack: CGFloat = 2
+
+    private static func naturalLineHeight(_ font: NSFont) -> CGFloat {
+        font.ascender - font.descender + font.leading
     }
 
-    var lines: Int {
-        let bounds = (message as NSString).boundingRect(
-            with: CGSize(width: Self.messageWidth, height: 200),
+    /// "100%" in tabular digits: the percentage's slot never changes width.
+    static let percentWidth: CGFloat = ceil(("100%" as NSString).size(withAttributes: [.font: percentFont]).width)
+
+    private static func singleLineWidth(_ text: String, font: NSFont) -> CGFloat {
+        ceil((text as NSString).size(withAttributes: [.font: font]).width)
+    }
+
+    private static func lineCount(_ text: String, font: NSFont, width: CGFloat, limit: Int) -> Int {
+        let bounds = (text as NSString).boundingRect(
+            with: CGSize(width: max(1, width), height: 400),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: Self.font]
+            attributes: [.font: font]
         )
-        let natural = ceil(Self.font.ascender - Self.font.descender + Self.font.leading)
-        return min(2, max(1, Int((bounds.height / natural).rounded())))
+        return min(limit, max(1, Int((bounds.height / ceil(naturalLineHeight(font))).rounded())))
     }
 
-    var messageRowHeight: CGFloat {
-        GlassPillMenuGeometry.rowHeight + CGFloat(lines - 1) * Self.lineHeight
+    /// What a tile needs to show its label (and icon) whole.
+    static func tileNaturalWidth(for solution: Solution) -> CGFloat {
+        singleLineWidth(solution.label, font: buttonFont)
+            + (solution.icon == nil ? 0 : LayoutMetrics.tileIconWidth + LayoutMetrics.tileIconSpacing)
+            + 2 * LayoutMetrics.tileHorizontalPadding
+    }
+
+    var hasDetail: Bool {
+        detail?.isEmpty == false
     }
 
     var hasProgressRow: Bool {
         progress != nil || isIndeterminateProgress
     }
 
-    var hasButtonRow: Bool {
-        solution != nil || secondarySolution != nil || showsDismiss
+    /// The footer: one tile per action. The dismiss is not part of it; it
+    /// sits in the header's corner and never makes a row of its own.
+    var hasActionTiles: Bool {
+        solution != nil || secondarySolution != nil
     }
 
-    private static func buttonWidth(for solution: Solution) -> CGFloat {
-        let labelWidth = ceil((solution.label as NSString).size(withAttributes: [.font: Self.buttonFont]).width)
-        let iconWidth: CGFloat = solution.icon == nil ? 0 : 14
-        return labelWidth + iconWidth + 2 * GlassPillMetrics.gap
+    /// The actions in the order their tiles are drawn.
+    var actions: [Solution] {
+        [solution, secondarySolution].compactMap { $0 }
     }
 
-    /// The drop hugs what it says, up to the menu's 233 (or slightly wider when
-    /// pairing two actions + dismiss): a short problem gets a small drop.
-    var size: CGSize {
-        let chrome = 2 * GlassPillMenuGeometry.padding + 2 * GlassPillMenuGeometry.rowInset
-        let hasSeparateProgressAndButtons = hasProgressRow && hasButtonRow
-        let detailRowHeight: CGFloat = (detail?.isEmpty == false) ? Self.detailHeight : 0
-        let progressHeight: CGFloat = hasSeparateProgressAndButtons ? Self.progressRowHeight : 0
-        let actionRowHeight: CGFloat = (hasProgressRow || hasButtonRow) ? GlassPillMenuGeometry.rowHeight : 0
+    /// The drop as it is drawn: its size, how its text wraps, and where each
+    /// part sits. The view lays out from these numbers and nothing else.
+    struct Layout: Equatable, Sendable {
+        var size: CGSize
+        var messageLines: Int
+        var detailLines: Int
+        /// The column the message wraps in: the drop less its insets, the
+        /// `×` when there is one, and the percentage when it sits beside it.
+        var messageColumnWidth: CGFloat
+        /// The column the detail wraps in (less the percentage beside it).
+        var detailColumnWidth: CGFloat
+        /// A determinate download shows its percentage at the trailing end
+        /// of the detail's first line, or of the message's when there is no
+        /// detail (`percentInHeader`). Never a row of its own.
+        var showsPercent: Bool
+        var percentInHeader: Bool
+        /// One width per tile, in the order of `actions`.
+        var tileWidths: [CGFloat]
 
-        let text = (message as NSString).boundingRect(
-            with: CGSize(width: Self.messageWidth, height: 200),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: Self.font]
-        ).width
-        let detailTextWidth: CGFloat = if let detail, !detail.isEmpty {
-            ceil((detail as NSString).size(withAttributes: [.font: Self.detailFont]).width)
-        } else {
-            0
-        }
+        var messageHeight: CGFloat { CGFloat(messageLines) * GlassPillIssue.lineHeight }
+        var detailHeight: CGFloat { CGFloat(detailLines) * LayoutMetrics.detailLineHeight }
 
-        let primaryFixWidth: CGFloat = solution.map(Self.buttonWidth) ?? 0
-        let secondaryFixWidth: CGFloat = secondarySolution.map(Self.buttonWidth) ?? 0
-        let buttonsWidth: CGFloat = {
-            var total = primaryFixWidth
-            if secondaryFixWidth > 0 {
-                total += (total > 0 ? GlassPillMetrics.gap : 0) + secondaryFixWidth
-            }
-            if showsDismiss {
-                total += (total > 0 ? GlassPillMetrics.gap : 0) + GlassPillMetrics.disc
-            }
-            return total
-        }()
-        let progressWidth: CGFloat = hasProgressRow
-            ? GlassPillIssueProgress.width + (!hasButtonRow && showsDismiss ? (GlassPillMetrics.gap + GlassPillMetrics.disc) : 0)
+        /// The middle of each part, down from the drop's top edge.
+        var messageCentreY: CGFloat = 0
+        var detailCentreY: CGFloat = 0
+        var progressCentreY: CGFloat = 0
+        var tilesCentreY: CGFloat = 0
+    }
+
+    var layout: Layout {
+        typealias M = LayoutMetrics
+        let actions = actions
+        let naturals = actions.map(Self.tileNaturalWidth)
+        let tileChrome = 2 * M.footerGutter + CGFloat(max(0, naturals.count - 1)) * M.tileGap
+
+        // Two tiles split the footer evenly while both labels fit that way
+        // inside the widest drop; past that each takes what its label needs.
+        let evenTilesWidth = CGFloat(naturals.count) * (naturals.max() ?? 0) + tileChrome
+        let tilesWidth: CGFloat = naturals.isEmpty
+            ? 0
+            : (evenTilesWidth <= M.maxExpandedWidth ? evenTilesWidth : naturals.reduce(0, +) + tileChrome)
+        let maxWidth = naturals.count > 1
+            ? min(M.maxExpandedWidth, max(M.maxWidth, ceil(tilesWidth)))
+            : M.maxWidth
+
+        let textChrome = 2 * M.headerHorizontalInset
+        let dismissReserve: CGFloat = showsDismiss ? M.dismissReservation : 0
+        let showsPercent = progress != nil
+        let percentInHeader = showsPercent && !hasDetail
+        let percentReserve: CGFloat = showsPercent ? Self.percentWidth + M.percentGap : 0
+        let headerReserve = dismissReserve + (percentInHeader ? percentReserve : 0)
+        let detailReserve = percentInHeader ? 0 : percentReserve
+
+        let messageNeeds = Self.singleLineWidth(message, font: Self.font) + Self.measureSlack + textChrome + headerReserve
+        let detailNeeds: CGFloat = hasDetail
+            ? Self.singleLineWidth(detail ?? "", font: Self.detailFont) + Self.measureSlack + textChrome + detailReserve
             : 0
-        let controlsWidth = max(buttonsWidth, progressWidth)
+        let width = min(maxWidth, ceil(max(M.minWidth, messageNeeds, detailNeeds, tilesWidth)))
 
-        let maxAllowedMenuWidth: CGFloat = secondarySolution != nil
-            ? min(300, max(GlassPillMenuGeometry.width, ceil(controlsWidth) + Self.measureSlack + chrome))
-            : GlassPillMenuGeometry.width
-        let maxContentWidth = (detail != nil || secondarySolution != nil || hasSeparateProgressAndButtons)
-            ? (maxAllowedMenuWidth - chrome)
-            : Self.messageWidth
+        let messageColumn = width - textChrome - headerReserve
+        let detailColumn = width - textChrome - detailReserve
+        let messageLines = Self.lineCount(message, font: Self.font, width: messageColumn, limit: M.maxMessageLines)
+        let detailLines = hasDetail
+            ? Self.lineCount(detail ?? "", font: Self.detailFont, width: detailColumn, limit: M.maxDetailLines)
+            : 0
 
-        let content = min(
-            maxContentWidth,
-            ceil(max(text, detailTextWidth, controlsWidth)) + Self.measureSlack
+        var result = Layout(
+            size: .zero,
+            messageLines: messageLines,
+            detailLines: detailLines,
+            messageColumnWidth: messageColumn,
+            detailColumnWidth: detailColumn,
+            showsPercent: showsPercent,
+            percentInHeader: percentInHeader,
+            tileWidths: Self.tileWidths(naturals: naturals, footerWidth: width - 2 * M.footerGutter)
         )
-        let computedWidth = lines > 1
-            ? maxAllowedMenuWidth
-            : min(maxAllowedMenuWidth, chrome + content)
-        return CGSize(
-            width: computedWidth,
-            height: messageRowHeight + detailRowHeight + progressHeight + actionRowHeight + 2 * GlassPillMenuGeometry.padding
-        )
+
+        var y = M.headerTopInset
+        result.messageCentreY = y + result.messageHeight / 2
+        y += result.messageHeight
+        if hasDetail {
+            y += M.detailGap
+            result.detailCentreY = y + result.detailHeight / 2
+            y += result.detailHeight
+        }
+        if hasProgressRow {
+            y += M.progressGap
+            result.progressCentreY = y + M.progressTrackHeight / 2
+            y += M.progressTrackHeight
+        }
+        if hasActionTiles {
+            y += M.actionGap
+            result.tilesCentreY = y + M.tileHeight / 2
+            y += M.tileHeight + M.footerGutter
+        } else {
+            y += M.infoBottomInset
+        }
+        result.size = CGSize(width: width, height: y)
+        return result
     }
 
-    static let buttonFont = NSFont.systemFont(ofSize: 11, weight: .semibold)
+    /// Splits the footer between its tiles: evenly when every label fits
+    /// that way, otherwise by what each label needs.
+    private static func tileWidths(naturals: [CGFloat], footerWidth: CGFloat) -> [CGFloat] {
+        guard !naturals.isEmpty else { return [] }
+        let count = CGFloat(naturals.count)
+        let inner = footerWidth - (count - 1) * LayoutMetrics.tileGap
+        let even = inner / count
+        if (naturals.max() ?? 0) <= even { return naturals.map { _ in even } }
+        let total = naturals.reduce(0, +)
+        if total <= inner {
+            let spare = (inner - total) / count
+            return naturals.map { $0 + spare }
+        }
+        return naturals.map { $0 * inner / total }
+    }
+
+    /// How many lines the message takes in its column: two at most.
+    var lines: Int {
+        layout.messageLines
+    }
+
+    /// The drop hugs what it says, from the pill's own width up to 268 (300
+    /// for two long actions).
+    var size: CGSize {
+        layout.size
+    }
 
     /// How much of the content shows while the drop grows to `full`: none
     /// until it is nearly wide and tall enough, all once it is.
@@ -739,7 +907,6 @@ struct GlassPillIssue: Equatable, Sendable {
         }
         return ramp(drop.width / full.width, 0.8, 0.95) * ramp(drop.height / full.height, 0.7, 0.92)
     }
-    static let measureSlack: CGFloat = 5
 }
 
 /// The hazard in the right disc, centred on its ink rather than its box (a
@@ -894,23 +1061,104 @@ struct GlassPillCopyButton: View {
     }
 }
 
-/// Compact monochrome close button paired with meeting issues/warnings so the
-/// user can dismiss a drop explicitly without getting stuck.
+/// A footer action in a problem's drop: a chunky tile one gutter inside the
+/// drop, its corner concentric with the drop's. The first action is solid
+/// (the ink inverted); a second one beside it is recessed into the glass.
+struct GlassPillIssueActionTile: View {
+    enum Prominence: Equatable, Sendable {
+        case primary
+        case secondary
+    }
+
+    let label: String
+    var icon: String? = nil
+    var prominence: Prominence = .primary
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.glassPillPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private typealias M = GlassPillIssue.LayoutMetrics
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: M.tileCornerRadius, style: .continuous)
+        let isPrimary = prominence == .primary
+        Button(action: action) {
+            HStack(spacing: M.tileIconSpacing) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 11, weight: .semibold))
+                        .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+                }
+                Text(label)
+                    .font(.system(size: 11.5, weight: isPrimary ? .semibold : .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .foregroundStyle(isPrimary ? palette.issueTileText : palette.primary)
+            .padding(.horizontal, M.tileHorizontalPadding)
+            .frame(maxWidth: .infinity)
+            .frame(height: M.tileHeight)
+            .background(shape.fill(fill(isPrimary: isPrimary)))
+            .overlay {
+                if !isPrimary {
+                    shape.strokeBorder(palette.fixBorder, lineWidth: 0.5)
+                }
+            }
+            .contentShape(shape)
+        }
+        .buttonStyle(GlassPillIssueTileButtonStyle(reduceMotion: reduceMotion))
+        .overlay {
+            AlwaysActiveHoverOverlay { hovering, _ in isHovered = hovering }
+        }
+        .clickableCursor()
+        .accessibilityLabel(label)
+    }
+
+    private func fill(isPrimary: Bool) -> Color {
+        if isPrimary {
+            return isHovered ? palette.issueTileFillHover : palette.issueTileFill
+        }
+        return isHovered ? palette.fixFillHover : palette.fixFill
+    }
+}
+
+/// A tile gives a little under the pointer: it sinks a hair and dims. With
+/// Reduce Motion it only dims.
+private struct GlassPillIssueTileButtonStyle: ButtonStyle {
+    let reduceMotion: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.86 : 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.985 : 1)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+/// The quiet `×` in the top corner of a problem's drop: no chrome at rest, a
+/// soft disc under the pointer, and a hit area larger than both.
 struct GlassPillDismissButton: View {
     let action: () -> Void
 
     @State private var isHovered = false
     @Environment(\.glassPillPalette) private var palette
 
+    private typealias M = GlassPillIssue.LayoutMetrics
+
     var body: some View {
         Button(action: action) {
             Image(systemName: "xmark")
-                .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(palette.fixText)
-                .frame(width: GlassPillMetrics.disc, height: GlassPillMetrics.disc)
-                .background(Circle().fill(isHovered ? palette.fixFillHover : palette.fixFill))
-                .overlay(Circle().strokeBorder(palette.fixBorder, lineWidth: 0.5))
-                .contentShape(Circle())
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(isHovered ? palette.primary : palette.issueDetail)
+                .frame(width: M.dismissHitSize, height: M.dismissHitSize)
+                .background(
+                    Circle()
+                        .fill(isHovered ? palette.rowHover : .clear)
+                        .frame(width: M.dismissHoverDisc, height: M.dismissHoverDisc)
+                )
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .overlay {
@@ -921,44 +1169,64 @@ struct GlassPillDismissButton: View {
     }
 }
 
-/// How far a model download has got, in place of a button.
+/// How far a model download has got. On its own it is a percentage and an
+/// 89 pt track; in a problem's drop (`expandsToFill`) it is the track alone,
+/// as wide as the drop's text, with the percentage drawn beside the detail.
 struct GlassPillIssueProgress: View {
     let progress: Double
+    var expandsToFill: Bool = false
 
     /// The track is a golden step of the menu: 89, and as thick as the padding.
     static let trackWidth: CGFloat = 89
     static let trackHeight: CGFloat = GlassPillMenuGeometry.padding
-    /// "100%" and the track, for sizing the drop.
+    /// "100%" and the track, for sizing the compact form.
     static var width: CGFloat {
-        ceil(("100%" as NSString).size(withAttributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)]).width)
-            + GlassPillMetrics.gap + trackWidth
+        GlassPillIssue.percentWidth + GlassPillMetrics.gap + trackWidth
     }
 
     @Environment(\.glassPillPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let p = min(max(progress, 0), 1)
-        HStack(spacing: GlassPillMetrics.gap) {
-            Text("\(Int((p * 100).rounded()))%")
-                .font(.system(size: 11, weight: .medium))
-                .monospacedDigit()
-                .foregroundStyle(palette.progressLabel)
-            ZStack(alignment: .leading) {
-                Capsule(style: .continuous).fill(palette.progressTrack)
-                Capsule(style: .continuous)
-                    .fill(palette.progressFill)
-                    .frame(width: max(Self.trackHeight, Self.trackWidth * p))
+        Group {
+            if expandsToFill {
+                GeometryReader { proxy in
+                    track(width: proxy.size.width, p: p)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: Self.trackHeight)
+                .animation(reduceMotion ? nil : .linear(duration: 0.2), value: p)
+            } else {
+                HStack(spacing: GlassPillMetrics.gap) {
+                    Text("\(Int((p * 100).rounded()))%")
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.progressLabel)
+                    track(width: Self.trackWidth, p: p)
+                }
             }
-            .frame(width: Self.trackWidth, height: Self.trackHeight)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Download progress")
         .accessibilityValue("\(Int((p * 100).rounded())) percent")
     }
+
+    private func track(width: CGFloat, p: Double) -> some View {
+        ZStack(alignment: .leading) {
+            Capsule(style: .continuous).fill(palette.progressTrack)
+            Capsule(style: .continuous)
+                .fill(palette.progressFill)
+                .frame(width: max(Self.trackHeight, width * p))
+        }
+        .frame(width: width, height: Self.trackHeight)
+    }
 }
 
 /// Indeterminate monochrome progress track while a newly switched model warms up.
 struct GlassPillIndeterminateProgress: View {
+    var expandsToFill: Bool = false
+
     static let trackWidth: CGFloat = GlassPillIssueProgress.trackWidth
     static let trackHeight: CGFloat = GlassPillIssueProgress.trackHeight
 
@@ -967,34 +1235,48 @@ struct GlassPillIndeterminateProgress: View {
 
     var body: some View {
         Group {
-            if reduceMotion {
+            if expandsToFill {
+                GeometryReader { proxy in
+                    track(width: proxy.size.width)
+                }
+                .frame(maxWidth: .infinity)
+            } else {
+                track(width: Self.trackWidth)
+            }
+        }
+        .frame(height: Self.trackHeight)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Loading speech model")
+    }
+
+    @ViewBuilder
+    private func track(width: CGFloat) -> some View {
+        if reduceMotion {
+            ZStack(alignment: .leading) {
+                Capsule(style: .continuous).fill(palette.progressTrack)
+                Capsule(style: .continuous)
+                    .fill(palette.progressFill.opacity(0.65))
+                    .frame(width: width * 0.45)
+            }
+            .frame(width: width, height: Self.trackHeight)
+        } else {
+            TimelineView(.animation) { context in
+                let period = 1.25
+                let t = context.date.timeIntervalSinceReferenceDate
+                    .truncatingRemainder(dividingBy: period) / period
+                let barWidth = width * 0.36
+                let travel = width + barWidth
+                let x = -barWidth + travel * t
                 ZStack(alignment: .leading) {
                     Capsule(style: .continuous).fill(palette.progressTrack)
                     Capsule(style: .continuous)
-                        .fill(palette.progressFill.opacity(0.65))
-                        .frame(width: Self.trackWidth * 0.45)
+                        .fill(palette.progressFill)
+                        .frame(width: barWidth, height: Self.trackHeight)
+                        .offset(x: x)
                 }
-            } else {
-                TimelineView(.animation) { context in
-                    let period = 1.25
-                    let t = context.date.timeIntervalSinceReferenceDate
-                        .truncatingRemainder(dividingBy: period) / period
-                    let barWidth = Self.trackWidth * 0.36
-                    let travel = Self.trackWidth + barWidth
-                    let x = -barWidth + travel * t
-                    ZStack(alignment: .leading) {
-                        Capsule(style: .continuous).fill(palette.progressTrack)
-                        Capsule(style: .continuous)
-                            .fill(palette.progressFill)
-                            .frame(width: barWidth, height: Self.trackHeight)
-                            .offset(x: x)
-                    }
-                    .clipShape(Capsule(style: .continuous))
-                }
+                .clipShape(Capsule(style: .continuous))
             }
+            .frame(width: width, height: Self.trackHeight)
         }
-        .frame(width: Self.trackWidth, height: Self.trackHeight)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Loading speech model")
     }
 }

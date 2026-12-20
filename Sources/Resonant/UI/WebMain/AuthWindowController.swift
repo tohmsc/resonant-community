@@ -51,10 +51,16 @@ final class AuthWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        defer { webSignIn?.setVisible(false) }
-        guard let appState, !appState.authManager.isLoggedIn else { return }
-        appState.analyticsManager.capture("auth_abandoned")
-        NotificationCenter.default.post(name: .authWindowClosedWhileUnauthenticated, object: nil)
+        if let appState, !appState.authManager.isLoggedIn {
+            appState.analyticsManager.capture("auth_abandoned")
+            NotificationCenter.default.post(name: .authWindowClosedWhileUnauthenticated, object: nil)
+        }
+        webSignIn?.setVisible(false)
+        webSignIn?.tearDown()
+        webSignIn = nil
+        window?.delegate = nil
+        window?.contentView = nil
+        window = nil
     }
 }
 

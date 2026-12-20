@@ -304,6 +304,11 @@ struct MeetingCaptureContext: Sendable, Codable, Equatable {
         calendarEventID != nil
     }
 
+    var calendarOccurrenceKey: String? {
+        guard let calendarEventID, let scheduledStartAt else { return nil }
+        return "\(calendarEventID)#\(Int(scheduledStartAt.timeIntervalSince1970))"
+    }
+
     var effectiveTitle: String? {
         guard let title else { return nil }
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)

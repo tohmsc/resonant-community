@@ -121,6 +121,10 @@ final class HotkeyManager {
     /// during pre-start grace or toggle tap-candidate) ends without dispatching a
     /// capture start or command mode, so any immediate trigger indicator clears.
     var onCapturePreparationCancelled: (() -> Void)?
+    /// Called when a speculative trigger press locks during pre-start grace
+    /// (e.g. Fn then Space before command-chord grace expires), so immediate
+    /// indicator lock state and lock audio feedback update without waiting.
+    var onCapturePreparationLocked: (() -> Void)?
     private var handlingEventUptime: TimeInterval?
 
     func consumeCaptureGestureUptime() -> TimeInterval? {
@@ -286,6 +290,7 @@ final class HotkeyManager {
     private var localKeyMonitor: Any?
     private var pollingTask: Task<Void, Never>?
     private var eventTapWatchdogTask: Task<Void, Never>?
+    private var isWatchdogPaused = false
     nonisolated let spaceChordSuppressionState = SpaceChordSuppressionState()
     /// Runs on the event-tap thread the moment a trigger key goes down, before
     /// the main actor has seen the press. Must be fast and thread-safe.
@@ -1292,12 +1297,28 @@ final class HotkeyManager {
             : Self.idlePollingInterval
     }
 
+    func setWatchdogPaused(_ paused: Bool) {
+        guard isWatchdogPaused != paused else { return }
+        isWatchdogPaused = paused
+        if paused {
+            stopEventTapWatchdogIfNeeded()
+        } else if eventTap != nil {
+            startEventTapWatchdogIfNeeded()
+        }
+    }
+
     private func startEventTapWatchdogIfNeeded() {
-        guard eventTapWatchdogTask == nil else { return }
+        guard !isWatchdogPaused, eventTapWatchdogTask == nil else { return }
 
         eventTapWatchdogTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
+                let interval = await MainActor.run { [weak self] () -> Duration in
+                    guard let self else { return .seconds(15) }
+                    return (self.desiredEventTapMode == .activeSuppression || self.eventTapRequestedMode != self.desiredEventTapMode)
+                        ? .seconds(5)
+                        : .seconds(15)
+                }
+                try? await Task.sleep(for: interval)
                 guard !Task.isCancelled else { break }
                 await self?.reenableEventTapAfterBackgroundProbe()
             }
@@ -2328,6 +2349,17 @@ final class HotkeyManager {
             log.info("recording locked (source=\(nextState.lastTriggerSource, privacy: .public))")
         }
         execute(effects)
+        if !wasLocked, nextState.isRecordingLocked, nextState.isAwaitingPreStartGrace {
+            let emittedPrepare = effects.contains { effect in
+                if case .prepareCapture = effect {
+                    return true
+                }
+                return false
+            }
+            if !emittedPrepare {
+                onCapturePreparationLocked?()
+            }
+        }
         if wasAwaitingSpeculativeStart && !nextState.isAwaitingSpeculativeCaptureStart {
             let handedOff = effects.contains { effect in
                 switch effect {

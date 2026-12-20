@@ -58,6 +58,8 @@ final class DictationManager {
     private var activeCancellationToken: DictationCancellationToken?
     /// Tests shorten the decode deadline; production derives it from clip length.
     var decodeTimeoutOverride: Duration?
+    /// Optional capture acquisition override so tests can exercise stop pipelines without opening a microphone.
+    var acquireRecordingOverride: (() async throws -> URL?)?
     private var activePipeline: (id: UUID, task: Task<TranscriptionResult, Error>)?
 
     /// Whether the most recent recording used a warm capture session. Reset on next start.
@@ -105,6 +107,14 @@ final class DictationManager {
         captureTranscriber?.id
     }
 
+    var isStreamingCaptureActive: Bool {
+        streaming.isActive
+    }
+
+    func setStreamingPreviewEnabled(_ enabled: Bool) {
+        streaming.setRollingPreviewEnabled(enabled)
+    }
+
     var currentFallbackModelOption: ModelSwitchFallbackOption? {
         guard let fallback = fallbackCaptureTranscriber,
               fallback.isLoaded || fallback.isDownloaded else {
@@ -123,7 +133,11 @@ final class DictationManager {
         guard captureTranscriber != nil else { return }
         let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return }
-        captureLanguage = trimmed
+        if captureLanguage != trimmed {
+            captureLanguage = trimmed
+            _ = streaming.cancel()
+            audioRecorder.prepareStreamingCapture(enabled: false)
+        }
     }
 
     /// Switches the model assigned to the active recording while keeping a
@@ -180,11 +194,18 @@ final class DictationManager {
 
     // MARK: - Recording
 
+    enum StreamingPreviewMode {
+        case automatic
+        case enabled
+        case disabled
+    }
+
     @discardableResult
     func startRecording(
         selectedInputDeviceUID: String?,
         outputURL: URL? = nil,
-        recordingRetention: DictationRecordingRetentionPolicy = .recoverable
+        recordingRetention: DictationRecordingRetentionPolicy = .recoverable,
+        streamingPreviewMode: StreamingPreviewMode = .automatic
     ) async throws -> URL {
         guard activePipeline == nil, captureTranscriber == nil else {
             throw AudioRecorderError.startFailed
@@ -193,9 +214,26 @@ final class DictationManager {
             captureTranscriber = model
             captureLanguage = SettingsManager.shared.transcriptionLanguage
             modelRegistry.retainForUse(model)
-            if let streamModel = model as? any StreamingDictationTranscriber, model.isLoaded {
+            if let streamModel = model as? any StreamingDictationTranscriber,
+               streamModel.supportsSpeculativeStreaming,
+               model.isLoaded {
+                let resolvedRollingPreview: Bool
+                switch streamingPreviewMode {
+                case .automatic:
+                    resolvedRollingPreview = SettingsManager.shared.liveTranscriptPreviewEnabled
+                        || (SettingsManager.shared.liveFieldStreamingEnabled && SettingsManager.shared.autoPasteEnabled)
+                case .enabled:
+                    resolvedRollingPreview = true
+                case .disabled:
+                    resolvedRollingPreview = false
+                }
                 audioRecorder.prepareStreamingCapture(enabled: true)
-                streaming.begin(buffer: audioRecorder.streamingAudio, transcriber: streamModel, language: captureLanguage)
+                streaming.begin(
+                    buffer: audioRecorder.streamingAudio,
+                    transcriber: streamModel,
+                    language: captureLanguage,
+                    rollingPreviewEnabled: resolvedRollingPreview
+                )
             } else {
                 streaming.prepareForBatchCapture()
                 audioRecorder.prepareStreamingCapture(enabled: false)
@@ -241,7 +279,8 @@ final class DictationManager {
         onModelWaitEnded: (() -> Void)? = nil,
         recordingRetention: DictationRecordingRetentionPolicy = .recoverable,
         effectiveEndUptime: TimeInterval? = nil,
-        effectiveDuration: TimeInterval? = nil
+        effectiveDuration: TimeInterval? = nil,
+        applyWritingStyleRules: Bool = true
     ) async throws -> TranscriptionResult {
         if let activePipeline {
             return try await activePipeline.task.value
@@ -262,8 +301,10 @@ final class DictationManager {
                 onModelWaitBegan: onModelWaitBegan,
                 onModelWaitEnded: onModelWaitEnded,
                 recordingRetention: recordingRetention,
+                acquireRecording: acquireRecordingOverride,
                 recordedDurationOverride: effectiveDuration,
-                effectiveEndUptime: effectiveEndUptime
+                effectiveEndUptime: effectiveEndUptime,
+                applyWritingStyleRules: applyWritingStyleRules
             )
         }
         activePipeline = (pipelineID, task)
@@ -291,7 +332,8 @@ final class DictationManager {
         latencyLogger: DictationLatencyLogger? = nil,
         onModelWaitBegan: (() -> Void)? = nil,
         onModelWaitEnded: (() -> Void)? = nil,
-        bypassesPreTranscriptionGate: Bool = true
+        bypassesPreTranscriptionGate: Bool = true,
+        applyWritingStyleRules: Bool = true
     ) async throws -> TranscriptionResult {
         if let activePipeline {
             return try await activePipeline.task.value
@@ -315,7 +357,8 @@ final class DictationManager {
                 acquireRecording: { url },
                 recordedDurationOverride: duration,
                 bypassesPreTranscriptionGate: bypassesPreTranscriptionGate,
-                deletesRecordingOnCancellation: false
+                deletesRecordingOnCancellation: false,
+                applyWritingStyleRules: applyWritingStyleRules
             )
         }
         activePipeline = (pipelineID, task)
@@ -349,7 +392,8 @@ final class DictationManager {
         recordedDurationOverride: TimeInterval? = nil,
         bypassesPreTranscriptionGate: Bool = false,
         deletesRecordingOnCancellation: Bool = true,
-        effectiveEndUptime: TimeInterval? = nil
+        effectiveEndUptime: TimeInterval? = nil,
+        applyWritingStyleRules: Bool = true
     ) async throws -> TranscriptionResult {
         defer {
             streaming.cancel()
@@ -618,7 +662,7 @@ final class DictationManager {
             // when already ready by post-processing time; otherwise it still
             // attaches to persisted metadata after paste.
             if captureRichContext && extractColdContext {
-                coldTask = preloadedColdContext ?? Task.detached(priority: .utility) {
+                coldTask = preloadedColdContext ?? Task.detached(priority: .userInitiated) {
                     let hot = await hotContextTask.value
                     return await extractor.extractCold(
                         from: targetApplication,
@@ -760,9 +804,11 @@ final class DictationManager {
             // Post-process
             let transcriptToProcess = segmentRecoveryResult.recoveredTranscript ?? rawText
             try cancellationToken.check()
+            let usesAICleanup = settings.aiDictationCleanupEnabled && settings.aiProcessingModeEnum != .offline
+            let coldWaitNanoseconds: UInt64 = usesAICleanup ? 15_000_000 : 2_000_000
             let coldForProcessing = await DictationAsyncDeadline.valueIfReady(
                 coldTask,
-                timeoutNanoseconds: 15_000_000
+                timeoutNanoseconds: coldWaitNanoseconds
             )
             try cancellationToken.check()
             let surface = SurfaceClassifier.classify(hot: resolvedHot)
@@ -793,7 +839,10 @@ final class DictationManager {
                 transcriptToProcess,
                 contextPacket: contextPacket,
                 tokenTimings: timingsForProcessing,
-                language: language
+                language: language,
+                modelID: transcriber.id,
+                primedLanguages: settings.primedLanguages,
+                applyWritingStyleRules: applyWritingStyleRules
             )
             var text = postProcessingResult.text
             try cancellationToken.check()

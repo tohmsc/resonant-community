@@ -12,31 +12,31 @@ import {
   type ProjectTemplateSummary,
 } from "../bridge";
 import { emailDomain, PersonFace } from "../components/PersonFace";
-import { BrandMark } from "../components/AppLogo";
 import { Icons } from "../components/Icons";
+import { FolderEmojiButton, FolderGlyph, supportsProjectEmoji } from "../components/FolderEmoji";
 import { MenuSpecButton, MenuSpecItems, type MenuSpec } from "../components/ContextMenu";
 import { CompanyMark, Faces, ITEM_MIME, acceptSuggestion } from "../components/Organize";
 import { AddDomainPopover, CompanyPickerPopover, LinkPersonPopover } from "../components/LinkPersonPopover";
 import { MergePersonPopover } from "../components/MergePersonPopover";
 import { AliasPills, IdentityNoticeBanner } from "../components/PersonIdentity";
-import { PersonMergeCard } from "../components/PersonMergeCard";
+import { PersonMergeSlot } from "../components/PersonMergeCard";
 import { companyDomainsById, findOftenWithPeople, meetingHasPerson, personAliasIdentities, personIdentityKeys, resolveCompanyMembers } from "../personIdentity";
 export { findOftenWithPeople };
 import { SectionWelcome } from "../components/Welcome";
 import {
   canonicalCompanyId,
-  findCompanyProjectRule,
   getProjectMeetings,
   groupCompaniesByProject,
   meetingDestination,
 } from "../organization";
-import { eventStatus, useMeetings } from "../meetings";
+import { eventStatus, useMeetings, useMeetingsNow } from "../meetings";
 import "./entity.css";
 
 const shortDateFmt = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short" });
 const shortDateYearFmt = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", year: "numeric" });
 const fullDateFmt = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
-const monthFmt = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" });
+const monthFmt = new Intl.DateTimeFormat(undefined, { month: "long" });
+const monthYearFmt = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" });
 const clockFmt = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 
 export function formatShortDay(iso: string, now: Date = new Date()): string {
@@ -100,13 +100,14 @@ export interface MonthGroup {
   items: FeedItem[];
 }
 
-export function groupMeetingsByMonth(items: FeedItem[]): MonthGroup[] {
+/** Newest month first. The year only shows when it isn't the current one. */
+export function groupMeetingsByMonth(items: FeedItem[], now: Date = new Date()): MonthGroup[] {
   const sorted = [...items].sort((a, b) => b.date.localeCompare(a.date));
   const groups: MonthGroup[] = [];
   for (const it of sorted) {
     const d = new Date(it.date);
     const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-    const label = monthFmt.format(d).toUpperCase();
+    const label = (d.getFullYear() === now.getFullYear() ? monthFmt : monthYearFmt).format(d);
     const last = groups[groups.length - 1];
     if (last?.key === key) last.items.push(it);
     else groups.push({ key, label, items: [it] });
@@ -163,23 +164,108 @@ export function isUnfiledRecentMeeting(it: FeedItem, now: Date = new Date()): bo
   return ageMs <= 30 * 86_400_000;
 }
 
-function previewLine(it: FeedItem): { text: string; muted: boolean } {
-  if (it.notesPreview?.trim()) return { text: it.notesPreview.trim(), muted: false };
-  if (it.hasTranscript) return { text: "No notes yet · transcript only", muted: true };
-  if (
-    it.notesPreview === undefined &&
-    it.hasNotes === undefined &&
-    it.hasTranscript === undefined &&
-    it.text.trim() &&
-    it.text.trim() !== it.title.trim()
-  ) {
-    return { text: it.text.trim(), muted: false };
+/** Whole lines that carry no gist: empty-state sentences and bare section headings. */
+const FILLER_LINES = new Set([
+  "meeting notes captured", "no notes or speech captured yet", "no notes yet", "recording only",
+  "context and introductions", "context & introductions", "overview", "summary",
+  "discussion", "next steps", "action items", "decisions", "key discussion points", "follow-ups",
+]);
+/** Template headers ("… with Speaker 2", "… with mail@… (23m)") and single-word keyword dumps. */
+const SPEAKER_WITH_RE = /\bwith\s+(?:[^()\n]*,\s*)?speaker\s*\d+(?:\s*,\s*[^().\n]+)*(?:\s*\(\d+m\))?\.?$/i;
+const CAPITALIZED_THEM_WITH_RE = /\bwith\s+(?:[^()\n]*,\s*)?Them(?:\s*,\s*[^().\n]+)*(?:\s*\(\d+m\))?\.?$/;
+const EMAIL_DURATION_WITH_RE = /\bwith\s+[^()\n]*@[^()\n]*\(\d+m\)\.?$/i;
+const SINGLE_WORD_KEYWORDS_RE = /^[a-z0-9_-]+(?:,\s*[a-z0-9_-]+){0,3}\.?$/i;
+const PARTICIPANT_CHUNK_RE = /^(?:Them|You|[Ss]peaker\s*\d+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\p{Lu}[\p{L}\p{M}'’.-]*(?:\s+(?:and|&|\p{Lu}[\p{L}\p{M}'’.-]*)){0,3})$/u;
+
+function isLegacyParticipantTail(rawTail: string, requireDuration: boolean): boolean {
+  let tail = rawTail.trim().replace(/\.$/, "").trim();
+  const dur = / \(\d+m\)$/.exec(tail);
+  if (dur) tail = tail.slice(0, dur.index).trim();
+  else if (requireDuration) return false;
+  if (!tail || /[!?;:]|[.!?]\s+/.test(tail)) return false;
+  const parts = tail.split(",").map((s) => s.trim());
+  return parts.length >= 1 && parts.length <= 4 && parts.every((p) => PARTICIPANT_CHUNK_RE.test(p));
+}
+
+function isTitleWithHeader(rawText: string, lowerText: string, normTitle: string, requireDuration: boolean): boolean {
+  if (!normTitle || /[.!?]\s+/.test(rawText) || !lowerText.startsWith(`${normTitle} with `)) return false;
+  const withIdx = rawText.toLowerCase().indexOf(" with ", normTitle.length);
+  const idx = withIdx >= 0 ? withIdx : rawText.toLowerCase().indexOf(" with ");
+  return idx >= 0 && isLegacyParticipantTail(rawText.slice(idx + 6), requireDuration);
+}
+
+function hasLegacyPrefix(lowerPrefix: string, rawPrefix: string, normTitle: string, multipleKeywords: boolean): boolean {
+  if (/\(\d+m\)$/.test(lowerPrefix) || isRawHeaderNoise(rawPrefix)) return true;
+  if (!multipleKeywords || !normTitle) return false;
+  return lowerPrefix === normTitle || isTitleWithHeader(rawPrefix, lowerPrefix, normTitle, false);
+}
+
+/** True for legacy `buildOverviewSentence` outputs ("Discussion focused on…" or "<prefix> focused on k1, k2"). */
+function isFocusedOnNoise(cleaned: string, normTitle: string): boolean {
+  const lower = cleaned.toLowerCase();
+  if (lower.startsWith("discussion focused on ")) {
+    return SINGLE_WORD_KEYWORDS_RE.test(lower.slice("discussion focused on ".length).trim());
   }
-  return { text: "Recording only", muted: true };
+  const idx = lower.indexOf(" focused on ");
+  if (idx < 0) return false;
+  const rawPrefix = cleaned.slice(0, idx).trim();
+  const suffix = lower.slice(idx + " focused on ".length).trim();
+  if (/[.!?]\s+/.test(rawPrefix) || !SINGLE_WORD_KEYWORDS_RE.test(suffix)) return false;
+  return hasLegacyPrefix(lower.slice(0, idx).trim(), rawPrefix, normTitle, suffix.includes(","));
+}
+
+/** Lowercased text without Markdown marks, extra spaces or closing punctuation. */
+function normalizeSummaryText(text: string): string {
+  return text.replace(/\*\*/g, "").replace(/__/g, "").replace(/`/g, "")
+    .replace(/^[\s#>*-]+/, "").replace(/\s+/g, " ").replace(/[\s.:]+$/, "").toLowerCase();
+}
+
+function isRawHeaderNoise(cleaned: string): boolean {
+  return SPEAKER_WITH_RE.test(cleaned) || CAPITALIZED_THEM_WITH_RE.test(cleaned) || EMAIL_DURATION_WITH_RE.test(cleaned);
+}
+
+function isTitleEchoNoise(rawText: string, rawTitle: string, cleaned: string, norm: string, normTitle: string): boolean {
+  if (!normTitle) return false;
+  if (norm === normTitle) return true;
+  if (norm.startsWith(normTitle) && /^\(\d+m\)$/.test(norm.slice(normTitle.length).trim())) return true;
+  const marker = rawTitle ? `**${rawTitle}** with ` : "";
+  if (marker && rawText.trim().startsWith(marker)) {
+    return isLegacyParticipantTail(rawText.trim().slice(marker.length), false);
+  }
+  return isTitleWithHeader(cleaned, cleaned.toLowerCase(), normTitle, true);
+}
+
+/** True for generated filler that says nothing about the meeting: template
+ *  sentences, speaker or email headers, the title again, a bare section heading. */
+export function isSyntheticSummaryNoise(text: string, title?: string): boolean {
+  const cleaned = text.replace(/\*\*/g, "").replace(/__/g, "").replace(/`/g, "").replace(/\s+/g, " ").trim();
+  const norm = normalizeSummaryText(text);
+  const rawTitle = (title ?? "").trim();
+  const normTitle = normalizeSummaryText(rawTitle);
+  if (!norm || FILLER_LINES.has(norm) || isRawHeaderNoise(cleaned)) return true;
+  if (!/[\r\n]/.test(text) && isFocusedOnNoise(cleaned, normTitle)) return true;
+  return isTitleEchoNoise(text, rawTitle, cleaned, norm, normTitle);
+}
+
+/** Older items carry no notes fields at all; their text is the only gist there is. */
+function legacyGist(it: FeedItem): string {
+  const isLegacy = [it.notesPreview, it.hasNotes, it.hasTranscript].every((v) => v === undefined);
+  const text = it.text.trim();
+  return isLegacy && text !== it.title.trim() ? text : "";
+}
+
+/** The gist under a meeting title, or null when there is nothing worth a second line. */
+export function previewLine(it: FeedItem): { text: string; muted: boolean } | null {
+  const notes = it.notesPreview?.trim() ?? "";
+  if (!isSyntheticSummaryNoise(notes, it.title)) return { text: notes, muted: false };
+  if (!it.hasNotes && it.hasTranscript) return { text: "Transcript only", muted: true };
+  const legacy = legacyGist(it);
+  return isSyntheticSummaryNoise(legacy, it.title) ? null : { text: legacy, muted: false };
 }
 
 function EntityNextEventRow({ matchName }: { matchName: string }) {
-  const { data, busy, now, record, join } = useMeetings();
+  const { data, busy, record, join } = useMeetings();
+  const now = useMeetingsNow();
   const needle = matchName.trim().toLowerCase();
   if (!data || needle.length < 3) return null;
   const upcoming = data.events.find((ev: MeetingEvent) => {
@@ -215,6 +301,8 @@ function MeetingTimeline({
   folders,
   companies,
   selfEmails,
+  ownDomains,
+  hideHeading = false,
   emptyMessage,
   priorityPersonKeys,
   filterMode = "project",
@@ -231,6 +319,10 @@ function MeetingTimeline({
   folders: FolderSummary[];
   companies?: CompanySummary[];
   selfEmails: Set<string>;
+  /** The user's own email domains: their company is on every row, so it is never shown as one. */
+  ownDomains?: string[];
+  /** Drops the "Meetings N" heading where the page header already counts them. */
+  hideHeading?: boolean;
   emptyMessage: string;
   priorityPersonKeys?: Set<string>;
   filterMode?: "project" | "company";
@@ -248,18 +340,28 @@ function MeetingTimeline({
   const [withNotes, setWithNotes] = useState(false);
   const [withTranscript, setWithTranscript] = useState(false);
   const [activeId, setActiveId] = useState<string | null>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
 
   const companiesList = companies ?? [];
+  const ownDomainSet = useMemo(
+    () => new Set((ownDomains ?? []).map((d) => d.trim().toLowerCase()).filter(Boolean)),
+    [ownDomains]
+  );
+  // Rows, filter options and counts all read this, so they always agree.
   const companiesForItem = useMemo(() => {
+    const isOwn = (co: CompanySummary) => {
+      const coDomains = [co.domain, ...(co.domains ?? [])].map((d) => d.trim().toLowerCase()).filter(Boolean);
+      return coDomains.length > 0 && coDomains.every((d) => ownDomainSet.has(d));
+    };
     const cache = new WeakMap<FeedItem, CompanySummary[]>();
     return (it: FeedItem): CompanySummary[] => {
       const hit = cache.get(it);
       if (hit) return hit;
-      const resolved = meetingDestination(it, folders, companiesList).companies;
+      const resolved = meetingDestination(it, folders, companiesList).companies.filter((co) => !isOwn(co));
       cache.set(it, resolved);
       return resolved;
     };
-  }, [folders, companiesList]);
+  }, [folders, companiesList, ownDomainSet]);
 
   const projectCounts = useMemo(() => {
     const map = new Map<string, number>();
@@ -319,13 +421,23 @@ function MeetingTimeline({
       ? companyFilter === "__no_company"
         ? "No company"
         : companyFilter
-          ? companyCounts.entries.find((e) => e.key === companyFilter.toLowerCase())?.company.name ?? "Company"
-          : "Company"
+          ? companyCounts.entries.find((e) => e.key === companyFilter.toLowerCase())?.company.name ?? "All companies"
+          : "All companies"
       : projectFilter === "__unfiled"
         ? "Unfiled"
         : projectFilter
-          ? folderById.get(projectFilter)?.name ?? "Project"
-          : "Project";
+          ? folderById.get(projectFilter)?.name ?? "All projects"
+          : "All projects";
+
+  const isFiltered = Boolean(query.trim() || projectFilter || companyFilter || withNotes || withTranscript);
+  const clearFilters = () => {
+    setQuery("");
+    setProjectFilter("");
+    setCompanyFilter("");
+    setWithNotes(false);
+    setWithTranscript(false);
+    searchRef.current?.focus();
+  };
 
   // Flat list matching the exact rendered, filtered order for j/k/y triage.
   const flatItems = useMemo(() => groups.flatMap((g) => g.items), [groups]);
@@ -366,14 +478,26 @@ function MeetingTimeline({
     <>
       {showNextFor && <EntityNextEventRow matchName={showNextFor} />}
 
-      <div className="ent-bar">
-        <h2 className="md-h">
-          Meetings <span className="md-dim">{filtered.length}</span>
-        </h2>
+      <div className={"ent-bar" + (hideHeading ? " no-h" : "")}>
+        {hideHeading ? (
+          <div className="ent-filtered">
+            <span role="status">{isFiltered ? `${filtered.length} of ${meetings.length}` : ""}</span>
+            {isFiltered && (
+              <button type="button" className="md-link" onClick={clearFilters}>
+                Clear
+              </button>
+            )}
+          </div>
+        ) : (
+          <h2 className="md-h">
+            Meetings <span className="md-dim">{filtered.length}</span>
+          </h2>
+        )}
         <div className="ent-tools">
           <label className="md-search">
             <Icons.search />
             <input
+              ref={searchRef}
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
@@ -456,21 +580,20 @@ function MeetingTimeline({
 
       {filtered.length === 0 ? (
         <div className="empty">
-          {query || projectFilter || companyFilter || withNotes || withTranscript
+          {isFiltered
             ? "No meetings match the current filters."
             : emptyMessage}
         </div>
       ) : (
         groups.map((g) => (
           <div key={g.key}>
-            <div className="group-h eyebrow">
-              <span>{g.label}</span>
-              <span>{g.items.length}</span>
-            </div>
+            <div className="group-h">{g.label}</div>
             <div className="rows">
               {g.items.map((it) => {
                 const proj = it.folderIds?.[0] ? folderById.get(it.folderIds[0]) : undefined;
-                const rowCompanies = rowBadgeMode === "company" ? companiesForItem(it) : [];
+                // Filtered to one company, its name on every row would only repeat the filter.
+                const rowCompanies = rowBadgeMode === "company" && !companyFilter ? companiesForItem(it) : [];
+                const firstCompany = rowCompanies[0];
                 const preview = previewLine(it);
                 const visiblePeople: Person[] = (it.people ?? []).filter((p) => {
                   const email = p.email?.toLowerCase();
@@ -484,6 +607,10 @@ function MeetingTimeline({
                     })
                   : visiblePeople;
                 const passiveSugg = rowBadgeMode === "project" && !proj ? it.suggestions?.[0] : undefined;
+                const rowSugg = inlineTriage ? undefined : passiveSugg;
+                const hasSub = Boolean(preview || rowSugg);
+                // The month header carries the year, so the 44px date column never wraps.
+                const rowDay = shortDateFmt.format(new Date(it.date));
                 const isSelected = Boolean(inlineTriage) && it.id === effectiveActiveId;
                 const spec = rowMenuSpec(it);
                 const rowTitle = it.title || it.text || "Meeting";
@@ -491,7 +618,7 @@ function MeetingTimeline({
                 return (
                   <div
                     key={it.id}
-                    className={"row mrow" + (isSelected ? " open" : "")}
+                    className={"row mrow" + (hasSub ? " has-sub" : "") + (isSelected ? " open" : "")}
                     data-ctx="item"
                     data-ctx-id={it.id}
                     draggable
@@ -511,88 +638,47 @@ function MeetingTimeline({
                           : onOpenMeeting(it.id, "notes")
                       }
                     >
-                      <span
-                        className="t"
-                        data-time={formatShortDay(it.date)}
-                        title={fullDateFmt.format(new Date(it.date))}
-                      >
-                        {formatShortDay(it.date)}
-                      </span>
-                      <span className="k">
-                        <BrandMark
-                          source={{ bundleId: it.bundleId, url: it.url, appName: it.appName }}
-                          fallback={<Icons.meeting />}
-                        />
+                      <span className="t" title={fullDateFmt.format(new Date(it.date))}>
+                        {rowDay}
                       </span>
                       <span className="w">
                         <span className="ttl">{rowTitle}</span>
-                        <span className={"sub" + (preview.muted ? " muted" : "")} data-time={formatShortDay(it.date)}>
-                          {preview.text}
-                          {!inlineTriage && passiveSugg && (
-                            <span className="sub-sugg"> · {passiveSugg.name}?</span>
-                          )}
-                        </span>
+                        {hasSub && (
+                          <span className={"sub" + (preview?.muted ? " muted" : "")}>
+                            {preview?.text}
+                            {rowSugg && (
+                              <span className="sub-sugg">{preview ? " · " : ""}{rowSugg.name}?</span>
+                            )}
+                          </span>
+                        )}
                       </span>
                       <span className="row-right">
                         {rowBadgeMode === "company" ? (
                           rowCompanies.length > 0 && (
-                            <>
-                              {rowCompanies.slice(0, 2).map((co) => {
-                                const cid = co.id || co.domain;
-                                return (
-                                  <span
-                                    key={cid || co.name}
-                                    className="co-chip"
-                                    data-company-id={cid}
-                                    title={co.name}
-                                  >
-                                    {co.domain ? (
-                                      <CompanyMark domain={co.domain} name={co.name} size={13} className="co-chip-mark" />
-                                    ) : (
-                                      <span className="co-chip-mark letter" aria-hidden="true">
-                                        {co.name.slice(0, 1).toUpperCase()}
-                                      </span>
-                                    )}
-                                    <span>{co.name}</span>
-                                  </span>
-                                );
-                              })}
-                              {rowCompanies.length > 2 && (
-                                <span
-                                  className="co-chip co-chip-more"
-                                  title={rowCompanies.map((c) => c.name).join(", ")}
-                                >
-                                  +{rowCompanies.length - 2}
-                                </span>
-                              )}
-                            </>
+                            <span
+                              className="mrow-co"
+                              data-company-id={firstCompany.id || firstCompany.domain}
+                              title={rowCompanies.map((c) => c.name).join(", ")}
+                            >
+                              {firstCompany.name}
+                              {rowCompanies.length > 1 ? ` +${rowCompanies.length - 1}` : ""}
+                            </span>
                           )
                         ) : (
                           proj && (
                             <span className="proj-chip" title={proj.name}>
-                              <Icons.folder />
+                              <FolderGlyph emoji={proj.emoji} />
                               <span>{proj.name}</span>
                             </span>
                           )
                         )}
-                        {sortedPeople.length > 0 && <Faces people={sortedPeople} />}
+                        <span className="mrow-date-m">{rowDay}</span>
                         <span className="n">{formatDurationShort(it.durationSeconds)}</span>
                       </span>
                     </button>
 
                     <span className="row-acts">
-                      <button
-                        type="button"
-                        className="row-act"
-                        aria-label="Open Notes"
-                        data-tip="Open Notes"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onOpenMeeting(it.id, "notes");
-                        }}
-                      >
-                        <Icons.note />
-                      </button>
+                      {sortedPeople.length > 0 && <Faces people={sortedPeople} />}
                       <button
                         type="button"
                         className="row-act"
@@ -612,7 +698,7 @@ function MeetingTimeline({
                       <div className="triage-inline">
                         {passiveSugg ? (
                           <>
-                            <Icons.folder />
+                            <FolderGlyph emoji={passiveSugg.folderID ? folderById.get(passiveSugg.folderID)?.emoji : null} />
                             <span>Part of <b>{passiveSugg.name}</b>?</span>
                             <button
                               type="button"
@@ -631,7 +717,7 @@ function MeetingTimeline({
                                         ...folders.map((f) => ({
                                           type: "item" as const,
                                           label: f.name,
-                                          icon: <Icons.folder />,
+                                          icon: <FolderGlyph emoji={f.emoji} />,
                                           onSelect: () => { void call("org.addToFolder", { itemId: it.id, folderId: f.id }); },
                                         })),
                                         ...(folders.length > 0 ? [{ type: "separator" as const }] : []),
@@ -676,7 +762,7 @@ function MeetingTimeline({
                                       ...folders.map((f) => ({
                                         type: "item" as const,
                                         label: f.name,
-                                        icon: <Icons.folder />,
+                                        icon: <FolderGlyph emoji={f.emoji} />,
                                         onSelect: () => { void call("org.addToFolder", { itemId: it.id, folderId: f.id }); },
                                       })),
                                       ...(onNewProjectForItem ? [{
@@ -721,7 +807,6 @@ export function CompanyScreen({
   onBack,
   onOpenPerson,
   onOpenMeeting,
-  onAsk,
   onRemoveDomain,
   onAssignToProject,
 }: {
@@ -740,7 +825,6 @@ export function CompanyScreen({
   onBack: () => void;
   onOpenPerson: (key: string) => void;
   onOpenMeeting: (id: string, tab: "notes" | "transcript", query?: string) => void;
-  onAsk: () => void;
   onRemoveDomain?: (domain: string) => Promise<void>;
   onAssignToProject?: (folderId: string | null) => void;
 }) {
@@ -841,9 +925,6 @@ export function CompanyScreen({
               <Icons.back />Home
             </button>
             <span className="md-acts">
-              <button type="button" className="md-ia" aria-label={`Ask about ${company.name}`} data-tip={`Ask about ${company.name}`} onClick={onAsk}>
-                <Icons.chat />
-              </button>
               <MenuSpecButton spec={headerMenu} triggerClassName="md-ia" ariaLabel={`${company.name} options`} />
             </span>
           </div>
@@ -909,7 +990,7 @@ export function CompanyScreen({
                         className={"md-link ent-proj-chip" + (assignedFolder ? "" : " ent-acts")}
                         data-tip={assignedFolder ? "Change project" : "Assign to a project"}
                       >
-                        <Icons.folder />
+                        <FolderGlyph emoji={assignedFolder?.emoji} />
                         <span>{assignedFolder ? assignedFolder.name : "Add to project"}</span>
                       </Menu.Trigger>
                       <Menu.Portal>
@@ -917,7 +998,7 @@ export function CompanyScreen({
                           <Menu.Popup className="menu">
                             {folders.map((f) => (
                               <Menu.Item key={f.id} className="mi" onClick={() => onAssignToProject(f.id)}>
-                                <Icons.folder />
+                                <FolderGlyph emoji={f.emoji} />
                                 <span>{f.name}</span>
                                 {assignedFolder?.id === f.id && <Icons.check />}
                               </Menu.Item>
@@ -1150,7 +1231,6 @@ export function PersonScreen({
   onOpenPerson,
   onOpenCompany,
   onOpenMeeting,
-  onAsk,
 }: {
   person: PersonSummary;
   allPeople: PersonSummary[];
@@ -1164,7 +1244,6 @@ export function PersonScreen({
   onOpenPerson: (key: string) => void;
   onOpenCompany: (idOrDomain: string) => void;
   onOpenMeeting: (id: string, tab: "notes" | "transcript", query?: string) => void;
-  onAsk: () => void;
 }) {
   // Match every merged identity (key, emails, alias keys); filter keeps each meeting once.
   const identityKeys = useMemo(() => personIdentityKeys(person), [person]);
@@ -1196,9 +1275,6 @@ export function PersonScreen({
               <Icons.back />Home
             </button>
             <span className="md-acts">
-              <button type="button" className="md-ia" aria-label={`Ask about ${person.name}`} data-tip={`Ask about ${person.name}`} onClick={onAsk}>
-                <Icons.chat />
-              </button>
               <MenuSpecButton spec={headerMenu} triggerClassName="md-ia" ariaLabel={`${person.name} options`} />
             </span>
           </div>
@@ -1225,10 +1301,10 @@ export function PersonScreen({
                   <MergePersonPopover person={person} allPeople={allPeople} trigger={<button type="button" className="md-link">Merge…</button>} />
                 </span>
               </div>
-              <AliasPills primaryKey={person.key} name={person.name} aliases={personAliasIdentities(person)} />
+              <AliasPills primaryKey={person.key} name={person.name} aliases={personAliasIdentities(person)} surface="person" />
             </div>
           </header>
-          <IdentityNoticeBanner />
+          <IdentityNoticeBanner personKeys={identityKeys} surface="person" />
 
           <dl className="ent-stats">
             <div>
@@ -1249,7 +1325,7 @@ export function PersonScreen({
             </div>
           </dl>
 
-          {person.mergeSuggestion && <PersonMergeCard key={person.mergeSuggestion.id} compact suggestion={person.mergeSuggestion} />}
+          <PersonMergeSlot suggestion={person.mergeSuggestion} personKey={person.key} personKeys={identityKeys} compact surface="person" />
 
           {oftenWith.length > 0 && (
             <section className="ent-sec">
@@ -1354,6 +1430,56 @@ export function UnfiledScreen({
   );
 }
 
+/** What files meetings here: company names first, else a rule count, else null. */
+function filingRulesLabel(attributed: CompanySummary[], ruleCount: number): string | null {
+  if (attributed.length > 0) {
+    const names = attributed.slice(0, 2).map((c) => c.name).join(", ");
+    return `auto-files ${names}${attributed.length > 2 ? ` +${attributed.length - 2}` : ""}`;
+  }
+  if (ruleCount > 0) return `${ruleCount} filing ${ruleCount === 1 ? "rule" : "rules"}`;
+  return null;
+}
+
+/** The one line under a project's name: how many meetings, the last one, what files them here. */
+function ProjectMeta({
+  meetings,
+  attributed,
+  ruleCount,
+  onOpenRules,
+}: {
+  meetings: FeedItem[];
+  attributed: CompanySummary[];
+  ruleCount: number;
+  onOpenRules: () => void;
+}) {
+  const stats = useMemo(() => computeEntityStats(meetings), [meetings]);
+  // Mid-sentence, so "Today" and "Yesterday" drop their capital; dates keep theirs.
+  const lastMet = stats.lastMet.replace(/^(Today|Yesterday)$/, (word) => word.toLowerCase());
+  const rulesLabel = filingRulesLabel(attributed, ruleCount);
+  return (
+    <div className="ent-sub proj-meta">
+      <span>
+        {meetings.length} {meetings.length === 1 ? "meeting" : "meetings"}
+      </span>
+      {meetings.length > 0 && (
+        <>
+          <span className="md-sep" aria-hidden="true">·</span>
+          <span title={stats.lastMetFull}>last met {lastMet}</span>
+        </>
+      )}
+      <span className="md-sep" aria-hidden="true">·</span>
+      <button
+        type="button"
+        className={"md-link " + (rulesLabel ? "proj-rules-link" : "ent-acts")}
+        title={attributed.map((c) => c.name).join(", ") || undefined}
+        onClick={onOpenRules}
+      >
+        {rulesLabel ?? "Filing rules"}
+      </button>
+    </div>
+  );
+}
+
 /** Meetings-only aggregated view for a Project folder: directly filed meetings
  *  plus all historical meetings of attributed companies and filing rules, each labeled by company. */
 export function ProjectScreen({
@@ -1364,15 +1490,13 @@ export function ProjectScreen({
   sidebarCompanies,
   items,
   selfEmails,
+  ownDomains,
   headerMenu,
   rowMenuSpec,
   onBack,
-  onOpenCompany,
   onOpenMeeting,
-  onAsk,
-  onAddCompany,
-  onRemoveCompany,
   onOpenRules,
+  onError,
 }: {
   folder: FolderSummary;
   folders: FolderSummary[];
@@ -1381,18 +1505,15 @@ export function ProjectScreen({
   sidebarCompanies?: CompanySummary[];
   items: FeedItem[];
   selfEmails: Set<string>;
+  ownDomains?: string[];
   headerMenu: MenuSpec;
   rowMenuSpec: (item: FeedItem) => MenuSpec;
   onBack: () => void;
-  onOpenCompany: (idOrDomain: string) => void;
   onOpenMeeting: (id: string, tab: "notes" | "transcript", query?: string) => void;
-  onAsk: (meetings: FeedItem[]) => void;
-  onAddCompany: (company: CompanySummary) => void;
-  onRemoveCompany: (company: CompanySummary) => void;
   onOpenRules: () => void;
+  onError?: (message: string) => void;
 }) {
   const visibleCompanies = sidebarCompanies ?? companies;
-  const liveFolderIds = useMemo(() => new Set(folders.map((f) => f.id)), [folders]);
   const projectMeetings = useMemo(
     () => getProjectMeetings({ folderId: folder.id, items, rules, companies, selfEmails }),
     [folder.id, items, rules, companies, selfEmails]
@@ -1402,30 +1523,7 @@ export function ProjectScreen({
     [visibleCompanies, rules, folders]
   );
   const attributed = grouped.byFolderId.get(folder.id) ?? [];
-  const addable = useMemo(
-    () =>
-      visibleCompanies.filter((co) => {
-        const r = findCompanyProjectRule(co, rules, liveFolderIds);
-        return r?.folderId !== folder.id;
-      }),
-    [visibleCompanies, rules, liveFolderIds, folder.id]
-  );
-  const stats = useMemo(() => computeEntityStats(projectMeetings), [projectMeetings]);
-  const distinctCompanyCount = useMemo(() => {
-    const ids = new Set<string>();
-    for (const co of attributed) {
-      const cid = canonicalCompanyId(co).toLowerCase();
-      if (cid) ids.add(cid);
-    }
-    for (const m of projectMeetings) {
-      for (const co of meetingDestination(m, folders, companies).companies) {
-        const cid = canonicalCompanyId(co).toLowerCase();
-        if (cid) ids.add(cid);
-      }
-    }
-    return ids.size;
-  }, [attributed, projectMeetings, folders, companies]);
-
+  const ruleCount = useMemo(() => rules.filter((r) => r.folderId === folder.id).length, [rules, folder.id]);
   return (
     <section className="md-shell">
       <div className="md-scroll">
@@ -1435,111 +1533,39 @@ export function ProjectScreen({
               <Icons.back />Home
             </button>
             <span className="md-acts">
-              <button
-                type="button"
-                className="md-ia"
-                aria-label={`Ask about ${folder.name}`}
-                data-tip={`Ask about ${folder.name}`}
-                onClick={() => onAsk(projectMeetings)}
-              >
-                <Icons.chat />
-              </button>
               <MenuSpecButton spec={headerMenu} triggerClassName="md-ia" ariaLabel={`${folder.name} options`} />
             </span>
           </div>
 
           <header className="ent-head">
             <div className="ent-mark">
-              <span className="h1-co tile ent-folder-mark" aria-hidden="true">
-                <Icons.folder />
-              </span>
+              {supportsProjectEmoji() ? (
+                <FolderEmojiButton
+                  className="h1-co tile ent-folder-mark"
+                  size="lg"
+                  value={folder.emoji}
+                  label={`Change icon for ${folder.name}`}
+                  tip="Change emoji"
+                  onChange={async (nextEmoji) => {
+                    try {
+                      await call("org.renameFolder", { folderId: folder.id, name: folder.name, emoji: nextEmoji });
+                    } catch (err) {
+                      onError?.(err instanceof Error ? err.message : String(err));
+                      throw err;
+                    }
+                  }}
+                />
+              ) : (
+                <span className="h1-co tile ent-folder-mark">
+                  <FolderGlyph emoji={folder.emoji} size="lg" />
+                </span>
+              )}
             </div>
             <div className="ent-head-w">
               <h1 className="ent-title">{folder.name}</h1>
-              <div className="proj-companies" aria-label="Project companies and rules">
-                {attributed.map((co) => {
-                  const cid = co.id || co.domain;
-                  return (
-                    <span key={cid} className="proj-co-chip">
-                      <button
-                        type="button"
-                        className="proj-co-btn"
-                        onClick={() => onOpenCompany(cid)}
-                      >
-                        {co.domain && <CompanyMark domain={co.domain} name={co.name} size={14} className="nav-co" />}
-                        <span>{co.name}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="proj-co-x"
-                        aria-label={`Remove ${co.name} from ${folder.name}`}
-                        data-tip="Remove from project"
-                        onClick={() => onRemoveCompany(co)}
-                      >
-                        <Icons.x />
-                      </button>
-                    </span>
-                  );
-                })}
-                {addable.length > 0 && (
-                  <Menu.Root>
-                    <Menu.Trigger type="button" className="proj-chip proj-co-add">
-                      <Icons.plus />
-                      <span>Add company</span>
-                    </Menu.Trigger>
-                    <Menu.Portal>
-                      <Menu.Positioner side="bottom" align="start" sideOffset={4} collisionPadding={8}>
-                        <Menu.Popup className="menu">
-                          {addable.map((co) => {
-                            const r = findCompanyProjectRule(co, rules, liveFolderIds);
-                            const curFolder = r ? folders.find((f) => f.id === r.folderId) : null;
-                            return (
-                              <Menu.Item
-                                key={co.id || co.domain}
-                                className="mi"
-                                onClick={() => onAddCompany(co)}
-                              >
-                                {co.domain && <CompanyMark domain={co.domain} name={co.name} size={14} className="nav-co" />}
-                                <span>{co.name}</span>
-                                {curFolder && <small>{curFolder.name}</small>}
-                              </Menu.Item>
-                            );
-                          })}
-                        </Menu.Popup>
-                      </Menu.Positioner>
-                    </Menu.Portal>
-                  </Menu.Root>
-                )}
-                <button
-                  type="button"
-                  className="proj-chip proj-co-add"
-                  onClick={onOpenRules}
-                >
-                  <Icons.folder />
-                  <span>Filing rules</span>
-                </button>
-              </div>
+              <ProjectMeta meetings={projectMeetings} attributed={attributed} ruleCount={ruleCount} onOpenRules={onOpenRules} />
             </div>
           </header>
-
-          <dl className="ent-stats">
-            <div>
-              <dt className="eyebrow">Meetings</dt>
-              <dd>{stats.meetings}</dd>
-            </div>
-            <div>
-              <dt className="eyebrow">Time met</dt>
-              <dd>{stats.timeMet}</dd>
-            </div>
-            <div>
-              <dt className="eyebrow">Last met</dt>
-              <dd title={stats.lastMetFull}>{stats.lastMet}</dd>
-            </div>
-            <div>
-              <dt className="eyebrow">Companies</dt>
-              <dd>{distinctCompanyCount}</dd>
-            </div>
-          </dl>
 
           <SectionWelcome section="folders" />
 
@@ -1549,11 +1575,13 @@ export function ProjectScreen({
             folders={folders}
             companies={companies}
             selfEmails={selfEmails}
+            ownDomains={ownDomains}
+            hideHeading
             filterMode="company"
             rowBadgeMode="company"
             rowMenuSpec={rowMenuSpec}
             onOpenMeeting={onOpenMeeting}
-            emptyMessage="No meetings here yet. Drag a meeting or a company onto this project in the sidebar, or add a company above."
+            emptyMessage="No meetings here yet. Drag a meeting or a company onto this project in the sidebar, or choose Filing Rules… from the ⋯ menu."
           />
         </div>
       </div>

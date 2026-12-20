@@ -92,11 +92,11 @@ export function AIProcessingScreen({ onBack }: { onBack?: () => void; /** @depre
   const seq = useRef(0);
   const testSeq = useRef(0);
 
-  const load = useCallback(async (busyKey?: string) => {
+  const load = useCallback(async (busyKey?: string, forceRefresh = false) => {
     const n = ++seq.current;
     if (busyKey) setBusy(busyKey);
     try {
-      const r = await call("ai.status");
+      const r = await call("ai.status", forceRefresh ? { forceRefresh: true } : undefined);
       if (n === seq.current) {
         setS(r);
         setError(null);
@@ -156,7 +156,7 @@ export function AIProcessingScreen({ onBack }: { onBack?: () => void; /** @depre
       if (t !== testSeq.current) return;
       setTest(res);
       // A test can find a local server that just started: refresh status without overriding newer edits.
-      await load();
+      await load(undefined, true);
     } catch (e) {
       if (t === testSeq.current) {
         setTest({ ok: false, engine: "", latencyMs: 0, models: [], message: errorText(e) });
@@ -211,7 +211,7 @@ export function AIProcessingScreen({ onBack }: { onBack?: () => void; /** @depre
       {error && (
         <div className="scr-err" role="alert">
           <span>{error}</span>
-          <button className="btn g sm" type="button" onClick={() => void load()}>Retry</button>
+          <button className="btn g sm" type="button" onClick={() => void load(undefined, true)}>Retry</button>
         </div>
       )}
 
@@ -380,7 +380,7 @@ export function AIProcessingScreen({ onBack }: { onBack?: () => void; /** @depre
                   aria-label="Refresh models"
                   title="Refresh models"
                   disabled={!s || busy === "refresh"}
-                  onClick={() => void load("refresh")}
+                  onClick={() => void load("refresh", true)}
                 >
                   <span className={busy === "refresh" ? "ai-spin" : "ai-refresh-ic"} aria-hidden="true"><RefreshIcon /></span>
                 </button>

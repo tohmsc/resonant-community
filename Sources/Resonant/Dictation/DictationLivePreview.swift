@@ -41,8 +41,13 @@ final class DictationLivePreviewController {
         return adapter.isLoaded && adapter.supportsLivePreview
     }
 
-    func begin(buffer: DictationPreviewBuffer, decode: @escaping Decode) {
-        end()
+    func begin(
+        buffer: DictationPreviewBuffer,
+        decode: @escaping Decode,
+        initialConfirmed: String = ""
+    ) {
+        let trimmedConfirmed = initialConfirmed.trimmingCharacters(in: .whitespacesAndNewlines)
+        end(clearDisplayedText: trimmedConfirmed.isEmpty)
         generation &+= 1
         let session = generation
         let priorTask = task
@@ -58,7 +63,7 @@ final class DictationLivePreviewController {
             await priorTask?.value
             guard !Task.isCancelled else { return }
             var revision: UInt64 = 0
-            var transcript = DictationPreviewTranscript()
+            var transcript = DictationPreviewTranscript(initialConfirmed: trimmedConfirmed)
             var delay = initialInterval
             defer {
                 if self?.generation == session {
@@ -95,12 +100,14 @@ final class DictationLivePreviewController {
         }
     }
 
-    func end() {
+    func end(clearDisplayedText: Bool = true) {
         generation &+= 1
         buffer?.deactivate()
         buffer = nil
         task?.cancel()
-        onPreviewText?("")
+        if clearDisplayedText {
+            onPreviewText?("")
+        }
         // Keep the task as a join handle, but release its closure/model when
         // it finishes. Never let an old cleanup clear a newer session.
         let retired = task

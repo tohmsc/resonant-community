@@ -2,11 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import { Menu } from "@base-ui/react/menu";
 import type { AskAnswer, AskRecipe } from "../bridge";
 import { call, onPush } from "../bridge";
-import { autoStopHeadline, autoStopLeft, clock, eventStatus, liveElapsed, notesDraft, relative, useMeetings } from "../meetings";
+import { autoStopHeadline, autoStopLeft, clock, eventStatus, liveElapsed, notesDraft, relative, useMeetings, useMeetingsNow } from "../meetings";
 import { isWindowsPlatform } from "../platform";
 import { AIActivityBanner, AIStatusPill } from "./AIStatusPill";
 import { BrandMark } from "./AppLogo";
 import { Icons } from "./Icons";
+import { FolderGlyph } from "./FolderEmoji";
 import { micDescription, shortMicName } from "../micLabel";
 
 // The meeting, opened up: what's happening, the one action that matters,
@@ -14,7 +15,7 @@ import { micDescription, shortMicName } from "../micLabel";
 // and as the floating companion's panel mode.
 
 export function Notes({ initial, disabled, session }: { initial: string; disabled: boolean; session: string | null }) {
-  const [text, setText] = useState(initial);
+  const [text, setText] = useState(() => notesDraft.latestForSession(session) ?? initial);
   const ref = useRef<HTMLTextAreaElement>(null);
   // Swift's copy is the shared one (the main window and the floating panel
   // both edit it). Follow it whenever this editor isn't being typed in and has
@@ -84,7 +85,7 @@ function LiveAsk() {
             <p>{a.answer}</p>
             {a.citations.length > 0 && (
               <ul className="ask-cites">
-                {a.citations.map((c, j) => <li key={j}><span className="mono">{mmss(c.seconds)}</span> {c.speaker}: “{c.excerpt}”</li>)}
+                {a.citations.map((c, j) => <li key={j}><span className="tabular">{mmss(c.seconds)}</span> {c.speaker}: “{c.excerpt}”</li>)}
               </ul>
             )}
           </article>
@@ -149,7 +150,8 @@ export function MicPicker({ side = "bottom" }: { side?: "top" | "bottom" } = {})
 }
 
 export function MeetingPanel({ onClose, onMini, onOpenMcp, onOpenAISettings, floating = false }: { onClose: () => void; onMini?: () => void; onOpenMcp?: () => void; onOpenAISettings?: () => void; floating?: boolean }) {
-  const { data, busy, actionError, now, recording, focus, focusStatus, record, continueMeeting, stop, join, dismiss, startRoom, togglePause, bookmark, keepRecording, applyToday } = useMeetings();
+  const { data, busy, actionError, recording, focus, focusStatus, record, continueMeeting, stop, join, dismiss, startRoom, togglePause, bookmark, keepRecording, applyToday } = useMeetings();
+  const now = useMeetingsNow();
   const [marked, setMarked] = useState(false);
   useEffect(() => { if (!marked) return; const id = setTimeout(() => setMarked(false), 1600); return () => clearTimeout(id); }, [marked]);
   if (!data) return <aside className="mp" />;
@@ -285,7 +287,7 @@ export function MeetingPanel({ onClose, onMini, onOpenMcp, onOpenAISettings, flo
           <div className="mp-sec">
             <span className="eyebrow">Notes</span>
             {/* Keyed by recording: a new one starts a fresh editor, never the last one's text. */}
-            <Notes key={live?.startedAt ?? "idle"} initial={live?.notes ?? ""} disabled={!recording} session={live?.startedAt ?? null} />
+            <Notes key={live?.startedAt ?? "idle"} initial={live?.notes ?? ""} disabled={!recording || busy} session={live?.startedAt ?? null} />
           </div>
         )}
 
@@ -295,8 +297,8 @@ export function MeetingPanel({ onClose, onMini, onOpenMcp, onOpenAISettings, flo
           <div className="mp-sec">
             <span className="eyebrow">Later today</span>
             {later.slice(0, 4).map((ev) => (
-              <div className="mp-ev" key={ev.id}>
-                <span className="mono">{clock(ev.start)}</span>
+              <div className="mp-ev" key={ev.id} data-ctx="calendar-event" data-ctx-id={ev.id}>
+                <span className="tabular">{clock(ev.start)}</span>
                 <BrandMark source={{ url: ev.url }} size={14} fallback={<Icons.meeting />} />
                 <span className="ttl">{ev.title}</span>
               </div>
@@ -326,7 +328,7 @@ function SavedMeetingFilingBar({
   if (live.savedFolderName) {
     return (
       <div className="mp-alert mp-file-bar" role="status">
-        <Icons.folder />
+        <FolderGlyph emoji={folders.find((f) => f.id === live.savedFolderId)?.emoji} />
         <span>
           Filed to <b>{live.savedFolderName}</b>
           {live.savedFiledReason === "rule" ? " · by rule" : live.savedFiledReason === "series" ? " · by series" : ""}
@@ -361,7 +363,7 @@ function SavedMeetingFilingBar({
                       className="mi"
                       onClick={() => void call("meetings.fileSaved", { meetingId: live.savedMeetingId!, folderId: f.id }).then(applyToday)}
                     >
-                      <Icons.folder />{f.name}
+                      <FolderGlyph emoji={f.emoji} />{f.name}
                     </Menu.Item>
                   ))}
                 </Menu.Popup>
@@ -412,7 +414,7 @@ function SavedMeetingFilingBar({
                     className="mi"
                     onClick={() => void call("meetings.fileSaved", { meetingId: live.savedMeetingId!, folderId: f.id }).then(applyToday)}
                   >
-                    <Icons.folder />{f.name}
+                    <FolderGlyph emoji={f.emoji} />{f.name}
                   </Menu.Item>
                 ))}
               </Menu.Popup>

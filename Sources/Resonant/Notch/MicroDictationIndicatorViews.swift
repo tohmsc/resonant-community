@@ -97,10 +97,13 @@ struct MicroDictationIndicatorRootView: View {
         let isDark = colorScheme == .dark
         let visible = presentation.isPresented && presentation.style.usesFloatingMicroPanel && phase != .idle
 
-        // The orb is larger and liquid, so it gets a full frame rate.
-        let frameInterval = presentation.style == .glassOrb ? 1.0 / 60.0 : 1.0 / 30.0
+        // The orb is larger and liquid, so it gets a higher frame rate (scaled under load)
+        // while static completion/error states pause idle animation updates.
+        let baseInterval = presentation.style == .glassOrb ? (1.0 / 60.0) : (1.0 / 30.0)
+        let frameInterval = SystemLoadMonitor.shared.level.animationInterval(baseInterval)
+        let isStaticTerminalPhase = (phase == .done || phase == .error)
 
-        TimelineView(.animation(minimumInterval: frameInterval, paused: !visible || reduceMotion)) { timeline in
+        TimelineView(.animation(minimumInterval: frameInterval, paused: !visible || reduceMotion || isStaticTerminalPhase)) { timeline in
             let now = timeline.date.timeIntervalSinceReferenceDate
             let level = phase.isVoiceReactive && !coordinator.isAudioInputSilent
                 ? Double(min(max(coordinator.audioLevel, 0), 1))

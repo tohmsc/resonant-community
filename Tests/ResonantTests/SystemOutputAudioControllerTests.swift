@@ -100,6 +100,78 @@ final class SystemOutputAudioControllerTests: XCTestCase {
         await waitForVolume(volumeBox, toEqual: 0.8)
     }
 
+    func testBeginDuckingWithDelayDoesNotDuckImmediatelyAndDucksAfterDelay() async {
+        let volumeBox = LockedFloat32(0.8)
+        let controller = SystemOutputAudioController(
+            defaultOutputDeviceIDProvider: { 11 },
+            getVolume: { _ in volumeBox.value },
+            setVolume: { _, volume in
+                volumeBox.value = volume
+                return true
+            }
+        )
+
+        controller.beginDuckingIfNeeded(enabled: true, delay: .milliseconds(80))
+        try? await Task.sleep(for: .milliseconds(25))
+        XCTAssertEqual(volumeBox.value, 0.8, accuracy: 0.0001)
+
+        await waitForVolume(volumeBox, toEqual: 0.15)
+        controller.endDuckingIfNeeded()
+        await waitForVolume(volumeBox, toEqual: 0.8)
+    }
+
+    func testEndDuckingBeforeDelayCancelsPendingDuckAndInvokesCallbackSynchronously() async {
+        let volumeBox = LockedFloat32(0.8)
+        var setCalls = 0
+        let controller = SystemOutputAudioController(
+            defaultOutputDeviceIDProvider: { 11 },
+            getVolume: { _ in volumeBox.value },
+            setVolume: { _, volume in
+                setCalls += 1
+                volumeBox.value = volume
+                return true
+            }
+        )
+
+        controller.beginDuckingIfNeeded(enabled: true, delay: .milliseconds(120))
+        var restoredCallbacks = 0
+        controller.endDuckingIfNeeded {
+            restoredCallbacks += 1
+        }
+        XCTAssertEqual(restoredCallbacks, 1)
+
+        try? await Task.sleep(for: .milliseconds(180))
+        XCTAssertEqual(setCalls, 0)
+        XCTAssertEqual(volumeBox.value, 0.8, accuracy: 0.0001)
+    }
+
+    func testEndDuckingInvokesOnRestoredOnlyAfterVolumeRestored() async {
+        let volumeBox = LockedFloat32(0.8)
+        let controller = SystemOutputAudioController(
+            defaultOutputDeviceIDProvider: { 11 },
+            getVolume: { _ in volumeBox.value },
+            setVolume: { _, volume in
+                if abs(volume - 0.8) <= 0.0001 {
+                    Thread.sleep(forTimeInterval: 0.03)
+                }
+                volumeBox.value = volume
+                return true
+            }
+        )
+
+        controller.beginDuckingIfNeeded(enabled: true)
+        await waitForVolume(volumeBox, toEqual: 0.15)
+
+        let restored = expectation(description: "onRestored invoked after restore")
+        var volumeAtCallback: Float32 = -1
+        controller.endDuckingIfNeeded {
+            volumeAtCallback = volumeBox.value
+            restored.fulfill()
+        }
+        await fulfillment(of: [restored], timeout: 1.0)
+        XCTAssertEqual(volumeAtCallback, 0.8, accuracy: 0.0001)
+    }
+
     private func waitForVolume(
         _ volume: LockedFloat32,
         toEqual expected: Float32,

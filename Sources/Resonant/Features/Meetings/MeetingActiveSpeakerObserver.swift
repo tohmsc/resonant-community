@@ -437,6 +437,7 @@ final class MeetingActiveSpeakerObserver: @unchecked Sendable {
 
         pollingTask = Task.detached(priority: .utility) { [weak self] in
             var cachedTarget: TargetApp?
+            var cachedCallWindow: AXUIElement?
             var lastEmittedHint: LifecycleHint?
             while !Task.isCancelled {
                 try? await Task.sleep(for: Self.pollInterval)
@@ -447,6 +448,7 @@ final class MeetingActiveSpeakerObserver: @unchecked Sendable {
                 if isPaused { continue }
 
                 if cachedTarget == nil {
+                    cachedCallWindow = nil
                     cachedTarget = Self.resolveTargetApp(
                         detectedApp: initialApp,
                         browserURL: browserURL
@@ -468,7 +470,8 @@ final class MeetingActiveSpeakerObserver: @unchecked Sendable {
                 let pollOutcome = Self.pollActiveSpeakers(
                     target: resolved,
                     browserURL: browserURL,
-                    excludedLocalNames: excluded
+                    excludedLocalNames: excluded,
+                    cachedCallWindow: &cachedCallWindow
                 )
                 let hint = LifecycleHint(
                     windowVerified: pollOutcome.windowVerified,
@@ -484,6 +487,7 @@ final class MeetingActiveSpeakerObserver: @unchecked Sendable {
                     // Window closed or user switched away from the call window/tab;
                     // drop cached target so next tick re-discovers a verified call window.
                     cachedTarget = nil
+                    cachedCallWindow = nil
                     continue
                 }
                 guard !pollOutcome.names.isEmpty else { continue }
@@ -664,7 +668,8 @@ final class MeetingActiveSpeakerObserver: @unchecked Sendable {
     private static func pollActiveSpeakers(
         target: TargetApp,
         browserURL: String?,
-        excludedLocalNames: Set<String>
+        excludedLocalNames: Set<String>,
+        cachedCallWindow: inout AXUIElement?
     ) -> (
         names: [String],
         windowVerified: Bool,
@@ -672,31 +677,51 @@ final class MeetingActiveSpeakerObserver: @unchecked Sendable {
         surfaceState: MeetingActiveSpeakerParser.CallSurfaceState
     ) {
         let deadline = DispatchTime.now().uptimeNanoseconds + pollDeadlineNs
-        let axApp = AXUIElementCreateApplication(target.pid)
-        AXUIElementSetMessagingTimeout(axApp, axMessagingTimeoutSeconds)
 
-        var windowsRef: AnyObject?
-        guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-              let windows = windowsRef as? [AXUIElement] else {
-            return ([], false, nil, .unknown)
-        }
-
-        // Pin strictly to the verified call window instead of blindly polling windows.first.
+        // Fast path: probe the previously verified call window directly without
+        // fetching `kAXWindowsAttribute` or iterating every app window on each tick.
         var matchedWindow: AXUIElement?
-        for window in windows.prefix(8) {
-            guard !Task.isCancelled, DispatchTime.now().uptimeNanoseconds <= deadline else {
-                return ([], true, nil, .unknown)
-            }
-            AXUIElementSetMessagingTimeout(window, axMessagingTimeoutSeconds)
-            let title = copyStringAttribute(window, kAXTitleAttribute as CFString)
+        if let candidate = cachedCallWindow {
+            AXUIElementSetMessagingTimeout(candidate, axMessagingTimeoutSeconds)
+            let title = copyStringAttribute(candidate, kAXTitleAttribute as CFString)
             if MeetingActiveSpeakerParser.isVerifiedCallWindow(
                 title: title,
                 bundleID: target.bundleID,
                 platform: target.platform,
                 browserURL: browserURL
             ) {
-                matchedWindow = window
-                break
+                matchedWindow = candidate
+            }
+        }
+
+        if matchedWindow == nil {
+            cachedCallWindow = nil
+            let axApp = AXUIElementCreateApplication(target.pid)
+            AXUIElementSetMessagingTimeout(axApp, axMessagingTimeoutSeconds)
+
+            var windowsRef: AnyObject?
+            guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+                  let windows = windowsRef as? [AXUIElement] else {
+                return ([], false, nil, .unknown)
+            }
+
+            // Pin strictly to the verified call window instead of blindly polling windows.first.
+            for window in windows.prefix(8) {
+                guard !Task.isCancelled, DispatchTime.now().uptimeNanoseconds <= deadline else {
+                    return ([], true, nil, .unknown)
+                }
+                AXUIElementSetMessagingTimeout(window, axMessagingTimeoutSeconds)
+                let title = copyStringAttribute(window, kAXTitleAttribute as CFString)
+                if MeetingActiveSpeakerParser.isVerifiedCallWindow(
+                    title: title,
+                    bundleID: target.bundleID,
+                    platform: target.platform,
+                    browserURL: browserURL
+                ) {
+                    matchedWindow = window
+                    cachedCallWindow = window
+                    break
+                }
             }
         }
         guard let callWindow = matchedWindow else {

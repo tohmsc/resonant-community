@@ -1,3 +1,4 @@
+import Accelerate
 @preconcurrency import AVFoundation
 @preconcurrency import CoreML
 import FluidAudio
@@ -317,14 +318,23 @@ enum DictationAudioAnalyzer {
     static func preTranscriptionGateDiagnostics(audioSamples: [Float]) throws -> Diagnostics {
         let samples = sanitizedAnalysisSamples(audioSamples)
         let config = DetectionConfig.preTranscriptionGate
+        let frameEnergies = rmsFrames(samples, frameSize: config.frameSize, hopSize: config.hopSize)
+        let (noiseFloor, threshold) = noiseFloorAndThreshold(for: frameEnergies, config: config)
         let segmentation = SegmentationResult(
-            speechSegments: detectSpeechSegments(in: samples, config: config),
+            speechSegments: detectSpeechSegments(
+                sampleCount: samples.count,
+                frameEnergies: frameEnergies,
+                threshold: threshold,
+                config: config
+            ),
             source: .energyFallback
         )
         guard let diagnostics = diagnostics(
             for: samples,
-            segmentation: segmentation,
-            fallbackConfig: config
+            frames: frameEnergies,
+            noiseFloor: noiseFloor,
+            threshold: threshold,
+            segmentation: segmentation
         ) else {
             throw TranscriberError.transcriptionFailed("Audio too short")
         }
@@ -349,35 +359,48 @@ enum DictationAudioAnalyzer {
     ) -> Diagnostics? {
         guard !samples.isEmpty else { return nil }
         let frames = rmsFrames(samples, frameSize: fallbackConfig.frameSize, hopSize: fallbackConfig.hopSize)
+        let (noiseFloor, threshold) = noiseFloorAndThreshold(for: frames, config: fallbackConfig)
+        return diagnostics(
+            for: samples,
+            frames: frames,
+            noiseFloor: noiseFloor,
+            threshold: threshold,
+            segmentation: segmentation
+        )
+    }
+
+    private static func diagnostics(
+        for samples: [Float],
+        frames: [Float],
+        noiseFloor: Float,
+        threshold: Float,
+        segmentation: SegmentationResult
+    ) -> Diagnostics? {
+        guard !samples.isEmpty else { return nil }
         let peak = frames.max() ?? 0
         var truePeak: Float = 0
-        var clippedSampleCount = 0
-        var finiteSampleCount = 0
-        for sample in samples {
-            guard sample.isFinite else { continue }
-            let magnitude = abs(sample)
-            finiteSampleCount += 1
-            if magnitude > truePeak { truePeak = magnitude }
-            if magnitude >= clippingSampleThreshold { clippedSampleCount += 1 }
+        samples.withUnsafeBufferPointer { buf in
+            if let base = buf.baseAddress { vDSP_maxmgv(base, 1, &truePeak, vDSP_Length(buf.count)) }
+        }
+        let clippedSampleCount: Int
+        let finiteSampleCount: Int
+        if truePeak.isFinite && truePeak < clippingSampleThreshold {
+            clippedSampleCount = 0
+            finiteSampleCount = samples.count
+        } else {
+            var tp: Float = 0, clipped = 0, finite = 0
+            for sample in samples where sample.isFinite {
+                let magnitude = abs(sample)
+                finite += 1
+                if magnitude > tp { tp = magnitude }
+                if magnitude >= clippingSampleThreshold { clipped += 1 }
+            }
+            truePeak = tp; clippedSampleCount = clipped; finiteSampleCount = finite
         }
         let clipRatio = finiteSampleCount > 0
             ? Float(clippedSampleCount) / Float(finiteSampleCount)
             : 0
         let mean = frames.isEmpty ? 0 : frames.reduce(0, +) / Float(frames.count)
-        let threshold = frames.isEmpty
-            ? fallbackConfig.minimumEnergyThreshold
-            : speechThreshold(for: frames, config: fallbackConfig)
-        let noiseFloor: Float
-        if frames.isEmpty {
-            noiseFloor = 0
-        } else {
-            let sorted = frames.sorted()
-            let index = min(
-                sorted.count - 1,
-                max(0, Int(Double(sorted.count - 1) * fallbackConfig.noiseFloorPercentile))
-            )
-            noiseFloor = sorted[index]
-        }
         let voiced = segmentation.speechSegments.reduce(0) { $0 + $1.durationSeconds }
         return Diagnostics(
             audioDurationSeconds: Double(samples.count) / Double(sampleRate),
@@ -403,7 +426,12 @@ enum DictationAudioAnalyzer {
     }
 
     static func sanitizedAnalysisSamples(_ samples: [Float]) -> [Float] {
-        samples.map { $0.isFinite ? $0 : 0 }
+        guard !samples.isEmpty else { return samples }
+        var maxMag: Float = 0
+        samples.withUnsafeBufferPointer { buf in
+            if let base = buf.baseAddress { vDSP_maxmgv(base, 1, &maxMag, vDSP_Length(buf.count)) }
+        }
+        return maxMag.isFinite ? samples : samples.map { $0.isFinite ? $0 : 0 }
     }
 
     static func detectSpeechSegments(
@@ -415,7 +443,23 @@ enum DictationAudioAnalyzer {
         let frameEnergies = rmsFrames(samples, frameSize: config.frameSize, hopSize: config.hopSize)
         guard !frameEnergies.isEmpty else { return [] }
 
-        let threshold = speechThreshold(for: frameEnergies, config: config)
+        let (_, threshold) = noiseFloorAndThreshold(for: frameEnergies, config: config)
+        return detectSpeechSegments(
+            sampleCount: samples.count,
+            frameEnergies: frameEnergies,
+            threshold: threshold,
+            config: config
+        )
+    }
+
+    private static func detectSpeechSegments(
+        sampleCount: Int,
+        frameEnergies: [Float],
+        threshold: Float,
+        config: DetectionConfig
+    ) -> [SpeechSegment] {
+        guard !frameEnergies.isEmpty else { return [] }
+
         let minimumSpeechFrames = max(
             1,
             Int((config.minimumSpeechDuration * Double(sampleRate) / Double(config.hopSize)).rounded(.up))
@@ -442,7 +486,7 @@ enum DictationAudioAnalyzer {
 
             let startSample = max(0, startFrame * config.hopSize)
             let endSample = min(
-                samples.count,
+                sampleCount,
                 max(startSample, endFrame * config.hopSize + config.frameSize)
             )
 
@@ -510,30 +554,36 @@ enum DictationAudioAnalyzer {
 
     private static func rmsFrames(_ samples: [Float], frameSize: Int, hopSize: Int) -> [Float] {
         guard frameSize > 0, hopSize > 0 else { return [] }
-        if samples.count <= frameSize {
-            return [rms(samples)]
+        return samples.withUnsafeBufferPointer { buffer in
+            if samples.count <= frameSize {
+                return [rms(buffer)]
+            }
+
+            var values: [Float] = []
+            values.reserveCapacity(((samples.count - frameSize) / hopSize) + 1)
+
+            var start = 0
+            while start < buffer.count {
+                let end = min(buffer.count, start + frameSize)
+                values.append(rms(UnsafeBufferPointer(rebasing: buffer[start..<end])))
+                if end == buffer.count { break }
+                start += hopSize
+            }
+
+            return values
         }
-
-        var values: [Float] = []
-        values.reserveCapacity(((samples.count - frameSize) / hopSize) + 1)
-
-        var start = 0
-        while start < samples.count {
-            let end = min(samples.count, start + frameSize)
-            values.append(rms(Array(samples[start..<end])))
-            if end == samples.count { break }
-            start += hopSize
-        }
-
-        return values
     }
 
-    private static func rms(_ samples: [Float]) -> Float {
-        guard !samples.isEmpty else { return 0 }
+    private static func rms(_ samples: UnsafeBufferPointer<Float>) -> Float {
+        guard let base = samples.baseAddress, !samples.isEmpty else { return 0 }
+        var meanSquare: Float = 0
+        vDSP_measqv(base, 1, &meanSquare, vDSP_Length(samples.count))
+        if meanSquare.isFinite {
+            return sqrt(max(0, meanSquare))
+        }
         var sum = Float.zero
         var finiteSampleCount = 0
-        for sample in samples {
-            guard sample.isFinite else { continue }
+        for sample in samples where sample.isFinite {
             let squared = sample * sample
             guard squared.isFinite else { continue }
             sum += squared
@@ -543,17 +593,21 @@ enum DictationAudioAnalyzer {
         return sqrt(sum / Float(finiteSampleCount))
     }
 
-    private static func speechThreshold(
+    private static func noiseFloorAndThreshold(
         for frameEnergies: [Float],
         config: DetectionConfig
-    ) -> Float {
+    ) -> (noiseFloor: Float, threshold: Float) {
+        guard !frameEnergies.isEmpty else {
+            return (0, config.minimumEnergyThreshold)
+        }
         let sorted = frameEnergies.sorted()
         let percentileIndex = min(
             sorted.count - 1,
             max(0, Int(Double(sorted.count - 1) * config.noiseFloorPercentile))
         )
         let noiseFloor = sorted[percentileIndex]
-        return max(config.minimumEnergyThreshold, noiseFloor * config.thresholdMultiplier)
+        let threshold = max(config.minimumEnergyThreshold, noiseFloor * config.thresholdMultiplier)
+        return (noiseFloor, threshold)
     }
 }
 

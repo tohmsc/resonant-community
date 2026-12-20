@@ -73,12 +73,17 @@ extension WebUIBridge {
         let target: String
     }
 
+    private struct AIStatusParams: Decodable {
+        var forceRefresh: Bool?
+    }
+
     func handleAI(method: String, params: [String: Any]) async throws -> any Encodable {
         let appState = try requireAppState()
 
         switch method {
         case "ai.status":
-            return await aiStatusDTO(appState: appState)
+            let p = try? BridgeParams.decode(AIStatusParams.self, from: params)
+            return await aiStatusDTO(appState: appState, allowCache: !(p?.forceRefresh ?? false))
 
         case "ai.update":
             let p = try BridgeParams.decode(AIUpdateParams.self, from: params)
@@ -141,7 +146,7 @@ extension WebUIBridge {
             }
             AIEngineService.invalidateProbeCache()
             push("meeting.changed", payload: nil)
-            return await aiStatusDTO(appState: appState)
+            return await aiStatusDTO(appState: appState, allowCache: false)
 
         case "ai.clearKey":
             let p = try BridgeParams.decode(AIClearKeyParams.self, from: params, errorDescription: "ai.clearKey needs target")
@@ -155,7 +160,7 @@ extension WebUIBridge {
             }
             AIEngineService.invalidateProbeCache()
             push("meeting.changed", payload: nil)
-            return await aiStatusDTO(appState: appState)
+            return await aiStatusDTO(appState: appState, allowCache: false)
 
         case "ai.test":
             do {
@@ -190,9 +195,9 @@ extension WebUIBridge {
         }
     }
 
-    private func aiStatusDTO(appState: AppState) async -> AIStatusDTO {
+    private func aiStatusDTO(appState: AppState, allowCache: Bool = true) async -> AIStatusDTO {
         let settings = appState.settingsManager
-        let capabilities = await AIEngineService.probeCapabilities(settings: settings)
+        let capabilities = await AIEngineService.probeCapabilities(settings: settings, allowCache: allowCache)
         let mode = settings.aiProcessingModeEnum
         let byokProvider = settings.aiBYOKProviderEnum
         let rawByokKey = settings.byokAPIKey(for: byokProvider, customBaseURL: settings.aiBYOKBaseURL)

@@ -298,7 +298,7 @@ final class MicroIndicatorCalloutController {
         let isNew = current == nil || !panel.isVisible
         let kindChanged: Bool = {
             switch (current, content) {
-            case (.live, .live), (.issue, .issue): return false
+            case (.live, .live), (.issue, .issue), (.modelTransfer, .modelTransfer): return false
             default: return true
             }
         }()

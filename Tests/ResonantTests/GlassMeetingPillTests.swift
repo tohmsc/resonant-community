@@ -5,6 +5,15 @@ import XCTest
 
 @MainActor
 final class GlassMeetingPillTests: XCTestCase {
+    func testSavedMeetingDropsKeepTheirWordsOffTheCurve() {
+        for wordCount in [0, 42] {
+            let label = BottomDictationPill.meetingSavedLabel(wordCount: wordCount)
+            let arrow = wordCount > 0 ? GlassPillMetrics.gap + GlassPillMetrics.glyph : 0
+            let needed = GlassPillMenuContent.wordsTextWidth(label) + arrow + 2 * GlassPillMetrics.textInset
+            XCTAssertGreaterThanOrEqual(GlassCircleMenuContent.meetingSaved(wordCount: wordCount).size.width, needed, label)
+        }
+    }
+
     func testHostsMeetingIndicatorOnlyInGlassBottomPillAndScreenEdgeMode() {
         XCTAssertTrue(
             BottomDictationPillController.hostsMeetingIndicator(
@@ -170,6 +179,49 @@ final class GlassMeetingPillTests: XCTestCase {
                 canRetryFailedMeeting: false
             )
         )
+    }
+
+    func testResolveMeetingStateHidesCancelledStartupWhileRecorderUnwinds() {
+        XCTAssertEqual(
+            BottomDictationPillController.resolveMeetingState(
+                hostsMeetingIndicator: true,
+                phase: .hidden,
+                title: "Sync",
+                errorMessage: nil,
+                errorSubtype: nil,
+                audioHealthMessage: nil,
+                audioHealthSubtype: nil,
+                isRecorderStarting: true,
+                isRecorderRecording: false,
+                isRecorderPaused: false,
+                canRetryFailedMeeting: false,
+                isStartCancelled: false
+            ),
+            .starting(title: "Sync")
+        )
+
+        for (phase, isRecording) in [
+            (MeetingCompanionState.Phase.hidden, false),
+            (.hidden, true),
+            (.starting, true),
+        ] {
+            XCTAssertNil(
+                BottomDictationPillController.resolveMeetingState(
+                    hostsMeetingIndicator: true,
+                    phase: phase,
+                    title: "Sync",
+                    errorMessage: nil,
+                    errorSubtype: nil,
+                    audioHealthMessage: nil,
+                    audioHealthSubtype: nil,
+                    isRecorderStarting: true,
+                    isRecorderRecording: isRecording,
+                    isRecorderPaused: false,
+                    canRetryFailedMeeting: false,
+                    isStartCancelled: true
+                )
+            )
+        }
     }
 
     func testShouldPresentShowsActiveMeetingBeforeDictationModelLoads() {

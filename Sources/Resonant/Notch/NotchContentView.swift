@@ -32,6 +32,7 @@ struct NotchContentView: View {
                 }
             }
             .padding(.horizontal, horizontalPadding(for: presentationStyle))
+            .environment(coordinator.noiseWarning)
 
             if coordinator.expressionVisible,
                let expression = coordinator.activeExpression,

@@ -48,7 +48,7 @@
    shifted and clipped by that padding, so it never starts on a dot. It is one
    line tall and wraps: a stat that does not fit drops out whole instead of
    being cut mid-word. */
-.pmc-m-meta, .vm-vp-meta { --dot: 14px; display: flex; flex-wrap: wrap; font: 11px/18px var(--mono); color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.pmc-m-meta, .vm-vp-meta { --dot: 14px; display: flex; flex-wrap: wrap; font: 12px/18px var(--sans); color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .pmc-m-meta { flex: 1 1 0; min-width: 0; height: 18px; overflow: hidden; margin-left: calc(var(--s-3) - var(--dot)); clip-path: inset(0 0 0 var(--dot)); }
 .pmc-m-meta:only-child { margin-left: calc(-1 * var(--dot)); }
 :is(.pmc-m-meta, .vm-vp-meta) > span { position: relative; padding-left: var(--dot); white-space: nowrap; }
@@ -165,24 +165,76 @@
 @media (prefers-reduced-motion: reduce) { .pm-alias-x, .pop-merge .mi small { transition: none; } }
 .pm-aliases-err { flex-basis: 100%; font-size: 12px; color: var(--live-text); }
 
-/* ── notice with Undo ───────────────────────────────────────────────────── */
-.pm-notice { display: flex; align-items: center; gap: var(--s-2); margin-top: var(--s-4); padding: 0 var(--s-1) 0 var(--s-3); min-height: var(--ctl); border-radius: 8px; font-size: 12.5px; color: var(--ink); background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line-2); animation: pmc-in .16s ease-out; }
-.pm-notice > .ico { flex: none; width: 14px; height: 14px; color: var(--ink-2); }
-.pm-notice.err { color: var(--live-text); }
-.pm-notice-t { flex: 1; min-width: 0; overflow-wrap: anywhere; padding-block: 6px; }
-.pm-notice .md-link { flex: none; font-weight: 500; }
-.pm-notice-x { all: unset; flex: none; width: var(--ctl-sm); height: var(--ctl-sm); border-radius: 6px; display: grid; place-items: center; color: var(--ink-3); }
+/* ── finished: notice with Undo ─────────────────────────────────────────── */
+/* The inline banner and the answered merge card are the same row on two
+   surfaces. Each shell is a one-row grid without vertical padding, so closing
+   takes it from 1fr to 0fr (and its margin to 0) and what sits below slides up.
+   Closing runs a little shorter than the store's 260ms so it is never cut off.
+   The card's own shrink from question to result is measured in MergeShell. */
+:is(.pm-notice, .pmc.morphed) { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: 1fr; align-items: stretch; overflow: hidden; transition: grid-template-rows .24s cubic-bezier(.2, 0, 0, 1), margin .24s cubic-bezier(.2, 0, 0, 1), opacity .18s ease-out; }
+:is(.pm-notice, .pmc.morphed)[data-phase="closing"] { opacity: 0; pointer-events: none; }
+@media (prefers-reduced-motion: no-preference) {
+  :is(.pm-notice, .pmc.morphed)[data-phase="closing"] { grid-template-rows: 0fr; margin-block: 0; }
+}
+.pm-notice { margin-top: var(--s-4); border-radius: 8px; background: var(--bg-2); box-shadow: inset 0 0 0 1px var(--line); animation: pm-open .24s cubic-bezier(.2, 0, 0, 1); }
+@keyframes pm-open { from { grid-template-rows: 0fr; margin-block: 0; opacity: 0; } }
+.pmc.morphed { padding: 0; }
+
+.pm-row { min-width: 0; min-height: 0; overflow: hidden; }
+.pm-row-in { display: flex; align-items: center; gap: var(--s-2); min-height: 40px; padding: 0 6px 0 10px; font-size: 13px; line-height: 18px; color: var(--ink); }
+.pmc.morphed .pm-row-in { min-height: 48px; padding: 0 10px 0 var(--s-4); gap: var(--s-3); }
+.pm-badge { flex: none; display: grid; place-items: center; width: 20px; height: 20px; border-radius: 10px; color: var(--on-fill); background: var(--fill); animation: pm-badge .26s cubic-bezier(.2, 0, 0, 1) both; }
+.pm-badge .ico { width: 12px; height: 12px; }
+.pm-badge .ico path { stroke-width: 2; stroke-dasharray: 14; animation: pm-draw .24s cubic-bezier(.2, 0, 0, 1) .1s both; }
+.pm-row-t { flex: 1; min-width: 0; padding-block: 6px; overflow-wrap: anywhere; text-wrap: pretty; }
+.pm-row-t > span { display: block; animation: pm-text .2s ease-out .04s both; }
+.pm-row.err .pm-row-t { color: var(--live-text); }
+@keyframes pm-badge { from { opacity: 0; scale: .6; } }
+@keyframes pm-draw { from { stroke-dashoffset: 14; } }
+@keyframes pm-text { from { opacity: 0; translate: 0 4px; } }
+
+.pm-row .pm-undo { position: relative; flex: none; box-sizing: border-box; display: inline-flex; align-items: center; height: var(--ctl-sm); padding: 0 var(--s-2); border-radius: 6px; font-weight: 500; color: var(--ink); text-decoration: none; font-variant-numeric: tabular-nums; transition: background-color .12s ease-out, scale .15s ease-out; }
+.pm-row .pm-undo:hover:not(:disabled) { background: var(--line); }
+.pm-row .pm-undo:disabled { color: var(--ink-3); }
+.pm-notice-x { all: unset; position: relative; flex: none; width: var(--ctl-sm); height: var(--ctl-sm); border-radius: 6px; display: grid; place-items: center; color: var(--ink-3); transition: color .12s ease-out, background-color .12s ease-out, scale .15s ease-out; }
 .pm-notice-x .ico { width: 12px; height: 12px; }
-.pm-notice-x:hover { color: var(--ink); background: var(--line); }
-.pm-notice-x:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
-@media (prefers-reduced-motion: reduce) { .pm-notice { animation: none; } }
+.pm-notice-x:hover:not(:disabled) { color: var(--ink); background: var(--line); }
+.pm-notice-x:disabled { opacity: .4; }
+:is(.pm-undo, .pm-notice-x):focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
+:is(.pm-undo, .pm-notice-x):active:not(:disabled) { scale: .96; }
+/* The row is taller than its buttons; let the spare height be clickable. */
+:is(.pm-undo, .pm-notice-x)::after { content: ""; position: absolute; inset: -6px 0; }
+
+/* Time left before it closes by itself. Holds still while the row is in use. */
+.pm-count { position: absolute; inset: auto 0 0; height: 1.5px; background: var(--ink); opacity: .16; transform-origin: 0 50%; animation: pm-count linear both; pointer-events: none; }
+@keyframes pm-count { to { transform: scaleX(0); } }
+.pm-row:is(.paused, :hover, :focus-within) .pm-count { animation-play-state: paused; }
+
+@media (prefers-reduced-motion: reduce) {
+  :is(.pm-notice, .pmc.morphed) { transition: opacity .18s ease-out; }
+  .pm-notice, .pm-badge, .pm-row-t > span { animation: pm-fade .18s ease-out both; }
+  .pm-badge .ico path { animation: none; }
+  .pm-count { display: none; }
+}
+@keyframes pm-fade { from { opacity: 0; } }
 
 /* ── Settings › Voice ID blocks ─────────────────────────────────────────── */
 .vm-notice { margin: var(--s-2) 0; }
 .vm-block { padding: var(--s-3) 0 var(--s-4); box-shadow: inset 0 1px 0 var(--line); }
 .vm-h b { display: block; font-weight: 500; }
 .vm-h small { display: block; max-width: 60ch; margin-top: var(--s-h); font-size: 12px; line-height: 1.4; color: var(--ink-3); }
-.vm-cards { display: grid; gap: var(--s-3); margin-top: var(--s-3); }
+/* Margins, not gap, so a closing card can take its spacing with it. */
+.vm-cards { margin-top: var(--s-3); }
+.vm-cards > .pmc + .pmc { margin-top: var(--s-3); }
+.vm-cards > .pmc:not(.morphed) { transition: margin .24s cubic-bezier(.2, 0, 0, 1); }
+.vm-cards > .pmc + .pmc[data-phase="closing"], .vm-cards > .pmc[data-phase="closing"]:first-child + .pmc { margin-top: 0; }
+/* The last suggestion was answered: the heading is gone, so ease the card up
+   into its room, then fold the block away with the card. */
+.vm-block.solo { transition: padding .24s cubic-bezier(.2, 0, 0, 1), box-shadow .24s ease-out; }
+.vm-block.solo .vm-cards { margin-top: 0; animation: vm-solo .26s cubic-bezier(.2, 0, 0, 1); }
+@keyframes vm-solo { from { margin-top: 68px; } }
+.vm-block.solo[data-phase="closing"] { padding-block: 0; box-shadow: inset 0 1px 0 transparent; }
+@media (prefers-reduced-motion: reduce) { .vm-cards > .pmc:not(.morphed), .vm-block.solo { transition: none; } .vm-block.solo .vm-cards { animation: none; } }
 .vm-block > .pmc-err { margin-top: 0; }
 /* Learned speakers: a plain roster of face, name and email. A row's numbers
    show when you point at it; focusing the list with the keyboard shows them

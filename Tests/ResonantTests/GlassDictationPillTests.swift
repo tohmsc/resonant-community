@@ -17,6 +17,18 @@ final class GlassDictationPillTests: XCTestCase {
         XCTAssertEqual(Double(GlassPillMetrics.listeningWidth), 34 * pow(phi, 3), accuracy: 0.05)
     }
 
+    func testWordsKeepAStepMoreRoomFromTheCurveThanADisc() {
+        XCTAssertEqual(GlassPillMetrics.textInset, GlassPillMetrics.glyph)
+        XCTAssertEqual(GlassPillMetrics.textTrailingPadding, 6.5)
+        // The pill's own inset stays the disc's; the row adds the rest.
+        let metrics = BottomDictationPill.metrics(for: .glass)
+        XCTAssertEqual(metrics.trailingPadding, GlassPillMetrics.inset)
+        XCTAssertEqual(metrics.trailingPadding + GlassPillMetrics.textTrailingPadding, GlassPillMetrics.textInset)
+        // Words in the pill, the live bubble and a whisper all end at the same distance.
+        XCTAssertEqual(GlassPillMenuContent.wordsInset, GlassPillMetrics.textInset)
+        XCTAssertEqual(GlassPillWhisper.inset, GlassPillMetrics.textInset)
+    }
+
     func testGlassLayoutPadsThePillToItsGeometry() {
         let metrics = BottomDictationPill.metrics(for: .glass)
         XCTAssertEqual(metrics.orbSize + 2 * metrics.verticalPadding, GlassPillMetrics.height)
@@ -1412,8 +1424,12 @@ final class GlassDictationPillTests: XCTestCase {
         XCTAssertEqual(host.fittingSize.width, GlassPillMetrics.listeningWidth, accuracy: 0.01)
         XCTAssertEqual(host.fittingSize.height, GlassPillMetrics.height, accuracy: 0.01)
 
+        typealias M = GlassPillIssue.LayoutMetrics
         let issue = GlassPillIssue(message: "No microphone found", solution: .init(label: "Use MacBook Pro", fix: .useMic(id: "m")))
-        XCTAssertEqual(issue.size.height, GlassPillMenuGeometry.menuHeight(rows: 2))
+        XCTAssertEqual(
+            issue.size.height,
+            M.headerTopInset + GlassPillIssue.lineHeight + M.actionGap + M.tileHeight + M.footerGutter
+        )
         XCTAssertLessThan(issue.size.width, GlassPillMenuGeometry.width, "a short problem gets a small drop")
         XCTAssertGreaterThan(issue.size.width, GlassPillMetrics.listeningWidth / 2)
         let geometry = GlassPillMenuGeometry(
@@ -1429,7 +1445,95 @@ final class GlassDictationPillTests: XCTestCase {
         // A long raw message wraps to two lines at most, and the drop grows by one line.
         let long = GlassPillIssue(message: String(repeating: "The meeting audio could not be captured ", count: 3), solution: nil)
         XCTAssertEqual(long.lines, 2)
-        XCTAssertEqual(long.size.height, GlassPillMenuGeometry.rowHeight + GlassPillIssue.lineHeight + 2 * GlassPillMenuGeometry.padding)
+        XCTAssertEqual(
+            long.size.height,
+            M.headerTopInset + 2 * GlassPillIssue.lineHeight + M.infoBottomInset
+        )
+    }
+
+    func testIssueDropConcentricFooterTilesAndLayoutInvariants() {
+        typealias M = GlassPillIssue.LayoutMetrics
+
+        // Concentric footer tiles match the outer drop corner radius less the gutter.
+        XCTAssertEqual(GlassPillMenuGeometry.cornerRadius - M.footerGutter, M.tileCornerRadius)
+        XCTAssertEqual(M.tileCornerRadius, 8)
+        XCTAssertEqual(M.tileHeight, 34)
+
+        // No phantom 29 pt hazard-slot waste: medium messages stay on one line cleanly.
+        let oneLine = GlassPillIssue(message: "Downloading Parakeet TDT v3…", solution: nil)
+        XCTAssertEqual(oneLine.lines, 1)
+
+        // Secondary-only, primary-only, and dismiss-only issues are all interactive.
+        let secondaryOnly = GlassPillIssue(
+            message: "Use fallback",
+            solution: nil,
+            secondarySolution: .init(label: "Try again", fix: .retry)
+        )
+        XCTAssertTrue(secondaryOnly.isInteractive)
+        XCTAssertTrue(GlassPillIssue(message: "Copy", solution: .init(label: "Copy", fix: .copyDictation)).isInteractive)
+        XCTAssertTrue(GlassPillIssue(message: "Notice", solution: nil, showsDismiss: true).isInteractive)
+        XCTAssertFalse(GlassPillIssue(message: "Plain notice", solution: nil, showsDismiss: false).isInteractive)
+
+        // Progress + top-right dismiss allocates no footer action tile row.
+        let downloadingNext = GlassPillIssue.makeModelStatus(
+            PillModelStatus(
+                id: UUID(),
+                kind: .downloadingForNext(
+                    modelID: "qwen",
+                    modelName: "Qwen3 ASR",
+                    isLoading: false,
+                    progress: 0.35,
+                    currentModelName: "Parakeet v3"
+                )
+            )
+        )
+        XCTAssertFalse(downloadingNext.hasActionTiles)
+        XCTAssertLessThan(
+            downloadingNext.size.height,
+            M.headerTopInset + GlassPillIssue.lineHeight + M.actionGap + M.tileHeight + M.footerGutter
+        )
+
+        // Adaptive footer tile sizing: 50/50 split for balanced pairs, natural split for long asymmetric labels.
+        let balanced = GlassPillIssue(
+            message: "Accessibility is off",
+            detail: "“Meeting notes at 3pm”",
+            solution: .init(label: "Copy", fix: .copyDictation, icon: "doc.on.clipboard"),
+            secondarySolution: .init(label: "Open Settings", fix: .standard),
+            showsDismiss: true
+        ).layout
+        XCTAssertEqual(balanced.tileWidths.count, 2)
+        XCTAssertEqual(balanced.tileWidths[0], balanced.tileWidths[1], accuracy: 0.01)
+
+        let asymmetric = GlassPillIssue(
+            message: "The model isn’t ready",
+            detail: "Saved audio ready to transcribe",
+            solution: .init(label: "Use Whisper Large v3 Turbo", fix: .switchModel(id: "whisper-large-v3-turbo", retryPendingAudio: true)),
+            secondarySolution: .init(label: "Try again", fix: .retry),
+            showsDismiss: true
+        ).layout
+        XCTAssertLessThanOrEqual(asymmetric.size.width, M.maxExpandedWidth)
+        XCTAssertEqual(asymmetric.tileWidths.count, 2)
+        XCTAssertGreaterThan(asymmetric.tileWidths[0], asymmetric.tileWidths[1])
+        XCTAssertEqual(
+            asymmetric.tileWidths[0] + asymmetric.tileWidths[1] + M.tileGap + 2 * M.footerGutter,
+            asymmetric.size.width,
+            accuracy: 0.5
+        )
+
+        // Tallest composite still fits inside the upward panel headroom with the 13 pt neck gap.
+        let tallest = GlassPillIssue(
+            message: "Still recording. No sound from MacBook Pro Microphone right now",
+            detail: "1.5 GB · keeps recording with Parakeet v3 while downloading",
+            solution: .init(label: "Download", fix: .downloadModel(id: "qwen"), icon: "arrow.down.circle"),
+            secondarySolution: .init(label: "Use Parakeet v3", fix: .switchModel(id: "parakeet-v3", retryPendingAudio: false)),
+            progress: 0.42,
+            showsDismiss: true
+        )
+        XCTAssertEqual(tallest.lines, 2)
+        XCTAssertLessThan(tallest.size.height + GlassPillMenuGeometry.gap, GlassPillGooShape.topMargin)
+        let pill = CGSize(width: GlassPillMetrics.listeningWidth, height: GlassPillMetrics.height)
+        let centredGeometry = GlassPillMenuGeometry(zone: .mic, pillSize: pill, menuSize: tallest.size, centred: true)
+        XCTAssertEqual(centredGeometry.menuRect.midX, pill.width / 2, accuracy: 0.001)
     }
 
     // MARK: Clear glass (beta)
@@ -1734,47 +1838,82 @@ extension GlassDictationPillTests {
         )
     }
 
-    func testWhisperDropIsOneRowThatHugsWhatItSays() {
+    private func editWhisper(_ before: String, _ after: String, in surface: String? = nil) -> GlassPillWhisper {
+        GlassPillWhisper(WordLearningPrompt(kind: .memory(.editLearned(EditExemplarActivation(
+            eventID: UUID(),
+            before: before,
+            after: after,
+            surfaceName: surface
+        )))).whisper)
+    }
+
+    func testLearnedWordIsTwoLinesThatNeverMoveWhileTheyAreRead() {
         let spoken = whisper(isMorphed: false)
         let resolved = whisper(isMorphed: true)
         let hovered = whisper(isMorphed: true, isHovered: true)
 
-        // Before the morph only the spoken form is out, and no button.
         XCTAssertTrue(spoken.showsLeadOnly)
-        XCTAssertEqual(spoken.actions, [])
         XCTAssertFalse(resolved.showsLeadOnly)
-        XCTAssertEqual(resolved.actions, [], "zero buttons at rest on a passive learn")
-        XCTAssertEqual(hovered.actions, [.undo])
-
-        for size in [spoken.size, resolved.size, hovered.size] {
-            XCTAssertEqual(size.height, GlassPillMetrics.height, "never a second row")
-            XCTAssertGreaterThanOrEqual(size.width, GlassPillWhisper.minWidth)
-            XCTAssertLessThanOrEqual(size.width, GlassPillWhisper.maxWidth)
-            XCTAssertEqual(size.width.truncatingRemainder(dividingBy: GlassPillMetrics.gap), 0, accuracy: 0.001)
+        XCTAssertEqual(resolved.headline, "Learned word")
+        // Undo is in sight the whole time; the pointer only fills it in.
+        for stage in [spoken, resolved, hovered] {
+            XCTAssertEqual(stage.buttons, [.undo])
+            XCTAssertEqual(stage.size, resolved.size, "neither the morph nor the pointer resizes the drop")
         }
-        // spoken → spoken → written → … with Undo: each wider than the last.
-        XCTAssertLessThan(spoken.size.width, resolved.size.width)
-        XCTAssertLessThan(resolved.size.width, hovered.size.width)
-        XCTAssertGreaterThanOrEqual(
-            hovered.size.width - resolved.size.width,
-            GlassPillWhisper.buttonWidth("Undo") - GlassPillMetrics.gap,
-            "the drop widens by about the Undo capsule"
-        )
-
-        // The golden steps: 56 is the floor (34 + 21, on the 8 step).
+        XCTAssertEqual(resolved.size.height, GlassPillWhisper.twoLineHeight)
+        XCTAssertEqual(GlassPillWhisper.twoLineHeight, GlassPillMetrics.height + GlassPillMetrics.disc)
+        XCTAssertEqual(resolved.size.width.truncatingRemainder(dividingBy: GlassPillMetrics.gap), 0, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(resolved.size.width, GlassPillWhisper.minLearningWidth)
+        XCTAssertEqual(GlassPillMenuContent.whisper(resolved).size, resolved.size)
         XCTAssertEqual(GlassPillWhisper.minWidth, 56)
         XCTAssertEqual(GlassPillWhisper.height, 34)
-        XCTAssertEqual(whisper(spoken: "ok", written: "OK", isMorphed: false).size.width, 56)
-        XCTAssertEqual(GlassPillMenuContent.whisper(resolved).size, resolved.size)
+        // Concentric: 5 in from a 13 pt corner.
+        XCTAssertEqual(GlassPillWhisper.buttonRadius, 8)
 
-        // However long the words, it stays inside the widest bubble.
+        // However long the words, it stays inside the widest drop.
         let long = whisper(
             spoken: String(repeating: "supercalifragilistic", count: 4),
             written: String(repeating: "Expialidocious", count: 6),
             isHovered: true
         )
-        XCTAssertLessThanOrEqual(long.size.width, GlassPillMenuContent.wordsMaxWidth)
-        XCTAssertEqual(long.size.height, GlassPillMetrics.height)
+        XCTAssertEqual(long.size, CGSize(width: GlassPillWhisper.maxWidth, height: GlassPillWhisper.threeLineHeight))
+    }
+
+    func testWordsAndEditsAreToldApart() {
+        let edit = editWhisper("I will send it", "I'll send it", in: "Slack")
+        XCTAssertEqual(edit.headline, "Learned edit")
+        XCTAssertEqual(edit.scope, "in Slack")
+        XCTAssertEqual(edit.spokenSummary, "Learned edit in Slack I will send it → I'll send it")
+        XCTAssertNotEqual(edit.glyph, whisper().glyph)
+        XCTAssertNil(whisper().scope)
+        XCTAssertFalse(edit.isStacked)
+        XCTAssertEqual(edit.size.height, GlassPillWhisper.twoLineHeight)
+
+        // A long edit stacks before over after within the widest drop.
+        let stacked = editWhisper("we should probably move the meeting", "let's move Thursday's sync to 3pm")
+        XCTAssertTrue(stacked.isStacked)
+        XCTAssertEqual(stacked.size.height, GlassPillWhisper.threeLineHeight)
+        XCTAssertLessThanOrEqual(stacked.naturalWidth, GlassPillWhisper.maxWidth, "stacked edit fits within max width without clipping")
+
+        // A maximum-length 42-character edit clamps cleanly to the widest drop.
+        let beforeMax = "we should probably move the meeting to"
+        let afterMax = "let's push our Thursday planning sync to w"
+        XCTAssertEqual(afterMax.count, EditExemplarDiffSummary.maxSideCharacters)
+        let clamped = editWhisper(beforeMax, afterMax)
+        XCTAssertTrue(clamped.isStacked)
+        XCTAssertEqual(clamped.size, CGSize(width: GlassPillWhisper.maxWidth, height: GlassPillWhisper.threeLineHeight))
+
+        // A habit with nothing to put before it still says what it is.
+        let habit = GlassPillWhisper(WordLearningPrompt(
+            kind: .memory(.formatHabit(written: "No periods in Slack", preferenceID: nil))
+        ).whisper)
+        XCTAssertEqual(habit.headline, "Learned edit")
+        XCTAssertEqual(habit.buttons, [], "a style policy cannot be undone from the whisper")
+
+        for symbol in [edit.glyph, whisper().glyph, habit.glyph] {
+            XCTAssertFalse(symbol?.contains("sparkle") ?? true)
+            XCTAssertFalse(symbol?.contains("star") ?? true)
+        }
     }
 
     func testWhisperQuestionKeepsItsAnswersOutAndAnsweredShowsOnlyStatus() {
@@ -1784,7 +1923,9 @@ extension GlassDictationPillTests {
         let question = GlassPillWhisper(prompt.whisper, isMorphed: true, isHovered: false)
         XCTAssertEqual(question.actions, [.keep, .skip])
         XCTAssertEqual(GlassPillWhisper(prompt.whisper, isMorphed: true, isHovered: true).actions, [.keep, .skip])
-        XCTAssertEqual(question.size.height, GlassPillMetrics.height, "the same single 34 pt row")
+        XCTAssertEqual(question.headline, "Save word?")
+        XCTAssertEqual(question.writtenForm, "Xavier", "the label already asks")
+        XCTAssertEqual(question.size.height, GlassPillWhisper.twoLineHeight)
         XCTAssertGreaterThan(
             question.size.width,
             GlassPillWhisper.buttonWidth("Keep") + GlassPillWhisper.buttonWidth("Skip")
@@ -1796,7 +1937,12 @@ extension GlassDictationPillTests {
         let answered = GlassPillWhisper(prompt.whisper, isMorphed: true, isHovered: true)
         XCTAssertEqual(answered.actions, [])
         XCTAssertFalse(answered.showsLeadOnly)
+        XCTAssertNil(answered.headline)
+        XCTAssertEqual(answered.glyph, "checkmark")
+        XCTAssertEqual(answered.size.height, GlassPillMetrics.height)
         XCTAssertLessThan(answered.size.width, question.size.width)
+        prompt.feedback = .undone(label: "Undone")
+        XCTAssertEqual(GlassPillWhisper(prompt.whisper).glyph, "arrow.uturn.backward")
     }
 
     func testWhisperMessagesWithAGlyphAreOneRowToo() {
@@ -1819,7 +1965,7 @@ extension GlassDictationPillTests {
         for content in [whisper(isMorphed: false), whisper(), whisper(isHovered: true)] {
             let rect = GlassPillMenuGeometry(zone: .waveform, pillSize: pill, menuSize: content.size).menuRect
             XCTAssertEqual(rect.midX, pill.width / 2, accuracy: 0.001)
-            XCTAssertEqual(rect.height, GlassPillMetrics.height)
+            XCTAssertEqual(rect.height, content.size.height)
             XCTAssertEqual(rect.maxY, -GlassPillMenuGeometry.gap)
         }
     }

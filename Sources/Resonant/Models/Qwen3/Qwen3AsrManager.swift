@@ -180,13 +180,58 @@ actor Qwen3AsrManager {
                     / Qwen3AsrConfig.convDownsampleFactor
             }
 
-            for f in 0..<numOutputFrames {
-                var vec = [Float](repeating: 0.0, count: Qwen3AsrConfig.encoderOutputDim)
-                for d in 0..<Qwen3AsrConfig.encoderOutputDim {
-                    let idx = f * Qwen3AsrConfig.encoderOutputDim + d
-                    vec[d] = features[idx].floatValue
+            let dim = Qwen3AsrConfig.encoderOutputDim
+            let strides = features.strides.map(\.intValue)
+            let isPackedRowMajor = strides.last == 1
+                && (strides.count < 2 || strides[strides.count - 2] == dim)
+                && features.count >= numOutputFrames * dim
+
+            allFeatures.reserveCapacity(allFeatures.count + numOutputFrames)
+            if isPackedRowMajor, features.dataType == .float32 {
+                let basePtr = features.dataPointer.bindMemory(to: Float.self, capacity: features.count)
+                let rowBytes = dim * MemoryLayout<Float>.size
+                for f in 0..<numOutputFrames {
+                    let rowPtr = basePtr.advanced(by: f * dim)
+                    let vec = [Float](unsafeUninitializedCapacity: dim) { buffer, initializedCount in
+                        memcpy(buffer.baseAddress!, rowPtr, rowBytes)
+                        initializedCount = dim
+                    }
+                    allFeatures.append(vec)
                 }
-                allFeatures.append(vec)
+            } else {
+                #if arch(arm64)
+                if isPackedRowMajor, features.dataType == .float16 {
+                    let basePtr = features.dataPointer.bindMemory(to: Float16.self, capacity: features.count)
+                    for f in 0..<numOutputFrames {
+                        let rowPtr = basePtr.advanced(by: f * dim)
+                        let vec = [Float](unsafeUninitializedCapacity: dim) { buffer, initializedCount in
+                            for d in 0..<dim {
+                                buffer[d] = Float(rowPtr[d])
+                            }
+                            initializedCount = dim
+                        }
+                        allFeatures.append(vec)
+                    }
+                } else {
+                    for f in 0..<numOutputFrames {
+                        var vec = [Float](repeating: 0.0, count: dim)
+                        for d in 0..<dim {
+                            let idx = f * dim + d
+                            vec[d] = features[idx].floatValue
+                        }
+                        allFeatures.append(vec)
+                    }
+                }
+                #else
+                for f in 0..<numOutputFrames {
+                    var vec = [Float](repeating: 0.0, count: dim)
+                    for d in 0..<dim {
+                        let idx = f * dim + d
+                        vec[d] = features[idx].floatValue
+                    }
+                    allFeatures.append(vec)
+                }
+                #endif
             }
 
             offset += windowSize
@@ -328,12 +373,8 @@ actor Qwen3AsrManager {
         for _ in 1..<effectiveMaxNew {
             guard let lastTokenId = generatedTokens.last else { break }
 
-            // Swift-side embedding lookup (no CoreML call!)
-            let nextEmbedding = models.embeddingWeights.embedding(for: lastTokenId)
-
-            nextEmbedding.withUnsafeBufferPointer { src in
-                _ = memcpy(decHiddenPtr, src.baseAddress!, Qwen3AsrConfig.hiddenSize * MemoryLayout<Float>.size)
-            }
+            // Swift-side embedding lookup directly into preallocated buffer (zero heap alloc).
+            models.embeddingWeights.copyEmbedding(for: lastTokenId, into: decHiddenPtr)
             rope.fill(position: currentPosition, cosPtr: decodeCosPtr, sinPtr: decodeSinPtr)
             let endStep = currentPosition + 1
             let mask = try createDecodeMask(endStep: endStep)
@@ -425,24 +466,31 @@ actor Qwen3AsrManager {
     private func createDecodeMask(endStep: Int) throws -> MLMultiArray {
         let shape: [NSNumber] = [1, 1, 1, NSNumber(value: endStep)]
         let array = try MLMultiArray(shape: shape, dataType: .float32)
-        let ptr = array.dataPointer.bindMemory(to: Float.self, capacity: endStep)
-        for i in 0..<endStep {
-            ptr[i] = 0.0
+        if endStep > 0 {
+            memset(array.dataPointer, 0, endStep * MemoryLayout<Float>.size)
         }
         return array
     }
 
     private func createBatchedHiddenArray(embeddings: [[Float]]) throws -> MLMultiArray {
         let seqLen = embeddings.count
-        let shape: [NSNumber] = [1, NSNumber(value: seqLen), NSNumber(value: Qwen3AsrConfig.hiddenSize)]
+        let hiddenSize = Qwen3AsrConfig.hiddenSize
+        let shape: [NSNumber] = [1, NSNumber(value: seqLen), NSNumber(value: hiddenSize)]
         let array = try MLMultiArray(shape: shape, dataType: .float32)
-        let totalCount = seqLen * Qwen3AsrConfig.hiddenSize
+        let totalCount = seqLen * hiddenSize
         let ptr = array.dataPointer.bindMemory(to: Float.self, capacity: totalCount)
+        let rowBytes = hiddenSize * MemoryLayout<Float>.size
         for i in 0..<seqLen {
-            let offset = i * Qwen3AsrConfig.hiddenSize
+            let offset = i * hiddenSize
             let emb = embeddings[i]
-            for j in 0..<Qwen3AsrConfig.hiddenSize {
-                ptr[offset + j] = emb[j]
+            if emb.count >= hiddenSize {
+                emb.withUnsafeBufferPointer { src in
+                    _ = memcpy(ptr.advanced(by: offset), src.baseAddress!, rowBytes)
+                }
+            } else {
+                for j in 0..<hiddenSize {
+                    ptr[offset + j] = j < emb.count ? emb[j] : 0
+                }
             }
         }
         return array
@@ -451,9 +499,12 @@ actor Qwen3AsrManager {
     private func createBatchedPositionArray(values: [Float], seqLen: Int) throws -> MLMultiArray {
         let shape: [NSNumber] = [1, NSNumber(value: seqLen), NSNumber(value: Qwen3AsrConfig.headDim)]
         let array = try MLMultiArray(shape: shape, dataType: .float32)
-        let ptr = array.dataPointer.bindMemory(to: Float.self, capacity: values.count)
-        for i in 0..<values.count {
-            ptr[i] = values[i]
+        if !values.isEmpty {
+            let totalCapacity = seqLen * Qwen3AsrConfig.headDim
+            let copyCount = min(values.count, totalCapacity)
+            values.withUnsafeBufferPointer { src in
+                _ = memcpy(array.dataPointer, src.baseAddress!, copyCount * MemoryLayout<Float>.size)
+            }
         }
         return array
     }

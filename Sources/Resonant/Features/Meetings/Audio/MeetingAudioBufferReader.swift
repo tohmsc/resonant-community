@@ -1,3 +1,4 @@
+import Accelerate
 @preconcurrency import AVFoundation
 
 /// Reads samples from a capture `AVAudioPCMBuffer` through its audio buffer
@@ -33,28 +34,107 @@ enum MeetingAudioBufferReader {
                 return Array(UnsafeBufferPointer(start: planes[0], count: frameCount))
             }
 
-            let scale = 1 / Float(channelCount)
-            var mono = [Float](repeating: 0, count: frameCount)
-            if format.isInterleaved {
-                let samples = planes[0]
-                for frame in 0..<frameCount {
-                    var sum: Float = 0
-                    for channel in 0..<channelCount {
-                        sum += samples[frame * channelCount + channel]
-                    }
-                    mono[frame] = sum * scale
+            return [Float](unsafeUninitializedCapacity: frameCount) { dstBuffer, initializedCount in
+                guard let dst = dstBuffer.baseAddress else {
+                    initializedCount = 0
+                    return
                 }
-            } else {
-                for frame in 0..<frameCount {
-                    var sum: Float = 0
-                    for channel in 0..<channelCount {
-                        sum += planes[channel][frame]
-                    }
-                    mono[frame] = sum * scale
-                }
+                downmix(
+                    planes: planes,
+                    channelCount: channelCount,
+                    frameCount: frameCount,
+                    isInterleaved: format.isInterleaved,
+                    into: dst
+                )
+                initializedCount = frameCount
             }
-            return mono
         }
+    }
+
+    /// Downmixes a readable Float32 `buffer` directly into a fresh mono Float32 buffer
+    /// (without an intermediate `[Float]` allocation) for feeding `AVAudioConverter`,
+    /// reusing a cached mono `AVAudioFormat` when the sample rate matches.
+    /// Returns a fresh `AVAudioPCMBuffer` on every call because `AVAudioConverter`
+    /// may retain references to prior input buffers across `convert` calls.
+    static func makeDownmixedMonoBuffer(
+        from buffer: AVAudioPCMBuffer,
+        monoFormat cachedFormat: inout AVAudioFormat?
+    ) -> AVAudioPCMBuffer? {
+        let format = buffer.format
+        guard format.commonFormat == .pcmFormatFloat32 else { return nil }
+
+        return withExtendedLifetime(buffer) {
+            guard let pointers = dataPointers(of: buffer) else { return nil }
+            let frameCount = Int(buffer.frameLength)
+            let channelCount = Int(format.channelCount)
+            let neededFrames = AVAudioFrameCount(frameCount)
+
+            let monoFormat: AVAudioFormat
+            if let existing = cachedFormat,
+               existing.commonFormat == .pcmFormatFloat32,
+               existing.channelCount == 1,
+               !existing.isInterleaved,
+               existing.sampleRate == format.sampleRate {
+                monoFormat = existing
+            } else {
+                guard let created = AVAudioFormat(
+                    commonFormat: .pcmFormatFloat32,
+                    sampleRate: format.sampleRate,
+                    channels: 1,
+                    interleaved: false
+                ) else {
+                    return nil
+                }
+                cachedFormat = created
+                monoFormat = created
+            }
+
+            guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: neededFrames),
+                  let dst = outputBuffer.floatChannelData?[0]
+            else {
+                return nil
+            }
+            let planes = pointers.map { UnsafePointer($0.assumingMemoryBound(to: Float.self)) }
+            if channelCount == 1 {
+                dst.update(from: planes[0], count: frameCount)
+            } else {
+                downmix(
+                    planes: planes,
+                    channelCount: channelCount,
+                    frameCount: frameCount,
+                    isInterleaved: format.isInterleaved,
+                    into: dst
+                )
+            }
+            outputBuffer.frameLength = neededFrames
+            return outputBuffer
+        }
+    }
+
+    private static func downmix(
+        planes: [UnsafePointer<Float>],
+        channelCount: Int,
+        frameCount: Int,
+        isInterleaved: Bool,
+        into dst: UnsafeMutablePointer<Float>
+    ) {
+        var scale = 1 / Float(channelCount)
+        let len = vDSP_Length(frameCount)
+        if isInterleaved {
+            let samples = planes[0]
+            let stride = vDSP_Stride(channelCount)
+            var zero: Float = 0
+            vDSP_vsadd(samples, stride, &zero, dst, 1, len)
+            for channel in 1..<channelCount {
+                vDSP_vadd(dst, 1, samples.advanced(by: channel), stride, dst, 1, len)
+            }
+        } else {
+            memcpy(dst, planes[0], frameCount * MemoryLayout<Float>.size)
+            for channel in 1..<channelCount {
+                vDSP_vadd(dst, 1, planes[channel], 1, dst, 1, len)
+            }
+        }
+        vDSP_vsmul(dst, 1, &scale, dst, 1, len)
     }
 
     /// A mono Float32 buffer holding `samples`, to feed a resampler.

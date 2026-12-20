@@ -37,9 +37,10 @@ final class MeetingBackendDownloader {
         case .parakeet: return "~500 MB"
         case .parakeetUltra: return "~630 MB"
         case .nemotron35Lite: return "~1.3 GB"
-        case .qwen3: return "~1.7 GB"
+        case .qwen3: return ModelFileManifest.qwen3AsrF32.approximateSizeText
         case .cohere: return "~2 GB"
         case .cohere2Nano: return CohereTranscribe2Adapter.Variant.nano.downloadSizeText
+        case .cohere2NanoANE: return ModelFileManifest.cohereTranscribe2NanoANE.approximateSizeText
         case .cohere2: return CohereTranscribe2Adapter.Variant.large.downloadSizeText
         case .deepgram: return "Cloud API"
         }
@@ -101,6 +102,15 @@ final class MeetingBackendDownloader {
                 try await CohereTranscribe2Adapter.downloadFilesOnly(variant: .nano) { [weak self] update in
                     Task { @MainActor [weak self] in self?.progress = update.fraction }
                 }
+            case .cohere2NanoANE:
+                guard #available(macOS 15, *) else {
+                    lastError = "Cohere Transcribe 2 Nano (ANE) requires macOS 15."
+                    lastErrorKind = kind
+                    return
+                }
+                try await CohereTranscribeAdapter.downloadFilesOnly(variant: .transcribe2NanoANE) { [weak self] update in
+                    Task { @MainActor [weak self] in self?.progress = update.fraction }
+                }
             case .cohere2:
                 try await CohereTranscribe2Adapter.downloadFilesOnly(variant: .large) { [weak self] update in
                     Task { @MainActor [weak self] in self?.progress = update.fraction }
@@ -136,6 +146,9 @@ final class MeetingBackendDownloader {
             return nil
         case .cohere2Nano:
             return CohereTranscribe2Adapter(variant: .nano)
+        case .cohere2NanoANE:
+            if #available(macOS 15, *) { return CohereTranscribeAdapter(variant: .transcribe2NanoANE) }
+            return nil
         case .cohere2:
             return CohereTranscribe2Adapter(variant: .large)
         case .deepgram:

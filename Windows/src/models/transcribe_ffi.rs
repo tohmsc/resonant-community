@@ -42,10 +42,10 @@ const TRANSCRIBE_BACKEND_AUTO: c_int = 0;
 const TRANSCRIBE_BACKEND_CPU: c_int = 1;
 const TRANSCRIBE_BACKEND_CPU_ACCEL: c_int = 4;
 
-const COHERE2_SUPPORTED_LANGUAGES: &[&str] = &[
+pub(crate) const COHERE2_SUPPORTED_LANGUAGES: &[&str] = &[
     "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
 ];
-const SHORT_CLIP_AUTO_DETECT_THRESHOLD_SECS: f64 = 4.0;
+pub(crate) const SHORT_CLIP_AUTO_DETECT_THRESHOLD_SECS: f64 = 4.0;
 const MIN_PREPARED_SAMPLES: usize = 16_000;
 const PREFERRED_LEADING_PADDING_SAMPLES: usize = 1_920;
 pub(crate) const SILENCE_PEAK_FRAME_RMS_THRESHOLD: f32 = 3e-4;
@@ -485,9 +485,9 @@ impl Cohere2Model {
         language: Option<&str>,
         primed_languages: &[String],
         style: TranscriptStyle,
-    ) -> Result<(String, Vec<SttTimedToken>, ExecutionBackend)> {
+    ) -> Result<(String, Vec<SttTimedToken>, ExecutionBackend, Option<String>)> {
         let Some(prepared) = prepare_input_samples(samples_16k_mono) else {
-            return Ok((String::new(), Vec::new(), self.execution_backend));
+            return Ok((String::new(), Vec::new(), self.execution_backend, None));
         };
 
         let raw_duration_secs = prepared.original_count as f64 / TARGET_SAMPLE_RATE as f64;
@@ -547,7 +547,12 @@ impl Cohere2Model {
             prepared.original_count,
             prepared.leading_padding_count,
         );
-        Ok((joined_text, adjusted_tokens, self.execution_backend))
+        Ok((
+            joined_text,
+            adjusted_tokens,
+            self.execution_backend,
+            detected_language,
+        ))
     }
 
     fn free_native_handles(&mut self) {
@@ -683,7 +688,7 @@ impl Cohere2Model {
         style: TranscriptStyle,
         remaining_depth: usize,
     ) -> Result<ChunkResult> {
-        if is_silent_audio(slice) {
+        if is_silent_audio(slice) && !crate::audio::quiet_speech::is_eligible(slice) {
             return Ok(ChunkResult {
                 text: String::new(),
                 detected_language: None,
@@ -1095,7 +1100,7 @@ fn is_cjk_char(ch: char) -> bool {
     )
 }
 
-fn should_insert_space(previous: &str, next: &str) -> bool {
+pub(crate) fn should_insert_space(previous: &str, next: &str) -> bool {
     let (Some(prev_last), Some(next_first)) = (previous.chars().last(), next.chars().next())
     else {
         return false;

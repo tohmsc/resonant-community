@@ -1,57 +1,80 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { call, type FullSettings } from "../../bridge";
+import type { FullSettings } from "../../bridge";
 import { invalidatePersonPhotos } from "../../components/faceIcons";
-import { announceSettingsChanged } from "../../hotkeys";
+import {
+  enqueueFullSettingsUpdate,
+  fetchFullSettings,
+  invalidateFullSettingsCache,
+  peekLatestFullSettings,
+  primeFullSettingsCache,
+  subscribeFullSettings,
+  subscribeFullSettingsErrors,
+  type SettingsPatch,
+  type SettingsPatchInput,
+} from "../../settingsCache";
 import { ensureSpeakerModels } from "../SettingsModels";
 
 export const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^Error:\s*/, "");
 
-export type SettingsPatch = Partial<Record<string, boolean | number | string | string[] | null>>;
-export type UpdateSettings = (patch: SettingsPatch) => Promise<void>;
+export type { SettingsPatch, SettingsPatchInput };
+export type UpdateSettings = (patch: SettingsPatchInput) => Promise<void>;
 
-/** `settings.full` for one Settings page, and `update(patch)` that flips the
- *  control at once, sends `settings.update`, and keeps the newest reply. */
+/** `settings.full` for one Settings page, backed by a module-level shared queue so
+ *  rapid updates across remounts cannot lose in-flight changes. */
 export function useFullSettings() {
-  const [s, setS] = useState<FullSettings | null>(null);
+  const [s, setS] = useState<FullSettings | null>(() => peekLatestFullSettings());
   const [error, setError] = useState<string | null>(null);
-  const updateSeq = useRef(0);
+  const aliveRef = useRef(true);
 
-  const load = useCallback(() => {
-    return call("settings.full")
+  useEffect(() => {
+    aliveRef.current = true;
+    const unsub = subscribeFullSettings((next) => {
+      if (aliveRef.current) setS(next);
+    });
+    const unsubErr = subscribeFullSettingsErrors((err) => {
+      if (aliveRef.current) setError(errorText(err));
+    });
+    return () => {
+      aliveRef.current = false;
+      unsub();
+      unsubErr();
+    };
+  }, []);
+
+  const setSettings = useCallback<typeof setS>((value) => {
+    const base = peekLatestFullSettings();
+    const next = typeof value === "function" ? value(base) : value;
+    if (next) primeFullSettingsCache(next);
+    else invalidateFullSettingsCache();
+    if (aliveRef.current) setS(next);
+  }, []);
+
+  const load = useCallback((force = true, preserveError = false) => {
+    return fetchFullSettings({ force })
       .then((res) => {
+        if (!aliveRef.current) return;
         setS(res);
-        setError(null);
+        if (!preserveError) setError(null);
       })
-      .catch((e) => setError(errorText(e)));
+      .catch((e) => {
+        if (aliveRef.current) setError(errorText(e));
+      });
   }, []);
 
   useEffect(() => {
-    void load();
+    void load(false);
   }, [load]);
 
-  const update = useCallback<UpdateSettings>(
-    async (patch) => {
-      const seq = ++updateSeq.current;
-      setError(null);
-      // Flip the control now. The reply can arrive late (Open at login waits on
-      // macOS), so it never moves a control the user just set back to its old value.
-      setS((prev) => (prev ? ({ ...prev, ...patch } as FullSettings) : prev));
-      // Speaker learning is built in: fetch its local models quietly when it's turned on.
-      if (patch.meetingVoiceprintLearningEnabled === true || patch.meetingRecordingEnabled === true) void ensureSpeakerModels();
-      try {
-        const next = await call("settings.update", { patch });
-        if (seq === updateSeq.current) setS(next);
-        if ("peopleGravatarLookupEnabled" in patch) invalidatePersonPhotos();
-        announceSettingsChanged();
-      } catch (e) {
-        if (seq === updateSeq.current) {
-          setError(errorText(e));
-          void load();
-        }
-      }
-    },
-    [load],
-  );
+  const update = useCallback<UpdateSettings>((patchInput) => {
+    if (aliveRef.current) setError(null);
+    const objPatch = typeof patchInput === "function" ? null : patchInput;
+    if (objPatch?.meetingVoiceprintLearningEnabled === true || objPatch?.meetingRecordingEnabled === true) {
+      void ensureSpeakerModels();
+    }
+    return enqueueFullSettingsUpdate(patchInput).then(() => {
+      if (objPatch && "peopleGravatarLookupEnabled" in objPatch) invalidatePersonPhotos();
+    });
+  }, []);
 
-  return { s, setS, error, setError, load, update };
+  return { s, setS: setSettings, error, setError, load, update };
 }

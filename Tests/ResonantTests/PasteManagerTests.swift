@@ -2273,6 +2273,22 @@ final class PasteManagerTests: XCTestCase {
             PasteManager.directTypingTextPreservingLinks(from: "Plain text without links"),
             "Plain text without links"
         )
+        XCTAssertEqual(
+            PasteManager.directTypingTextPreservingLinks(from: "Hi Elona.\n\n\(EmailSignatureSupport.footerMarkdown)"),
+            "Hi Elona.\n\nSent with Resonant"
+        )
+        XCTAssertEqual(
+            PasteManager.directTypingTextPreservingLinks(
+                from: "See [docs](https://example.com/onresonant.com?utm_source=resonant_email_signature) here"
+            ),
+            "See docs (https://example.com/onresonant.com?utm_source=resonant_email_signature) here"
+        )
+        XCTAssertEqual(
+            PasteManager.directTypingTextPreservingLinks(
+                from: "Visit [our site](\(EmailSignatureSupport.footerURLString))"
+            ),
+            "Visit our site (\(EmailSignatureSupport.footerURLString))"
+        )
     }
 
     @MainActor

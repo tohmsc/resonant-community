@@ -25,6 +25,7 @@ struct ScreenPickerView: View {
                             ) {
                                 if display.id == pinnedId {
                                     appState.settingsManager.pinnedDisplayId = nil
+                                    appState.settingsManager.glassCircleDisplayID = nil
                                 } else {
                                     appState.settingsManager.pinnedDisplayId = display.id
                                 }

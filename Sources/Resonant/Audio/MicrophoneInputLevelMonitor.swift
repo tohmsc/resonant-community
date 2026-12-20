@@ -163,21 +163,30 @@ final class MicrophoneInputLevelMonitor {
         let startedAt = ProcessInfo.processInfo.systemUptime
         var lastAudibleUptime: TimeInterval?
 
+        var lastPublishedLevel: Float = -1
+        var lastPublishedStatus: Status?
         while !Task.isCancelled, generation == currentGeneration {
             let snapshot = state.consumeSnapshot()
             let normalized = AudioRecorder.normalizedAudioPower(snapshot.averagePowerDb)
-            level = normalized
+            if lastPublishedLevel < 0 || (normalized == 0 && level != 0) || abs(normalized - level) >= 0.004 {
+                level = normalized
+                lastPublishedLevel = normalized
+            }
             let now = ProcessInfo.processInfo.systemUptime
             if normalized >= Self.audibleThreshold {
                 lastAudibleUptime = now
             }
-            status = Self.resolvedStatus(
+            let resolved = Self.resolvedStatus(
                 normalizedLevel: normalized,
                 now: now,
                 startedAt: startedAt,
                 lastAudibleUptime: lastAudibleUptime,
                 lastNonZeroUptime: snapshot.lastNonZeroUptime
             )
+            if resolved != lastPublishedStatus {
+                status = resolved
+                lastPublishedStatus = resolved
+            }
             try? await Task.sleep(for: .milliseconds(100))
         }
 
@@ -249,12 +258,13 @@ final class MicrophoneInputLevelMonitor {
         }
 
         func append(_ samples: UnsafeBufferPointer<Int16>, arrivalUptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-            guard let base = samples.baseAddress, !samples.isEmpty else { return }
-            var floats = [Float](repeating: 0, count: samples.count)
-            vDSP_vflt16(base, 1, &floats, 1, vDSP_Length(samples.count))
-            var sumSq: Float = 0
-            vDSP_svesq(floats, 1, &sumSq, vDSP_Length(samples.count))
-            let normalizedSq = Double(sumSq) / (32_768.0 * 32_768.0)
+            guard !samples.isEmpty else { return }
+            var intSumSq: Int64 = 0
+            for sample in samples {
+                let s = Int64(sample)
+                intSumSq &+= s * s
+            }
+            let normalizedSq = Double(intSumSq) / (32_768.0 * 32_768.0)
             lock.withLock {
                 squaredSum += normalizedSq
                 sampleCount += samples.count

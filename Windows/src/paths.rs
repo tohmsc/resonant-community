@@ -81,9 +81,9 @@ impl AppPaths {
         let data_root = if let Some(ref custom) = data_dir_override {
             custom.clone()
         } else if let Some(ref dirs) = base_dirs {
-            dirs.data_local_dir().join("Resonant")
+            dirs.data_local_dir().join("Resonant Community")
         } else if let Some(local_app_data) = non_empty_path(get_env("LOCALAPPDATA")) {
-            local_app_data.join("Resonant")
+            local_app_data.join("Resonant Community")
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -94,14 +94,14 @@ impl AppPaths {
         let user_dir = if let Some(custom) = user_dir_override {
             custom
         } else if data_dir_override.is_some() {
-            // Keep isolated data-dir runs from touching the real user's ~/.resonant.
-            data_root.join(".resonant")
+            // Keep isolated data-dir runs from touching the real user's ~/.resonant-community.
+            data_root.join(".resonant-community")
         } else if let Some(ref dirs) = base_dirs {
-            dirs.home_dir().join(".resonant")
+            dirs.home_dir().join(".resonant-community")
         } else if let Some(profile) = non_empty_path(get_env("USERPROFILE")) {
-            profile.join(".resonant")
+            profile.join(".resonant-community")
         } else {
-            data_root.join(".resonant")
+            data_root.join(".resonant-community")
         };
 
         let mut paths = Self::from_roots(data_root, user_dir);
@@ -119,7 +119,7 @@ impl AppPaths {
     /// Builds an isolated `AppPaths` rooted inside `data_root` (ideal for tests).
     pub fn from_root(data_root: impl Into<PathBuf>) -> Self {
         let root = data_root.into();
-        let user_dir = root.join(".resonant");
+        let user_dir = root.join(".resonant-community");
         Self::from_roots(root, user_dir)
     }
 
@@ -399,8 +399,8 @@ mod tests {
             ("USERPROFILE", OsString::from(r"C:\Users\Alice")),
         ]);
         let paths = AppPaths::resolve_with(|k| env.get(k).cloned()).unwrap();
-        assert!(paths.data_root.ends_with("Resonant"));
-        assert!(paths.user_dir.ends_with(".resonant"));
+        assert!(paths.data_root.ends_with("Resonant Community"));
+        assert!(paths.user_dir.ends_with(".resonant-community"));
         assert_eq!(paths.db_path, paths.data_root.join("db").join("resonant.db"));
         assert_eq!(
             paths.archive_dictations_dir,
@@ -436,7 +436,7 @@ mod tests {
 
         let paths = AppPaths::resolve_with(|k| env.get(k).cloned()).unwrap();
         assert_eq!(paths.data_root, data_dir);
-        assert_eq!(paths.user_dir, data_dir.join(".resonant"));
+        assert_eq!(paths.user_dir, data_dir.join(".resonant-community"));
         assert_eq!(paths.db_path, custom_db);
         assert_eq!(paths.db_dir, tmp.path().join("other_db"));
 

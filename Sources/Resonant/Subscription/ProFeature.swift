@@ -116,7 +116,7 @@ enum ProGating {
         switch kind {
         case .deepgram:
             true
-        case .parakeet, .parakeetUltra, .nemotron35Lite, .qwen3, .cohere, .cohere2Nano, .cohere2:
+        case .parakeet, .parakeetUltra, .nemotron35Lite, .qwen3, .cohere, .cohere2Nano, .cohere2NanoANE, .cohere2:
             false
         }
     }

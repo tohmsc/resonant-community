@@ -7,6 +7,8 @@ struct MemoryNote: Equatable, Hashable, Sendable {
     enum Signal: String, CaseIterable, Sendable {
         /// A formatting or casing preference first became active.
         case formatHabit
+        /// A post-paste edit became a learned style exemplar.
+        case editLearned
         /// A misheard name was repaired from the open conversation.
         case recipientMatch
         /// The first passive voice enrollment succeeded.
@@ -19,24 +21,28 @@ struct MemoryNote: Equatable, Hashable, Sendable {
     let text: String
     /// The rewrite the habit makes, when it is one (`iphone` to `iPhone`).
     let pair: WordLearningPair?
-    /// What Undo takes back (a preference id). Nil when the
+    /// What Undo takes back (a preference or exemplar id). Nil when the
     /// memory cannot be reversed from the whisper.
     let undoToken: String?
     /// What makes this memory the same memory the next time it comes up,
     /// for the novelty caps (`MemoryWhisperNoveltyLedger`).
     let noveltyKey: String
+    /// Optional app or site where an edit was learned.
+    let surfaceName: String?
 
     init(
         signal: Signal,
         text: String,
         pair: WordLearningPair? = nil,
         undoToken: String? = nil,
-        noveltyKey: String? = nil
+        noveltyKey: String? = nil,
+        surfaceName: String? = nil
     ) {
         self.signal = signal
         self.text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         self.pair = pair
         self.undoToken = undoToken
+        self.surfaceName = surfaceName
         let fallback = pair.map { "\($0.normalizedSpokenKey)>\($0.normalizedWrittenKey)" }
             ?? text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.noveltyKey = "\(signal.rawValue):\(noveltyKey ?? fallback)"
@@ -82,6 +88,8 @@ extension MemoryNote {
         switch signal {
         case .formatHabit:
             return pair == nil ? text : "Learned “\(text)”"
+        case .editLearned:
+            return "Learned edit"
         case .recipientMatch, .voiceprint:
             return text
         }
@@ -89,46 +97,19 @@ extension MemoryNote {
 
     var detailText: String {
         switch signal {
-        case .formatHabit: return "Applied from now on"
+        case .formatHabit, .editLearned: return "Applied from now on"
         case .recipientMatch: return "From the open conversation"
         case .voiceprint: return "Used to pick you out in meetings"
         }
     }
 
     var accessibilityAnnouncement: String {
+        if signal == .editLearned, let pair {
+            return "Learned edit: \(pair.spoken) to \(pair.written)."
+        }
         if let pair {
             return "Learned \(pair.written). Now written this way."
         }
         return "\(text)."
-    }
-}
-
-extension WordLearningPrompt {
-    /// How long a passive whisper stays out on the liquid-glass surfaces
-    /// before it is absorbed (`MemoryWhisperTimeline.absorbAt`).
-    static let passiveWhisperDuration: TimeInterval = 2.8
-
-    /// Nothing is asked of you: it shows, and goes by itself.
-    var isPassive: Bool { !isSuggestion }
-
-    /// The memory this prompt carries when it is not a dictionary word.
-    var memoryNote: MemoryNote? {
-        if case .memory(let note) = kind { return note }
-        return nil
-    }
-
-    /// True when Undo takes this prompt's learning back.
-    var isUndoable: Bool {
-        switch kind {
-        case .confirmSuggestion: return false
-        case .autoLearned: return true
-        case .memory(let note): return note.isReversible
-        }
-    }
-
-    /// The same prompt with another time on screen (the liquid-glass
-    /// surfaces hold a passive whisper for less than a card).
-    func withDuration(_ duration: TimeInterval) -> WordLearningPrompt {
-        WordLearningPrompt(id: id, kind: kind, duration: duration, createdAt: createdAt, feedback: feedback)
     }
 }

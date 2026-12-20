@@ -196,10 +196,8 @@ final class ConvexClientSessionTests: XCTestCase {
             if let value = AppDefaults.suite.object(forKey: key) {
                 defaults[key] = value
             }
+            AppDefaults.suite.removeObject(forKey: key)
         }
-        // Tests start with no persisted session identity.
-        AppDefaults.suite.removeObject(forKey: AuthManager.persistedSessionIDDefaultsKey)
-        AppDefaults.suite.removeObject(forKey: AuthManager.persistedSessionUserIDDefaultsKey)
         let snapshot = Snapshot(
             auth: AuthSettingsSnapshot(
                 authToken: settings.authToken,

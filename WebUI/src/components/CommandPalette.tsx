@@ -136,7 +136,7 @@ export function CommandPalette({ open, onOpenChange, commands, items, onOpenItem
                       <>
                         <span className="cmdk-ic">{e.command.icon}</span>
                         <span className="cmdk-l">{e.command.label}</span>
-                        {e.command.shortcut && <small>{e.command.shortcut}</small>}
+                        {e.command.shortcut && <small className="mono">{e.command.shortcut}</small>}
                       </>
                     )}
                   </div>

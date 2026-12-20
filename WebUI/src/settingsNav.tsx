@@ -68,7 +68,7 @@ export const SETTINGS_PAGES: SettingsPageMeta[] = [
   },
   {
     id: "indicators", label: "Indicator", title: "Indicator",
-    keywords: "indicator notch pill orb caret dot bezel menu bar sliver chamfer pip screen edge look live preview words display monitor pin follow",
+    keywords: "indicator notch pill orb caret dot bezel menu bar sliver chamfer pip screen edge look live preview words display monitor pin follow glass circle single dot floating circle shape",
     icon: () => <Icons.indicator />,
   },
   {
@@ -226,7 +226,7 @@ export const SETTINGS_SECTIONS: SettingsSectionEntry[] = [
   adv("dictation", "Text cleanup", "punctuation filler false starts numbers bullet points finishing speed rewrite highlighted"),
   adv("dictation", "Email sign-off", "email footer signature sign-off name", "sec-email-footer"),
   adv("dictation", "Smart links", "smart links url trigger phrase", "smart-links"),
-  adv("dictation", "Personalization memory", "personalization learned memory correction examples reset", "personalization"),
+  adv("dictation", "Writing style rules", "personalization per app site surface formatting lowercase sentence case trailing period bullets ai note slack discord gmail", "personalization"),
   // Speech models and Vocabulary (subviews)
   sec("speech-models", "Language & models", "language primed recommend best fit", "sec-your-setup"),
   sec("speech-models", "Dictation models", "download parakeet nemotron qwen"),
@@ -238,7 +238,7 @@ export const SETTINGS_SECTIONS: SettingsSectionEntry[] = [
   sec("meetings", "Calendar", "calendar google icloud exchange connect"),
   sec("meetings", "Default note template", "template notes manage", "sec-note-template"),
   sec("meetings", "After a meeting", "open notes when ready floating notes"),
-  adv("meetings", "While recording", "pause media fixed microphone floating notes meeting starts smart meeting auto-stop"),
+  adv("meetings", "While recording", "pause media fixed microphone floating notes live notes open recording notes meeting starts smart meeting auto-stop"),
   adv("meetings", "Summaries", "summary detail summarization ai notes"),
   adv("meetings", "People", "your emails attendee profile photos gravatar"),
   adv("meetings", "Ask templates", "ask recipes templates"),
@@ -247,13 +247,14 @@ export const SETTINGS_SECTIONS: SettingsSectionEntry[] = [
   adv("meetings", "Apple Notes backup", "apple notes sync backup"),
   adv("meetings", "iPhone sync (offline)", "iphone sync pair offline local"),
   // Indicator
+  sec("indicators", "Glass shape", "glass pill glass circle single dot floating circle capsule shape hide idle pin reset", "sec-glass-form"),
   sec("indicators", "Show words as you speak", "live preview words indicator", "sec-live-preview"),
   sec("indicators", "Display", "display screen monitor pin follow active external multi-monitor"),
   // AI
   sec("ai", "Active engine", "notes ask meetings engine who handles mode auto test connection", "sec-notes-ask-engine"),
   sec("ai", "Clean up dictations with AI", "cleanup ai dictation", "sec-ai-cleanup"),
   sec("ai", "Connect an engine", "apple intelligence subscription cli local ai ollama lm studio api key byok"),
-  sec("ai", "Connect AI apps", "mcp model context protocol claude chatgpt cursor connect apps", "sec-ai-apps"),
+  sec("ai", "Connect AI apps", "mcp model context protocol claude chatgpt cursor connect apps tailscale local network lan api key remote", "sec-ai-apps"),
   sec("ai", "Voice commands", "voice commands agent bot default target", "sec-voice-commands"),
   adv("ai", "Subscription CLI options", "preferred cli auto mode claude codex gemini", "sec-cli-options"),
   adv("ai", "Custom base URL", "custom openai compatible base url endpoint", "sec-custom-base-url"),
@@ -279,7 +280,7 @@ export const SETTINGS_SECTIONS: SettingsSectionEntry[] = [
   adv("general", "Sidebar shortcuts", "sidebar shortcuts home dictations meetings memos", "sec-sidebar"),
   adv("general", "Welcome guide", "welcome guide setup onboarding replay"),
   adv("general", "Diagnostic report", "diagnostics logs report export", "sec-diagnostic-report"),
-  adv("general", "Labs", "labs beta experimental feature flags additional indicators clear glass pill live field streaming type live meeting tags smart meeting auto-stop", "sec-labs"),
+  adv("general", "Labs", "labs beta experimental feature flags additional indicators clear glass pill glass circle single dot live field streaming type live meeting tags smart meeting auto-stop", "sec-labs"),
 ];
 
 export interface SettingsSearchHit extends SettingsSectionEntry {

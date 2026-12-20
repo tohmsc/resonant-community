@@ -222,7 +222,266 @@ pub struct SidebarOrderSnapshot {
     pub hidden: SidebarHiddenItems,
 }
 
-/// WebUI `FolderSummary` DTO matching `WebUI/src/bridge.ts:135`.
+/// Maximum UTF-8 byte length accepted for a normalized folder emoji (fits 35-byte multi-skin-tone ZWJ sequences).
+const MAX_FOLDER_EMOJI_BYTES: usize = 40;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderEmojiUpdate {
+    Keep,
+    Set(Option<String>),
+}
+
+fn is_regional_indicator(ch: char) -> bool {
+    (0x1F1E6..=0x1F1FF).contains(&(ch as u32))
+}
+
+fn is_skin_tone_modifier(ch: char) -> bool {
+    (0x1F3FB..=0x1F3FF).contains(&(ch as u32))
+}
+
+fn is_unicode_emoji_non_ascii(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0xA9 | 0xAE
+            | 0x203C
+            | 0x2049
+            | 0x2122
+            | 0x2139
+            | 0x2194..=0x2199
+            | 0x21A9..=0x21AA
+            | 0x231A..=0x231B
+            | 0x2328
+            | 0x23CF
+            | 0x23E9..=0x23F3
+            | 0x23F8..=0x23FA
+            | 0x24C2
+            | 0x25AA..=0x25AB
+            | 0x25B6
+            | 0x25C0
+            | 0x25FB..=0x25FE
+            | 0x2600..=0x2604
+            | 0x260E
+            | 0x2611
+            | 0x2614..=0x2615
+            | 0x2618
+            | 0x261D
+            | 0x2620
+            | 0x2622..=0x2623
+            | 0x2626
+            | 0x262A
+            | 0x262E..=0x262F
+            | 0x2638..=0x263A
+            | 0x2640
+            | 0x2642
+            | 0x2648..=0x2653
+            | 0x265F..=0x2660
+            | 0x2663
+            | 0x2665..=0x2666
+            | 0x2668
+            | 0x267B
+            | 0x267E..=0x267F
+            | 0x2692..=0x2697
+            | 0x2699
+            | 0x269B..=0x269C
+            | 0x26A0..=0x26A1
+            | 0x26A7
+            | 0x26AA..=0x26AB
+            | 0x26B0..=0x26B1
+            | 0x26BD..=0x26BE
+            | 0x26C4..=0x26C5
+            | 0x26C8
+            | 0x26CE..=0x26CF
+            | 0x26D1
+            | 0x26D3..=0x26D4
+            | 0x26E9..=0x26EA
+            | 0x26F0..=0x26F5
+            | 0x26F7..=0x26FA
+            | 0x26FD
+            | 0x2702
+            | 0x2705
+            | 0x2708..=0x270D
+            | 0x270F
+            | 0x2712
+            | 0x2714
+            | 0x2716
+            | 0x271D
+            | 0x2721
+            | 0x2728
+            | 0x2733..=0x2734
+            | 0x2744
+            | 0x2747
+            | 0x274C
+            | 0x274E
+            | 0x2753..=0x2755
+            | 0x2757
+            | 0x2763..=0x2764
+            | 0x2795..=0x2797
+            | 0x27A1
+            | 0x27B0
+            | 0x27BF
+            | 0x2934..=0x2935
+            | 0x2B05..=0x2B07
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
+            | 0x3030
+            | 0x303D
+            | 0x3297
+            | 0x3299
+            | 0x1F004
+            | 0x1F0CF
+            | 0x1F170..=0x1F171
+            | 0x1F17E..=0x1F17F
+            | 0x1F18E
+            | 0x1F191..=0x1F19A
+            | 0x1F1E6..=0x1F1FF
+            | 0x1F201..=0x1F202
+            | 0x1F21A
+            | 0x1F22F
+            | 0x1F232..=0x1F23A
+            | 0x1F250..=0x1F251
+            | 0x1F300..=0x1F321
+            | 0x1F324..=0x1F393
+            | 0x1F396..=0x1F397
+            | 0x1F399..=0x1F39B
+            | 0x1F39E..=0x1F3F0
+            | 0x1F3F3..=0x1F3F5
+            | 0x1F3F7..=0x1F4FD
+            | 0x1F4FF..=0x1F53D
+            | 0x1F549..=0x1F54E
+            | 0x1F550..=0x1F567
+            | 0x1F56F..=0x1F570
+            | 0x1F573..=0x1F57A
+            | 0x1F587
+            | 0x1F58A..=0x1F58D
+            | 0x1F590
+            | 0x1F595..=0x1F596
+            | 0x1F5A4..=0x1F5A5
+            | 0x1F5A8
+            | 0x1F5B1..=0x1F5B2
+            | 0x1F5BC
+            | 0x1F5C2..=0x1F5C4
+            | 0x1F5D1..=0x1F5D3
+            | 0x1F5DC..=0x1F5DE
+            | 0x1F5E1
+            | 0x1F5E3
+            | 0x1F5E8
+            | 0x1F5EF
+            | 0x1F5F3
+            | 0x1F5FA..=0x1F64F
+            | 0x1F680..=0x1F6C5
+            | 0x1F6CB..=0x1F6D2
+            | 0x1F6D5..=0x1F6D8
+            | 0x1F6DC..=0x1F6E5
+            | 0x1F6E9
+            | 0x1F6EB..=0x1F6EC
+            | 0x1F6F0
+            | 0x1F6F3..=0x1F6FC
+            | 0x1F7E0..=0x1F7EB
+            | 0x1F7F0
+            | 0x1F90C..=0x1F93A
+            | 0x1F93C..=0x1F945
+            | 0x1F947..=0x1F9FF
+            | 0x1FA70..=0x1FA7C
+            | 0x1FA80..=0x1FA8A
+            | 0x1FA8E..=0x1FAC6
+            | 0x1FAC8
+            | 0x1FACD..=0x1FADC
+            | 0x1FADF..=0x1FAEA
+            | 0x1FAEF..=0x1FAF8
+    )
+}
+
+fn is_emoji_cluster_extend(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0xFE00..=0xFE0F
+            | 0x20E3
+            | 0x1F3FB..=0x1F3FF
+            | 0xE0020..=0xE007F
+            | 0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+    )
+}
+
+fn first_grapheme_cluster(trimmed: &str) -> &str {
+    let mut it = trimmed.char_indices().peekable();
+    let Some((_, first)) = it.next() else {
+        return "";
+    };
+    let mut end = first.len_utf8();
+
+    // Flag regional indicator pairs (GB12/GB13): pair at most two indicators.
+    if is_regional_indicator(first) {
+        if let Some(&(idx, next_ch)) = it.peek() {
+            if is_regional_indicator(next_ch) {
+                end = idx + next_ch.len_utf8();
+            }
+        }
+        return &trimmed[..end];
+    }
+
+    while let Some(&(idx, ch)) = it.peek() {
+        if ch == '\u{200D}' {
+            it.next();
+            end = idx + ch.len_utf8();
+            if let Some(&(j_idx, joined)) = it.peek() {
+                if is_unicode_emoji_non_ascii(joined) {
+                    it.next();
+                    end = j_idx + joined.len_utf8();
+                    continue;
+                }
+            }
+            break;
+        }
+        if is_emoji_cluster_extend(ch) {
+            it.next();
+            end = idx + ch.len_utf8();
+            continue;
+        }
+        break;
+    }
+
+    &trimmed[..end]
+}
+
+/// Normalizes a user-supplied custom folder emoji to a single valid emoji grapheme cluster,
+/// matching Swift `MeetingFolder.normalizedEmoji` and WebUI `normalizeFolderEmoji`.
+pub fn normalize_folder_emoji(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cluster = first_grapheme_cluster(trimmed);
+    if cluster.is_empty() || cluster.len() > MAX_FOLDER_EMOJI_BYTES {
+        return None;
+    }
+    let scalars: Vec<char> = cluster.chars().collect();
+    let &first = scalars.first()?;
+
+    if scalars.contains(&'\u{20E3}') {
+        let is_keycap_base = matches!(first, '#' | '*' | '0'..='9');
+        let is_valid_keycap = (scalars.len() == 2 && scalars[1] == '\u{20E3}')
+            || (scalars.len() == 3 && scalars[1] == '\u{FE0F}' && scalars[2] == '\u{20E3}');
+        return (is_keycap_base && is_valid_keycap).then(|| cluster.to_string());
+    }
+
+    if scalars.iter().copied().all(is_regional_indicator) {
+        return (scalars.len() == 2).then(|| cluster.to_string());
+    }
+
+    let is_leading_pictographic = !first.is_ascii()
+        && is_unicode_emoji_non_ascii(first)
+        && !is_regional_indicator(first)
+        && !is_skin_tone_modifier(first);
+    is_leading_pictographic.then(|| cluster.to_string())
+}
+
+/// WebUI `FolderSummary` DTO matching `WebUI/src/bridge.ts:235`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FolderSummary {
@@ -230,6 +489,9 @@ pub struct FolderSummary {
     pub name: String,
     pub count: usize,
     pub built_in: bool,
+    pub origin: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emoji: Option<String>,
     pub last_at: Option<String>,
 }
 
@@ -630,6 +892,7 @@ fn ensure_built_in_folders_conn(conn: &Connection) -> Result<Vec<FolderRecord>, 
                 &FolderRecord {
                     id: id.to_string(),
                     name: name.to_string(),
+                    emoji: None,
                     built_in: true,
                     created_at: now.clone(),
                 },
@@ -674,12 +937,23 @@ pub fn create_folder(
     name: &str,
     item_id: Option<&str>,
 ) -> Result<FolderRecord, OrganizationError> {
+    create_folder_with_emoji(store, name, item_id, None)
+}
+
+/// Creates a custom folder with an optional normalized emoji and optionally assigns `item_id`.
+pub fn create_folder_with_emoji(
+    store: &DataStore,
+    name: &str,
+    item_id: Option<&str>,
+    emoji: Option<&str>,
+) -> Result<FolderRecord, OrganizationError> {
     let existing = ensure_built_in_folders(store)?;
     let valid_name = validate_folder_name(name, &existing, None)?;
 
     let folder = FolderRecord {
         id: format!("custom_{}", Uuid::new_v4().to_string().to_lowercase()),
         name: valid_name,
+        emoji: normalize_folder_emoji(emoji),
         built_in: false,
         created_at: Utc::now().to_rfc3339(),
     };
@@ -703,13 +977,28 @@ pub fn rename_folder(
     folder_id: &str,
     new_name: &str,
 ) -> Result<(), OrganizationError> {
+    rename_folder_with_emoji(store, folder_id, new_name, FolderEmojiUpdate::Keep)
+}
+
+/// Renames an existing folder and optionally updates/clears its custom emoji.
+pub fn rename_folder_with_emoji(
+    store: &DataStore,
+    folder_id: &str,
+    new_name: &str,
+    emoji: FolderEmojiUpdate,
+) -> Result<(), OrganizationError> {
     let existing = ensure_built_in_folders(store)?;
     if !existing.iter().any(|f| f.id == folder_id) {
         return Err(OrganizationError::UnknownFolder);
     }
     let valid_name = validate_folder_name(new_name, &existing, Some(folder_id))?;
+    let normalized = match &emoji {
+        FolderEmojiUpdate::Keep => None,
+        FolderEmojiUpdate::Set(raw) => Some(normalize_folder_emoji(raw.as_deref())),
+    };
+    let db_emoji = normalized.as_ref().map(|opt| opt.as_deref());
     store
-        .rename_folder(folder_id, &valid_name)
+        .update_folder(folder_id, &valid_name, db_emoji)
         .map_err(|_| OrganizationError::SaveFailed)?;
     Ok(())
 }
@@ -4227,6 +4516,12 @@ pub fn organize_feed_items_with_context(
                 name: f.name.clone(),
                 count: agg.len(),
                 built_in: f.built_in,
+                origin: if f.built_in {
+                    "template".to_string()
+                } else {
+                    "user".to_string()
+                },
+                emoji: normalize_folder_emoji(f.emoji.as_deref()),
                 last_at,
             }
         })
@@ -4491,6 +4786,7 @@ mod tests {
         let folders = vec![FolderRecord {
             id: "f-acme".to_string(),
             name: "Acme Corp".to_string(),
+            emoji: None,
             built_in: false,
             created_at: "2026-11-01T00:00:00Z".to_string(),
         }];
@@ -4641,6 +4937,7 @@ mod tests {
         let vc = FolderRecord {
             id: "f-vc".to_string(),
             name: "VC".to_string(),
+            emoji: None,
             built_in: false,
             created_at: "2026-11-01T00:00:00Z".to_string(),
         };
@@ -4829,6 +5126,7 @@ mod tests {
         let folder = FolderRecord {
             id: "f-acme".into(),
             name: "Acme Folder".into(),
+            emoji: None,
             built_in: false,
             created_at: "2026-12-01T00:00:00Z".into(),
         };
@@ -4889,6 +5187,7 @@ mod tests {
             .insert_folder(&FolderRecord {
                 id: "f-beta".into(),
                 name: "Beta Project".into(),
+                emoji: None,
                 built_in: false,
                 created_at: "2026-12-01T00:00:00Z".into(),
             })
@@ -5110,5 +5409,43 @@ mod tests {
         assert_eq!(acme.count, 2);
         let other = people.iter().find(|p| p.key == "alex@other.com").unwrap();
         assert_eq!(other.count, 1);
+    }
+
+    #[test]
+    fn normalize_folder_emoji_matches_swift_and_webui_rules() {
+        assert_eq!(normalize_folder_emoji(Some("👨‍💻 dev team")).as_deref(), Some("👨‍💻"));
+        assert_eq!(normalize_folder_emoji(Some("🇺🇸")).as_deref(), Some("🇺🇸"));
+        assert_eq!(normalize_folder_emoji(Some("1️⃣")).as_deref(), Some("1️⃣"));
+        assert_eq!(normalize_folder_emoji(Some("#\u{20E3}")).as_deref(), Some("#\u{20E3}"));
+        assert_eq!(normalize_folder_emoji(Some("⚙️")).as_deref(), Some("⚙️"));
+        assert_eq!(normalize_folder_emoji(Some("  🚀  ")).as_deref(), Some("🚀"));
+        assert_eq!(normalize_folder_emoji(Some("🚀\u{200D}A")).as_deref(), Some("🚀\u{200D}"));
+
+        let kiss = "\u{1F469}\u{1F3FB}\u{200D}\u{2764}\u{FE0F}\u{200D}\u{1F48B}\u{200D}\u{1F468}\u{1F3FF}";
+        assert_eq!(kiss.len(), 35);
+        assert_eq!(normalize_folder_emoji(Some(kiss)).as_deref(), Some(kiss));
+
+        for invalid in [
+            "♡",
+            "♞",
+            "✎",
+            "a",
+            "1",
+            "#",
+            "Hi🚀",
+            "a\u{FE0F}",
+            "\u{FE0F}",
+            "a\u{20E3}",
+            "1\u{FE0F}",
+            "🚀\u{20E3}",
+            "a\u{1F3FB}",
+            "\u{1F3FB}",
+            "🇺",
+            "",
+            "   ",
+        ] {
+            assert_eq!(normalize_folder_emoji(Some(invalid)), None, "should reject {invalid:?}");
+        }
+        assert_eq!(normalize_folder_emoji(None), None);
     }
 }

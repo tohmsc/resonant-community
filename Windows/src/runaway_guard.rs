@@ -1320,6 +1320,7 @@ pub(crate) fn handle_session_power_event(state: &Arc<AppState>, ev: SessionPower
         SessionPowerEvent::SessionLocked => {
             state.runaway_guard.is_screen_locked.store(true, Ordering::SeqCst);
             state.runaway_guard.note_session_interrupted();
+            state.audio_cues.tear_down();
             cancel_non_memo_dictation_async(state, "screen_locked");
         }
         SessionPowerEvent::SessionUnlocked => {
@@ -1332,6 +1333,7 @@ pub(crate) fn handle_session_power_event(state: &Arc<AppState>, ev: SessionPower
                 .is_session_disconnected
                 .store(true, Ordering::SeqCst);
             state.runaway_guard.note_session_interrupted();
+            state.audio_cues.tear_down();
             cancel_non_memo_dictation_async(state, "session_disconnected");
         }
         SessionPowerEvent::ConsoleConnected | SessionPowerEvent::RemoteConnected => {
@@ -1346,6 +1348,7 @@ pub(crate) fn handle_session_power_event(state: &Arc<AppState>, ev: SessionPower
                 return;
             }
             state.runaway_guard.note_session_interrupted();
+            state.audio_cues.tear_down();
             cancel_all_local_capture_for_suspend(state);
         }
         SessionPowerEvent::SystemResume => {
@@ -1402,7 +1405,9 @@ fn cancel_non_memo_dictation_async(state: &Arc<AppState>, reason: &'static str) 
             return;
         }
         state.runaway_guard.note_lifecycle_cancellation(&d.mode, reason);
-        d.detach_active_for_cancel()
+        let detached = d.detach_active_for_cancel();
+        state.audio_cues.cancel_pending();
+        detached
     };
 
     if let Some(ref sid) = target_sid {
@@ -1410,6 +1415,7 @@ fn cancel_non_memo_dictation_async(state: &Arc<AppState>, reason: &'static str) 
     } else {
         state.runaway_guard.disarm(false);
     }
+    state.sync_audio_cue_capture_active();
     let st = Arc::clone(state);
     state.tokio_rt.spawn_blocking(move || {
         if let Some(s) = sess {
@@ -1436,7 +1442,9 @@ fn cancel_all_local_capture_for_suspend(state: &Arc<AppState>) {
             return;
         }
         state.runaway_guard.note_lifecycle_cancellation(&d.mode, "system_suspend");
-        d.detach_active_for_cancel()
+        let detached = d.detach_active_for_cancel();
+        state.audio_cues.cancel_pending();
+        detached
     };
 
     if let Some(ref s_id) = sid {
@@ -1444,6 +1452,7 @@ fn cancel_all_local_capture_for_suspend(state: &Arc<AppState>) {
     } else {
         state.runaway_guard.disarm(false);
     }
+    state.sync_audio_cue_capture_active();
     state.set_meeting_mic_muted(false);
     if let Ok(hh) = state.hotkey_handle.lock() {
         if let Some(ref h) = *hh {

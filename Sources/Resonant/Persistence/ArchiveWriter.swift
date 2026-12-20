@@ -311,7 +311,10 @@ final class ArchiveWriter {
         entry: MeetingEntry,
         summary: String? = nil,
         refreshOriginalTranscript: Bool = false,
-        shouldProceed: (@Sendable () -> Bool)? = nil
+        shouldProceed: (@Sendable () -> Bool)? = nil,
+        userNotesOverride: String? = nil,
+        postMeetingNotesOverride: String? = nil,
+        speakerAliasesOverride: MeetingSpeakerAliasMap? = nil
     ) async -> MeetingWriteResult {
         if let shouldProceed, !shouldProceed() {
             return MeetingWriteResult(didCopyRecordingToArchive: false)
@@ -324,16 +327,20 @@ final class ArchiveWriter {
         let dayDir = parts.dayDirectory(under: archiveRoot)
         let target = PendingSummaryTarget(dayDir: dayDir, dateString: parts.dateString)
 
+        let resolvedSpeakerAliases: MeetingSpeakerAliasMap? =
+            speakerAliasesOverride ?? (entry.speakerAliases.isEmpty ? nil : entry.speakerAliases)
         let md = MeetingMarkdownExporter.markdown(
             for: session,
             title: entry.customTitle,
             summary: summary ?? entry.summary,
-            speakerAliases: entry.speakerAliases,
+            speakerAliases: resolvedSpeakerAliases,
             enhancedNotes: entry.enhancedNotes,
             actionItems: entry.actionItems,
             bookmarks: entry.bookmarks.isEmpty ? session.bookmarks : entry.bookmarks,
             templateID: entry.templateID,
-            folderID: entry.folderID
+            folderID: entry.folderID,
+            userNotes: userNotesOverride,
+            postMeetingNotes: postMeetingNotesOverride
         )
         let result = await Self.writeArchiveFilesOffMain(
             archiveRoot: archiveRoot,
@@ -1169,42 +1176,35 @@ final class ArchiveWriter {
             return false
         }
         // The day folder the file sits in, not its date in today's zone.
-        if let day = archiveDay(containing: url) {
-            scheduleDailySummaryUpdate(for: PendingSummaryTarget(dayDir: day.dayDir, dateString: day.dateString))
-        } else {
-            scheduleDailySummaryUpdate(for: result.meetingDate ?? Date())
-        }
+        scheduleDailySummaryUpdate(forFileAt: url, meetingDate: result.meetingDate ?? Date())
         return true
     }
 
+    private func scheduleDailySummaryUpdate(forFileAt url: URL, meetingDate: Date) {
+        if let day = archiveDay(containing: url) {
+            scheduleDailySummaryUpdate(for: PendingSummaryTarget(dayDir: day.dayDir, dateString: day.dateString))
+        } else {
+            scheduleDailySummaryUpdate(for: meetingDate)
+        }
+    }
+
     @discardableResult
-    func removeMeetingSummary(markdownPath: String) async -> Bool {
+    func removeMeetingSummary(
+        markdownPath: String,
+        shouldProceed: (@Sendable () async -> Bool)? = nil
+    ) async -> Bool {
         let url = resolveAppSupportPath(markdownPath)
-        let result = await Self.fileCoordinator.run(for: url) { () -> (didWrite: Bool, meetingDate: Date?) in
-            guard let markdown = try? String(contentsOf: url, encoding: .utf8) else {
-                return (false, nil)
-            }
+        let result = await Self.fileCoordinator.runAsync(for: url) { () -> (didWrite: Bool, meetingDate: Date?, cancelled: Bool) in
+            if let shouldProceed, !(await shouldProceed()) { return (false, nil, true) }
+            guard let markdown = try? String(contentsOf: url, encoding: .utf8) else { return (false, nil, false) }
             let updated = Self.removingSummarySection(from: markdown)
-            guard updated != markdown else { return (true, nil) }
-            let frontmatter = Self.parseFrontmatterStatic(markdown)
-            let meetingDate = frontmatter["date"].flatMap {
-                ISO8601DateFormatter().date(from: $0)
-            }
-            do {
-                try updated.write(to: url, atomically: true, encoding: .utf8)
-                return (true, meetingDate)
-            } catch {
-                return (false, meetingDate)
-            }
+            guard updated != markdown else { return (true, nil, false) }
+            let meetingDate = Self.parseFrontmatterStatic(markdown)["date"].flatMap { ISO8601DateFormatter().date(from: $0) }
+            do { try updated.write(to: url, atomically: true, encoding: .utf8); return (true, meetingDate, false) }
+            catch { return (false, meetingDate, false) }
         }
-        guard result.didWrite else { return false }
-        if let meetingDate = result.meetingDate {
-            if let day = archiveDay(containing: url) {
-                scheduleDailySummaryUpdate(for: PendingSummaryTarget(dayDir: day.dayDir, dateString: day.dateString))
-            } else {
-                scheduleDailySummaryUpdate(for: meetingDate)
-            }
-        }
+        guard !result.cancelled, result.didWrite else { return false }
+        _ = result.meetingDate.map { scheduleDailySummaryUpdate(forFileAt: url, meetingDate: $0) }
         return true
     }
 
@@ -1932,6 +1932,22 @@ final class ArchiveWriter {
     /// Renders (or removes) the day's summary. Call only while holding
     /// `dayMutationLock`. Returns false when the summary could not be
     /// written or removed.
+    private nonisolated static func readFrontmatterPrefix(from url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: 4096) else {
+            return nil
+        }
+        let prefix = String(decoding: data, as: UTF8.self)
+        let lines = prefix.components(separatedBy: .newlines)
+        if lines.first == "---", lines.dropFirst().contains(where: { $0 == "---" }) {
+            return prefix
+        }
+        return try? String(contentsOf: url, encoding: .utf8)
+    }
+
     @discardableResult
     private nonisolated static func generateDailySummaryLocked(dayDir: URL, dateString: String) -> Bool {
         let fm = FileManager.default
@@ -1970,7 +1986,7 @@ final class ArchiveWriter {
         var timeline: [TimelineEntry] = []
 
         for file in mdFiles {
-            guard let content = try? String(contentsOf: file, encoding: .utf8) else { continue }
+            guard let content = readFrontmatterPrefix(from: file) else { continue }
             let frontmatter = parseFrontmatterStatic(content)
 
             let type = frontmatter["type"] ?? ""

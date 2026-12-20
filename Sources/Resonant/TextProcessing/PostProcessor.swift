@@ -3,6 +3,7 @@ import Foundation
 struct PostProcessingConfiguration: Sendable, Equatable {
     let removeFillersEnabled: Bool
     let removeFalseStartsEnabled: Bool
+    let localDisfluencyClassifierEnabled: Bool
     let itnEnabled: Bool
     let autoPunctuationEnabled: Bool
     let bulletPointsEnabled: Bool
@@ -18,10 +19,12 @@ struct PostProcessingConfiguration: Sendable, Equatable {
     /// Structured learned policy retained separately from surface defaults so
     /// require/omit can override a default without losing global vetoes.
     let learnedStylePolicy: StylePolicy
+    let fallbackSenderName: String?
 
     init(
         removeFillersEnabled: Bool,
         removeFalseStartsEnabled: Bool,
+        localDisfluencyClassifierEnabled: Bool = true,
         itnEnabled: Bool,
         autoPunctuationEnabled: Bool,
         bulletPointsEnabled: Bool,
@@ -32,10 +35,12 @@ struct PostProcessingConfiguration: Sendable, Equatable {
         preferredPhoneStyle: String? = nil,
         learnedWordCasings: [String: String] = [:],
         suppressLeadingCapitalization: Bool = false,
-        learnedStylePolicy: StylePolicy = .inherit
+        learnedStylePolicy: StylePolicy = .inherit,
+        fallbackSenderName: String? = nil
     ) {
         self.removeFillersEnabled = removeFillersEnabled
         self.removeFalseStartsEnabled = removeFalseStartsEnabled
+        self.localDisfluencyClassifierEnabled = localDisfluencyClassifierEnabled
         self.itnEnabled = itnEnabled
         self.autoPunctuationEnabled = autoPunctuationEnabled
         self.bulletPointsEnabled = bulletPointsEnabled
@@ -47,6 +52,7 @@ struct PostProcessingConfiguration: Sendable, Equatable {
         self.learnedWordCasings = learnedWordCasings
         self.suppressLeadingCapitalization = suppressLeadingCapitalization
         self.learnedStylePolicy = learnedStylePolicy
+        self.fallbackSenderName = fallbackSenderName
     }
 
     @MainActor
@@ -55,9 +61,11 @@ struct PostProcessingConfiguration: Sendable, Equatable {
         return Self(
             removeFillersEnabled: settings.removeFillersEnabled,
             removeFalseStartsEnabled: settings.removeFalseStartsEnabled,
+            localDisfluencyClassifierEnabled: settings.localDisfluencyClassifierEnabled,
             itnEnabled: settings.itnEnabled,
             autoPunctuationEnabled: settings.autoPunctuationEnabled,
-            bulletPointsEnabled: settings.bulletPointsEnabled
+            bulletPointsEnabled: settings.bulletPointsEnabled,
+            fallbackSenderName: settings.resolvedEmailSignoffName
         )
     }
 
@@ -84,6 +92,7 @@ struct PostProcessingConfiguration: Sendable, Equatable {
         return Self(
             removeFillersEnabled: removeFillersEnabled,
             removeFalseStartsEnabled: removeFalseStartsEnabled,
+            localDisfluencyClassifierEnabled: localDisfluencyClassifierEnabled,
             itnEnabled: itnEnabled,
             autoPunctuationEnabled: autoPunctuationEnabled,
             // Preserve the global/surface list-formatting permission as its
@@ -98,7 +107,8 @@ struct PostProcessingConfiguration: Sendable, Equatable {
             preferredPhoneStyle: preferences.preferredPhoneStyle ?? preferredPhoneStyle,
             learnedWordCasings: learnedWordCasings.merging(preferences.learnedWordCasings) { _, new in new },
             suppressLeadingCapitalization: suppressOpening,
-            learnedStylePolicy: policy
+            learnedStylePolicy: policy,
+            fallbackSenderName: fallbackSenderName
         )
     }
 
@@ -109,6 +119,7 @@ struct PostProcessingConfiguration: Sendable, Equatable {
         Self(
             removeFillersEnabled: removeFillersEnabled,
             removeFalseStartsEnabled: removeFalseStartsEnabled,
+            localDisfluencyClassifierEnabled: localDisfluencyClassifierEnabled,
             itnEnabled: itnEnabled,
             autoPunctuationEnabled: autoPunctuationEnabled,
             bulletPointsEnabled: bulletPointsEnabled && !defaults.flattenLineBreaks,
@@ -119,7 +130,28 @@ struct PostProcessingConfiguration: Sendable, Equatable {
             preferredPhoneStyle: preferredPhoneStyle,
             learnedWordCasings: learnedWordCasings,
             suppressLeadingCapitalization: suppressLeadingCapitalization,
-            learnedStylePolicy: learnedStylePolicy
+            learnedStylePolicy: learnedStylePolicy,
+            fallbackSenderName: fallbackSenderName
+        )
+    }
+
+    func withLocalDisfluencyClassifierEnabled(_ enabled: Bool) -> Self {
+        Self(
+            removeFillersEnabled: removeFillersEnabled,
+            removeFalseStartsEnabled: removeFalseStartsEnabled,
+            localDisfluencyClassifierEnabled: enabled,
+            itnEnabled: itnEnabled,
+            autoPunctuationEnabled: autoPunctuationEnabled,
+            bulletPointsEnabled: bulletPointsEnabled,
+            suppressTrailingPunctuation: suppressTrailingPunctuation,
+            flattenLineBreaks: flattenLineBreaks,
+            chatShortMessageDefaults: chatShortMessageDefaults,
+            suppressedDomainExpansionHosts: suppressedDomainExpansionHosts,
+            preferredPhoneStyle: preferredPhoneStyle,
+            learnedWordCasings: learnedWordCasings,
+            suppressLeadingCapitalization: suppressLeadingCapitalization,
+            learnedStylePolicy: learnedStylePolicy,
+            fallbackSenderName: fallbackSenderName
         )
     }
 }
@@ -217,15 +249,35 @@ final class PostProcessor {
         self.dictionaryStore = dictionaryStore
     }
 
-    func process(_ raw: String, contextPacket: ContextPacket? = nil, language: String? = nil) async -> String {
-        await processDetailed(raw, contextPacket: contextPacket, language: language).text
+    func process(
+        _ raw: String,
+        contextPacket: ContextPacket? = nil,
+        language: String? = nil,
+        modelID: String? = nil,
+        primedLanguages: [String]? = nil,
+        allowLocalDisfluencyClassifier: Bool = true,
+        applyWritingStyleRules: Bool = true
+    ) async -> String {
+        await processDetailed(
+            raw,
+            contextPacket: contextPacket,
+            language: language,
+            modelID: modelID,
+            primedLanguages: primedLanguages,
+            allowLocalDisfluencyClassifier: allowLocalDisfluencyClassifier,
+            applyWritingStyleRules: applyWritingStyleRules
+        ).text
     }
 
     func processDetailed(
         _ raw: String,
         contextPacket: ContextPacket? = nil,
         tokenTimings: [TranscriptTokenTiming] = [],
-        language: String? = nil
+        language: String? = nil,
+        modelID: String? = nil,
+        primedLanguages: [String]? = nil,
+        allowLocalDisfluencyClassifier: Bool = true,
+        applyWritingStyleRules: Bool = true
     ) async -> PostProcessingResult {
         guard !raw.isEmpty else {
             return PostProcessingResult(
@@ -240,12 +292,28 @@ final class PostProcessor {
                 )
             )
         }
+        let settings = SettingsManager.shared
         var configuration = PostProcessingConfiguration.snapshot()
         configuration = configuration.applying(SurfaceFormattingDefaults.infer(from: contextPacket))
         if let surface = contextPacket?.surface,
            let preferences = formattingPreferenceProvider?.formattingPreferences(for: surface) {
             configuration = configuration.applying(preferences)
         }
+        if applyWritingStyleRules,
+           let surface = contextPacket?.surface,
+           WritingStyleRuleEngine.hasValidTargetContext(for: surface),
+           let rule = WritingStyleRuleEngine.resolve(
+               rules: settings.writingStyleRules,
+               surface: surface,
+               surfaceScopeOverride: WritingStyleRuleEngine.effectiveSurfaceScope(for: surface)
+           ) {
+            configuration = configuration.applying(DictationFormattingPreferences(stylePolicy: rule.stylePolicy))
+        }
+        if !allowLocalDisfluencyClassifier {
+            configuration = configuration.withLocalDisfluencyClassifierEnabled(false)
+        }
+        let effectiveModelID = modelID ?? settings.selectedModelId
+        let effectivePrimedLanguages = primedLanguages ?? settings.primedLanguages
         let corrections = dictionaryStore.correctionSnapshot()
         return await worker.processDetailed(
             raw,
@@ -253,7 +321,9 @@ final class PostProcessor {
             corrections: corrections,
             contextPacket: contextPacket,
             tokenTimings: tokenTimings,
-            language: language
+            language: language,
+            modelID: effectiveModelID,
+            primedLanguages: effectivePrimedLanguages
         )
     }
 }
@@ -279,7 +349,9 @@ private actor PostProcessingWorker {
         corrections: [DictionaryCorrectionSnapshot],
         contextPacket: ContextPacket?,
         tokenTimings: [TranscriptTokenTiming] = [],
-        language: String? = nil
+        language: String? = nil,
+        modelID: String? = nil,
+        primedLanguages: [String] = []
     ) -> PostProcessingResult {
         PostProcessingPipeline.run(
             raw,
@@ -287,7 +359,9 @@ private actor PostProcessingWorker {
             corrections: corrections,
             contextPacket: contextPacket,
             tokenTimings: tokenTimings,
-            language: language
+            language: language,
+            modelID: modelID,
+            primedLanguages: primedLanguages
         )
     }
 }
@@ -296,6 +370,17 @@ private actor PostProcessingWorker {
 /// actor so the replay harness can re-run stored transcripts through the
 /// exact production pipeline.
 enum PostProcessingPipeline {
+    typealias DisfluencyClassifierHook = @Sendable (
+        _ text: String,
+        _ modelID: String?,
+        _ language: String?,
+        _ primedLanguages: [String],
+        _ removeFillers: Bool,
+        _ removeFalseStarts: Bool,
+        _ protectedTerms: [String],
+        _ formatting: CleanupV3FormattingPermissions
+    ) -> String?
+
     private static let fillerRemover = FillerRemover()
     private static let itnProcessor = ITNProcessor()
 
@@ -311,7 +396,10 @@ enum PostProcessingPipeline {
         corrections: [DictionaryCorrectionSnapshot],
         contextPacket: ContextPacket? = nil,
         tokenTimings: [TranscriptTokenTiming] = [],
-        language: String? = nil
+        language: String? = nil,
+        modelID: String? = nil,
+        primedLanguages: [String] = [],
+        disfluencyClassifier: DisfluencyClassifierHook? = nil
     ) -> PostProcessingResult {
         guard !raw.isEmpty else {
             return PostProcessingResult(
@@ -334,7 +422,8 @@ enum PostProcessingPipeline {
 
         // 0. Strip leaked special tokens before any other processing
         applyStage("special_tokens", to: &text, log: &log) { input in
-            Self.specialTokenPattern.stringByReplacingMatches(
+            guard input.contains("<|") else { return input }
+            return Self.specialTokenPattern.stringByReplacingMatches(
                 in: input,
                 range: NSRange(input.startIndex..., in: input),
                 withTemplate: ""
@@ -398,6 +487,51 @@ enum PostProcessingPipeline {
             recordUnchangedStage("seam_case_repair", text: text, log: &log)
         }
 
+        // 0.8. On-device token-classifier disfluency removal (CleanupTagger v3.1,
+        // English-only, fails open immediately to deterministic FillerRemover).
+        if configuration.localDisfluencyClassifierEnabled,
+           configuration.removeFillersEnabled || configuration.removeFalseStartsEnabled {
+            let classifier: DisfluencyClassifierHook = disfluencyClassifier ?? { input, modelID, language, primedLanguages, removeFillers, removeFalseStarts, protectedTerms, formatting in
+                LocalDisfluencyClassifier.shared.clean(
+                    input,
+                    modelID: modelID,
+                    language: language,
+                    primedLanguages: primedLanguages,
+                    removeFillers: removeFillers,
+                    removeFalseStarts: removeFalseStarts,
+                    protectedTerms: protectedTerms,
+                    formatting: formatting
+                )
+            }
+            let formattingPermissions = CleanupV3FormattingPermissions(
+                allowPunctuationInsertion: configuration.autoPunctuationEnabled,
+                allowLineBreaks: configuration.autoPunctuationEnabled && !configuration.flattenLineBreaks,
+                allowBullets: configuration.bulletPointsEnabled
+                    && configuration.learnedStylePolicy.listMarkers != .omit
+                    && !configuration.flattenLineBreaks
+            )
+            applyStage("disfluency_classifier", to: &text, log: &log) { input in
+                guard let cleaned = classifier(
+                    input,
+                    modelID,
+                    language,
+                    primedLanguages,
+                    configuration.removeFillersEnabled,
+                    configuration.removeFalseStartsEnabled,
+                    knownTerms,
+                    formattingPermissions
+                ) else {
+                    return input
+                }
+                guard !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return input
+                }
+                return cleaned
+            }
+        } else {
+            recordUnchangedStage("disfluency_classifier", text: text, log: &log)
+        }
+
         // 1. Fillers / false starts (settings-gated)
         applyStage("filler_removal", to: &text, log: &log) { input in
             fillerRemover.process(
@@ -452,7 +586,8 @@ enum PostProcessingPipeline {
                 $0,
                 using: contextPacket,
                 suppressedDomainHosts: configuration.suppressedDomainExpansionHosts,
-                dictionaryWrittenForms: corrections.map(\.written)
+                dictionaryWrittenForms: corrections.map(\.written),
+                fallbackSenderName: configuration.fallbackSenderName
             )
             contextEntityRepairProvenance = repair.personalization
             return repair.text
@@ -485,13 +620,13 @@ enum PostProcessingPipeline {
             }
             var styledInput = input
             if configuration.learnedStylePolicy.openingCase == .lowercase {
-                styledInput = Self.lowercasedOpening(in: styledInput)
+                styledInput = WritingStyleRuleEngine.lowercasedOpening(in: styledInput)
             }
             if configuration.autoPunctuationEnabled,
                configuration.learnedStylePolicy.trailingPeriod == .omit {
-                styledInput = Self.removingTrailingPeriod(from: styledInput)
+                styledInput = WritingStyleRuleEngine.removingTrailingPeriod(from: styledInput)
             }
-            return TextFormatter.finalize(
+            let finalized = TextFormatter.finalize(
                 styledInput,
                 bulletPointsEnabled: configuration.bulletPointsEnabled
                     && configuration.learnedStylePolicy.listMarkers != .omit,
@@ -499,6 +634,14 @@ enum PostProcessingPipeline {
                 capitalizeLeadingLetters: capitalizeLeadingLetters,
                 language: language
             )
+            if configuration.learnedStylePolicy.openingCase == .lowercase {
+                return WritingStyleRuleEngine.restoreCanonicalCasings(
+                    finalized,
+                    writtenForms: corrections.map(\.written),
+                    learnedCasings: configuration.learnedWordCasings
+                )
+            }
+            return finalized
         }
 
         // 6. Question inference — runs after trailing punctuation exists so
@@ -603,25 +746,6 @@ enum PostProcessingPipeline {
     private static func isShortChatMessage(_ text: String) -> Bool {
         guard !text.contains("\n") else { return false }
         return text.split(whereSeparator: \.isWhitespace).count <= 12
-    }
-
-    /// Lowercase is an active directional policy, not merely permission to
-    /// skip capitalization. ASR or cloud output can already be sentence case.
-    private static func lowercasedOpening(in text: String) -> String {
-        guard let index = text.firstIndex(where: \.isLetter) else { return text }
-        let letter = text[index]
-        guard letter.isUppercase else { return text }
-        var result = text
-        result.replaceSubrange(index...index, with: letter.lowercased())
-        return result
-    }
-
-    /// Learned omission actively removes one ordinary terminal period. It
-    /// leaves questions, exclamations, and ellipses intact.
-    private static func removingTrailingPeriod(from text: String) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasSuffix("."), !trimmed.hasSuffix("..") else { return text }
-        return String(trimmed.dropLast())
     }
 
     private static func recordUnchangedStage(

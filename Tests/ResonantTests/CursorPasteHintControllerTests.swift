@@ -52,4 +52,71 @@ final class CursorPasteHintControllerTests: XCTestCase {
         XCTAssertLessThanOrEqual(origin.x + hintSize.width, screen.maxX)
         XCTAssertLessThanOrEqual(origin.y + hintSize.height, screen.maxY)
     }
+
+    func testSurfaceMetricsKeepShadowInsidePanelBleed() {
+        XCTAssertEqual(
+            CursorPasteHintSurfaceMetrics.outerPadding(usesSystemGlass: true),
+            CursorPasteHintSurfaceMetrics.systemGlassOuterPadding
+        )
+        XCTAssertGreaterThan(CursorPasteHintSurfaceMetrics.systemGlassOuterPadding, 0)
+        XCTAssertLessThan(
+            CursorPasteHintSurfaceMetrics.systemGlassOuterPadding,
+            CursorPasteHintSurfaceMetrics.legacyShadowBleed
+        )
+        XCTAssertEqual(
+            CursorPasteHintSurfaceMetrics.outerPadding(usesSystemGlass: false),
+            CursorPasteHintSurfaceMetrics.legacyShadowBleed
+        )
+        XCTAssertLessThanOrEqual(
+            CursorPasteHintSurfaceMetrics.legacyShadowOffsetY
+                + 2 * CursorPasteHintSurfaceMetrics.legacyShadowRadius,
+            CursorPasteHintSurfaceMetrics.legacyShadowBleed
+        )
+        XCTAssertLessThanOrEqual(
+            CursorPasteHintSurfaceMetrics.legacyShadowBleed,
+            MemoryWhisperCaretGeometry.bleed
+        )
+        XCTAssertEqual(
+            CursorPasteHintSurfaceMetrics.currentOuterPadding,
+            CursorPasteHintSurfaceMetrics.outerPadding(
+                usesSystemGlass: CursorPasteHintSurfaceMetrics.usesSystemGlass
+            )
+        )
+        XCTAssertGreaterThan(CursorPasteHintSurfaceMetrics.legacyShadowOpacity(surfaceStyle: .clear), 0)
+        XCTAssertLessThan(CursorPasteHintSurfaceMetrics.legacyShadowOpacity(surfaceStyle: .clear), 1)
+        XCTAssertGreaterThan(CursorPasteHintSurfaceMetrics.legacyShadowOpacity(surfaceStyle: .dark), 0)
+        XCTAssertLessThan(CursorPasteHintSurfaceMetrics.legacyShadowOpacity(surfaceStyle: .dark), 1)
+    }
+
+    func testAnchoredPanelOriginAlignsUnpaddedCapsuleToIndicatorAnchor() {
+        let padding: CGFloat = 8
+        let capsuleSize = CGSize(width: 68, height: 22)
+        let panelSize = CGSize(
+            width: capsuleSize.width + padding * 2,
+            height: capsuleSize.height + padding * 2
+        )
+        let anchorRect = CGRect(x: 680, y: 120, width: 140, height: 36)
+        let clampRect = CGRect(x: 8, y: 8, width: 1712, height: 1064)
+
+        for edge in [FloatingTooltipEdge.above, .below] {
+            let panelOrigin = CursorPasteHintController.anchoredPanelOrigin(
+                panelSize: panelSize,
+                anchorRect: anchorRect,
+                edge: edge,
+                clampRect: clampRect,
+                outerPadding: padding
+            )
+            let visibleCapsuleOrigin = CGPoint(
+                x: panelOrigin.x + padding,
+                y: panelOrigin.y + padding
+            )
+            let expectedCapsuleOrigin = FloatingTooltipPlacement.cardOrigin(
+                cardSize: capsuleSize,
+                anchor: anchorRect,
+                edge: edge,
+                clampRect: clampRect
+            )
+            XCTAssertEqual(visibleCapsuleOrigin, expectedCapsuleOrigin)
+        }
+    }
 }

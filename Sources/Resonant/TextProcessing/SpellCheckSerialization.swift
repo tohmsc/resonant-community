@@ -42,6 +42,18 @@ enum SpellCheckSerialization {
     nonisolated(unsafe) private static var answers: [Key: Bool] = [:]
     nonisolated(unsafe) private static var answersStartedAt = ProcessInfo.processInfo.systemUptime
     nonisolated(unsafe) private static var languageRecognizer: NLLanguageRecognizer?
+    nonisolated(unsafe) private static var hasScheduledPrewarm = false
+
+    /// Warms `NSSpellChecker.shared` off the dictation path so first-dictation spell checks skip ~200 ms XPC startup.
+    static func prewarm() {
+        let shouldStart = lock.withLock { () -> Bool in
+            guard !hasScheduledPrewarm else { return false }
+            hasScheduledPrewarm = true
+            return true
+        }
+        guard shouldStart else { return }
+        Task.detached(priority: .utility) { _ = isSpelledCorrectly("hello", language: "en") }
+    }
 
     /// Whether `word` is spelled correctly in `language`, or in whichever
     /// language macOS identifies when `language` is nil. The same two

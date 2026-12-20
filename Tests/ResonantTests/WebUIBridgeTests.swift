@@ -470,6 +470,8 @@ final class WebUIBridgeTrustTests: XCTestCase {
         XCTAssertTrue(script.isForMainFrameOnly)
         XCTAssertTrue(script.source.contains("--win-radius"))
         XCTAssertTrue(script.source.contains("\(WebMainWindowController.windowCornerRadiusPx)px"))
+        XCTAssertEqual(script.source, WebMainWindowController.windowRadiusScriptSource(radiusPx: WebMainWindowController.windowCornerRadiusPx))
+        XCTAssertTrue(WebMainWindowController.windowRadiusScriptSource(radiusPx: 0).contains("'0px'"))
     }
 
     func testPerceptualMicLevelAppliesCurveAndClamps() {
@@ -655,6 +657,7 @@ final class WebUIBridgeTrustTests: XCTestCase {
             "glassPillClearGlass",
             "glassCircleEnabled",
             "glassCircleHideWhenIdle",
+            "glassCirclePositionPinned",
             "glassCirclePositionX",
             "glassCirclePositionY",
             "glassCircleDisplayID",
@@ -751,13 +754,19 @@ final class WebUIBridgeTrustTests: XCTestCase {
         WebUIBridge.applySettingsPatch([
             "glassCircleEnabled": true,
             "glassCircleHideWhenIdle": true,
+            "glassCirclePositionPinned": true,
         ], to: settings)
         XCTAssertTrue(settings.glassCircleEnabled)
         XCTAssertTrue(settings.glassCircleHideWhenIdle)
+        XCTAssertTrue(settings.glassCirclePositionPinned)
         XCTAssertTrue(settings.extendedTelemetryEnabled)
         let withCircle = try fullDict()
         XCTAssertEqual(withCircle["glassCircleEnabled"] as? Bool, true)
         XCTAssertEqual(withCircle["glassCircleHideWhenIdle"] as? Bool, true)
+        XCTAssertEqual(withCircle["glassCirclePositionPinned"] as? Bool, true)
+        WebUIBridge.applySettingsPatch(["glassCirclePositionPinned": false], to: settings)
+        XCTAssertFalse(settings.glassCirclePositionPinned)
+        XCTAssertEqual(try fullDict()["glassCirclePositionPinned"] as? Bool, false)
         settings.glassCirclePosition = CGPoint(x: 0.85, y: 0.72)
         settings.glassCircleDisplayID = 42
         XCTAssertFalse(settings.isGlassCircleAtHome)
@@ -898,6 +907,177 @@ final class WebUIBridgeTrustTests: XCTestCase {
         XCTAssertNil(settings.inputDeviceUID)
         XCTAssertTrue(settings.followSystemMicrophone)
         XCTAssertEqual(settings.microphoneSelection, .systemDefault)
+    }
+
+    func testHipaaModeRoundTripsThroughSettingsPatch() async throws {
+        let suite = AppDefaults.suite
+        let trackedKeys = [
+            "hipaaMode",
+            "extendedTelemetryEnabled",
+            "cloudPersonalizationExamplesEnabled",
+            "analyticsEnabled",
+        ]
+        let domain = suite.persistentDomain(forName: AppRuntime.defaultsSuiteName) ?? [:]
+        defer {
+            for k in trackedKeys {
+                if let val = domain[k] {
+                    suite.set(val, forKey: k)
+                } else {
+                    suite.removeObject(forKey: k)
+                }
+            }
+        }
+        for k in trackedKeys {
+            suite.removeObject(forKey: k)
+        }
+
+        let settings = SettingsManager(
+            launchAtLoginAccess: .init(read: { false }, write: { _ in }),
+            keychainAccess: .init(
+                readAuthSession: { nil },
+                saveAuthSession: { _ in true },
+                readValue: { _ in nil },
+                saveValue: { _, _ in true },
+                deleteValue: { _ in true }
+            )
+        )
+        settings.analyticsEnabled = true
+        settings.extendedTelemetryEnabled = true
+        settings.cloudPersonalizationExamplesEnabled = true
+
+        var diagnosticsNotifications = 0
+        let token = NotificationCenter.default.addObserver(
+            forName: .sentryDiagnosticsConfigurationChanged,
+            object: nil,
+            queue: nil
+        ) { _ in
+            diagnosticsNotifications += 1
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        WebUIBridge.applySettingsPatch(["hipaaMode": true], to: settings)
+        XCTAssertTrue(settings.hipaaMode)
+        XCTAssertEqual(suite.object(forKey: "hipaaMode") as? Bool, true)
+        XCTAssertFalse(settings.extendedTelemetryEnabled)
+        XCTAssertFalse(settings.cloudPersonalizationExamplesEnabled)
+        XCTAssertEqual(diagnosticsNotifications, 1, "hipaaMode=true notifies once even while clearing extendedTelemetryEnabled")
+        let enabledFull = WebUIBridge.makeFullSettings(
+            settings: settings,
+            mics: [],
+            templates: [],
+            calendarAuthorized: false,
+            isLoggedIn: false,
+            hasHardwareNotch: true
+        )
+        XCTAssertEqual(enabledFull.hipaaMode, true)
+
+        // Co-patching extendedTelemetryEnabled while hipaaMode is on keeps extendedTelemetryEnabled off.
+        let countBeforeCoPatch = diagnosticsNotifications
+        WebUIBridge.applySettingsPatch(["hipaaMode": true, "extendedTelemetryEnabled": true], to: settings)
+        XCTAssertTrue(settings.hipaaMode)
+        XCTAssertFalse(settings.extendedTelemetryEnabled)
+        XCTAssertEqual(diagnosticsNotifications, countBeforeCoPatch, "no-op hipaaMode=true does not re-notify")
+
+        // Non-boolean values leave hipaaMode unchanged.
+        WebUIBridge.applySettingsPatch(["hipaaMode": "invalid"], to: settings)
+        XCTAssertTrue(settings.hipaaMode)
+
+        let countBeforeDisable = diagnosticsNotifications
+        WebUIBridge.applySettingsPatch(["hipaaMode": false], to: settings)
+        XCTAssertFalse(settings.hipaaMode)
+        XCTAssertEqual(suite.object(forKey: "hipaaMode") as? Bool, false)
+        XCTAssertEqual(diagnosticsNotifications, countBeforeDisable + 1)
+        let disabledFull = WebUIBridge.makeFullSettings(
+            settings: settings,
+            mics: [],
+            templates: [],
+            calendarAuthorized: false,
+            isLoggedIn: false,
+            hasHardwareNotch: true
+        )
+        XCTAssertEqual(disabledFull.hipaaMode, false)
+
+        // RemoteMCPManager transitions between HIPAA-blocked and active when hipaaMode toggles.
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ResonantHIPAARemoteTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let store = DataStore(storeURLOverride: tempDir.appendingPathComponent("test.store"))
+        let manager = RemoteMCPManager(dataStore: store, directoryURL: tempDir)
+        defer {
+            manager.stop()
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        manager.sync(
+            enabled: true,
+            mode: "local",
+            customPublicURL: "https://proxy.example.com/mcp",
+            secretPathEnabled: true,
+            hipaaMode: true
+        )
+        let blockedSnap = manager.snapshot(
+            enabled: true,
+            mode: "local",
+            customPublicURL: "https://proxy.example.com/mcp",
+            secretPathEnabled: true,
+            hipaaMode: true
+        )
+        XCTAssertTrue(blockedSnap.hipaaBlocked)
+        XCTAssertFalse(blockedSnap.running)
+        XCTAssertEqual(blockedSnap.tunnelState, "blocked_hipaa")
+        XCTAssertNil(blockedSnap.publicUrl)
+        XCTAssertNil(blockedSnap.secretPathUrl)
+
+        manager.sync(
+            enabled: true,
+            mode: "local",
+            customPublicURL: "https://proxy.example.com/mcp",
+            secretPathEnabled: true,
+            hipaaMode: false
+        )
+        for _ in 0..<40 {
+            let snap = manager.snapshot(
+                enabled: true,
+                mode: "local",
+                customPublicURL: "https://proxy.example.com/mcp",
+                secretPathEnabled: true,
+                hipaaMode: false
+            )
+            if snap.running && snap.tunnelState == "ready" { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let resumedSnap = manager.snapshot(
+            enabled: true,
+            mode: "local",
+            customPublicURL: "https://proxy.example.com/mcp",
+            secretPathEnabled: true,
+            hipaaMode: false
+        )
+        XCTAssertFalse(resumedSnap.hipaaBlocked)
+        XCTAssertTrue(resumedSnap.running)
+        XCTAssertEqual(resumedSnap.tunnelState, "ready")
+        XCTAssertEqual(resumedSnap.publicUrl, "https://proxy.example.com/mcp")
+        XCTAssertEqual(resumedSnap.secretPathUrl, "https://proxy.example.com/mcp/t/\(resumedSnap.bearerToken)")
+
+        manager.sync(
+            enabled: true,
+            mode: "local",
+            customPublicURL: "https://proxy.example.com/mcp",
+            secretPathEnabled: true,
+            hipaaMode: true
+        )
+        let reblockedSnap = manager.snapshot(
+            enabled: true,
+            mode: "local",
+            customPublicURL: "https://proxy.example.com/mcp",
+            secretPathEnabled: true,
+            hipaaMode: true
+        )
+        XCTAssertTrue(reblockedSnap.hipaaBlocked)
+        XCTAssertFalse(reblockedSnap.running)
+        XCTAssertEqual(reblockedSnap.tunnelState, "blocked_hipaa")
+        XCTAssertNil(reblockedSnap.publicUrl)
+        XCTAssertNil(reblockedSnap.secretPathUrl)
     }
 
     func testDictionaryAddRejectsIdenticalLowercasePair() throws {
@@ -1215,6 +1395,377 @@ final class WebUIBridgeTrustTests: XCTestCase {
         for rpc in excludedReads {
             XCTAssertNil(WebUIBridge.featureUsageDescriptor(for: rpc), rpc.rawValue)
         }
+    }
+
+    func testCalendarEventIsHiddenMatchesOccurrenceKeyAndLegacyID() {
+        let day1 = Date(timeIntervalSince1970: 1_797_200_000)
+        let day2 = day1.addingTimeInterval(86_400)
+        let occ1 = MeetingCalendarEvent(
+            id: "series-1",
+            title: "Daily Standup",
+            startDate: day1,
+            endDate: day1.addingTimeInterval(1800),
+            organizerName: nil,
+            attendeeNames: [],
+            attendeeEmails: [],
+            conferencingURL: nil,
+            calendarName: "Work",
+            calendarColor: nil,
+            isRecurring: true
+        )
+        let occ2 = MeetingCalendarEvent(
+            id: "series-1",
+            title: "Daily Standup",
+            startDate: day2,
+            endDate: day2.addingTimeInterval(1800),
+            organizerName: nil,
+            attendeeNames: [],
+            attendeeEmails: [],
+            conferencingURL: nil,
+            calendarName: "Work",
+            calendarColor: nil,
+            isRecurring: true
+        )
+
+        XCTAssertTrue(occ1.isHidden(in: [occ1.occurrenceKey]))
+        XCTAssertFalse(occ2.isHidden(in: [occ1.occurrenceKey]))
+        XCTAssertTrue(occ1.isHidden(in: ["series-1"]))
+        XCTAssertTrue(occ2.isHidden(in: ["series-1"]))
+    }
+
+    func testApplyCalendarEventHiddenAddsRemovesDeduplicatesAndPrunesStaleOccurrences() throws {
+        let suite = AppDefaults.suite
+        let key = "meetingTimelineHiddenEventIDs"
+        let prior = suite.object(forKey: key)
+        defer {
+            if let prior {
+                suite.set(prior, forKey: key)
+            } else {
+                suite.removeObject(forKey: key)
+            }
+        }
+        suite.removeObject(forKey: key)
+
+        let settings = SettingsManager(
+            launchAtLoginAccess: .init(read: { false }, write: { _ in }),
+            keychainAccess: .init(
+                readAuthSession: { nil },
+                saveAuthSession: { _ in true },
+                readValue: { _ in nil },
+                saveValue: { _, _ in true },
+                deleteValue: { _ in true }
+            )
+        )
+        let now = Date(timeIntervalSince1970: 1_797_246_000)
+        let nowEpoch = Int(now.timeIntervalSince1970)
+        let staleOcc = "stale-series#\(nowEpoch - 35 * 86_400)"
+        let recentOcc = "recent-series#\(nowEpoch - 5 * 86_400)"
+        let targetOcc = "today-series#\(nowEpoch + 3600)"
+        settings.meetingTimelineHiddenEventIDs = ["legacy-id", staleOcc, recentOcc, recentOcc]
+
+        XCTAssertThrowsError(
+            try WebUIBridge.applyCalendarEventHidden(eventID: "   ", hidden: true, to: settings, now: now)
+        ) { error in
+            XCTAssertEqual(
+                (error as? WebUIBridge.BridgeError)?.errorDescription,
+                "meetings.setEventHidden needs an eventId"
+            )
+        }
+
+        try WebUIBridge.applyCalendarEventHidden(
+            eventID: "  \(targetOcc)  ",
+            hidden: true,
+            to: settings,
+            now: now
+        )
+        XCTAssertEqual(settings.meetingTimelineHiddenEventIDs, ["legacy-id", recentOcc, targetOcc].sorted())
+
+        try WebUIBridge.applyCalendarEventHidden(
+            eventID: targetOcc,
+            hidden: false,
+            to: settings,
+            now: now
+        )
+        XCTAssertEqual(settings.meetingTimelineHiddenEventIDs, ["legacy-id", recentOcc].sorted())
+    }
+
+    func testApplyCalendarEventHiddenRejectsActiveRecordingOrProcessingEvent() throws {
+        let suite = AppDefaults.suite
+        let key = "meetingTimelineHiddenEventIDs"
+        let prior = suite.object(forKey: key)
+        defer {
+            if let prior {
+                suite.set(prior, forKey: key)
+            } else {
+                suite.removeObject(forKey: key)
+            }
+        }
+        suite.removeObject(forKey: key)
+
+        let settings = SettingsManager(
+            launchAtLoginAccess: .init(read: { false }, write: { _ in }),
+            keychainAccess: .init(
+                readAuthSession: { nil },
+                saveAuthSession: { _ in true },
+                readValue: { _ in nil },
+                saveValue: { _, _ in true },
+                deleteValue: { _ in true }
+            )
+        )
+        let now = Date(timeIntervalSince1970: 1_797_246_000)
+        let activeOcc = "series-1#1797246000"
+        let laterOcc = "series-1#1797332400"
+
+        XCTAssertThrowsError(
+            try WebUIBridge.applyCalendarEventHidden(
+                eventID: activeOcc,
+                hidden: true,
+                to: settings,
+                now: now,
+                activeEventID: activeOcc
+            )
+        )
+        XCTAssertThrowsError(
+            try WebUIBridge.applyCalendarEventHidden(
+                eventID: "series-1",
+                hidden: true,
+                to: settings,
+                now: now,
+                activeEventID: activeOcc
+            )
+        )
+        XCTAssertTrue(settings.meetingTimelineHiddenEventIDs.isEmpty)
+
+        // Different occurrence or explicit unhide succeeds even while activeOcc is recording/saving.
+        try WebUIBridge.applyCalendarEventHidden(
+            eventID: laterOcc,
+            hidden: true,
+            to: settings,
+            now: now,
+            activeEventID: activeOcc
+        )
+        XCTAssertEqual(settings.meetingTimelineHiddenEventIDs, [laterOcc])
+
+        try WebUIBridge.applyCalendarEventHidden(
+            eventID: laterOcc,
+            hidden: false,
+            to: settings,
+            now: now,
+            activeEventID: activeOcc
+        )
+        XCTAssertTrue(settings.meetingTimelineHiddenEventIDs.isEmpty)
+    }
+
+    func testActiveLiveCalendarEventIDPreservesOccurrenceWhileStartupIsSuspendedAndClearsOnAbort() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("webp-cal-startup-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            do {
+                try FileManager.default.removeItem(at: root)
+            } catch {}
+        }
+
+        let dataStore = DataStore(storeURLOverride: root.appendingPathComponent("Resonant.store"))
+        await dataStore.setup()
+        let appState = AppState(
+            audioInputDeviceManager: AudioInputDeviceManager(
+                deviceProvider: { [] }, lidStateProvider: { false }, observeHardware: false
+            ),
+            dataStore: dataStore,
+            activityStreamWriter: ActivityStreamWriter(fileManager: .default, supportRoot: root),
+            archiveWriter: ArchiveWriter(appSupportRoot: root),
+            recoveryStore: RecoveryStore(rootURL: root)
+        )
+        appState.authManager.onActiveSessionChanged = nil
+        let manager = try XCTUnwrap(appState.meetingRecorderManager)
+        appState.wireMeetingRecorderForTesting()
+
+        let gate = StartupGate()
+        manager.debugOnStartSessionEntered = {
+            await gate.markEnteredAndWaitForRelease()
+        }
+        defer { manager.debugOnStartSessionEntered = nil }
+
+        let startAt = Date(timeIntervalSince1970: 1_797_246_000)
+        let captureContext = MeetingCaptureContext(
+            calendarEventID: "cal-startup-1",
+            scheduledStartAt: startAt,
+            scheduledEndAt: startAt.addingTimeInterval(1800),
+            organizerName: nil,
+            attendeeNames: [],
+            attendeeEmails: [],
+            conferencingURL: "https://meet.google.com/abc-defg-hij",
+            calendarName: "Work",
+            title: "Startup Guard Meeting",
+            recordingOrigin: .manual
+        )
+        let expectedOccurrence = "cal-startup-1#\(Int(startAt.timeIntervalSince1970))"
+
+        let startTask = Task { @MainActor in
+            await appState.startMeetingRecording(
+                suggestedTitle: "Startup Guard Meeting",
+                captureContext: captureContext,
+                recordingOriginOverride: .manual,
+                startOrigin: .app,
+                allowAutoContinuation: false
+            )
+        }
+
+        await gate.waitUntilEntered()
+
+        XCTAssertEqual(appState.meetingCompanionState.phase, .starting)
+        XCTAssertNil(manager.activeSession)
+        XCTAssertEqual(appState.activeStartingCalendarOccurrenceKey, expectedOccurrence)
+        XCTAssertEqual(WebUIBridge.activeLiveCalendarEventID(for: appState), expectedOccurrence)
+
+        let priorSavedMeetingID = UUID()
+        XCTAssertNil(WebUIBridge.activeLiveMeetingID(for: appState))
+        XCTAssertNil(
+            WebUIBridge.activeLiveMeetingID(
+                activeSessionID: manager.activeSession?.id,
+                processingMeetingID: appState.activeProcessingMeetingID,
+                lastSavedMeetingID: priorSavedMeetingID,
+                companionPhase: appState.meetingCompanionState.phase
+            )
+        )
+
+        let settings = SettingsManager(
+            launchAtLoginAccess: .init(read: { false }, write: { _ in }),
+            keychainAccess: .init(
+                readAuthSession: { nil },
+                saveAuthSession: { _ in true },
+                readValue: { _ in nil },
+                saveValue: { _, _ in true },
+                deleteValue: { _ in true }
+            )
+        )
+        XCTAssertThrowsError(
+            try WebUIBridge.applyCalendarEventHidden(
+                eventID: expectedOccurrence,
+                hidden: true,
+                to: settings,
+                now: startAt,
+                activeEventID: WebUIBridge.activeLiveCalendarEventID(for: appState)
+            )
+        )
+
+        startTask.cancel()
+        await gate.release()
+        await startTask.value
+
+        XCTAssertNil(appState.activeStartingCalendarOccurrenceKey)
+        XCTAssertNil(WebUIBridge.activeLiveCalendarEventID(for: appState))
+    }
+
+    func testActiveLiveMeetingIDRestrictsLastSavedFallbackToSavedPhase() {
+        let activeSessionID = UUID()
+        let processingID = UUID()
+        let lastSavedID = UUID()
+
+        XCTAssertNil(
+            WebUIBridge.activeLiveMeetingID(
+                activeSessionID: nil,
+                processingMeetingID: processingID,
+                lastSavedMeetingID: lastSavedID,
+                companionPhase: .starting
+            )
+        )
+        XCTAssertEqual(
+            WebUIBridge.activeLiveMeetingID(
+                activeSessionID: activeSessionID,
+                processingMeetingID: nil,
+                lastSavedMeetingID: lastSavedID,
+                companionPhase: .starting
+            ),
+            activeSessionID
+        )
+        XCTAssertEqual(
+            WebUIBridge.activeLiveMeetingID(
+                activeSessionID: activeSessionID,
+                processingMeetingID: nil,
+                lastSavedMeetingID: lastSavedID,
+                companionPhase: .recording
+            ),
+            activeSessionID
+        )
+        XCTAssertEqual(
+            WebUIBridge.activeLiveMeetingID(
+                activeSessionID: nil,
+                processingMeetingID: processingID,
+                lastSavedMeetingID: lastSavedID,
+                companionPhase: .processing
+            ),
+            processingID
+        )
+        XCTAssertNil(
+            WebUIBridge.activeLiveMeetingID(
+                activeSessionID: nil,
+                processingMeetingID: nil,
+                lastSavedMeetingID: lastSavedID,
+                companionPhase: .processing
+            )
+        )
+        XCTAssertEqual(
+            WebUIBridge.activeLiveMeetingID(
+                activeSessionID: nil,
+                processingMeetingID: nil,
+                lastSavedMeetingID: lastSavedID,
+                companionPhase: .saved
+            ),
+            lastSavedID
+        )
+        for phase in [MeetingCompanionState.Phase.detecting, .error, .hidden] {
+            XCTAssertNil(
+                WebUIBridge.activeLiveMeetingID(
+                    activeSessionID: nil,
+                    processingMeetingID: processingID,
+                    lastSavedMeetingID: lastSavedID,
+                    companionPhase: phase
+                )
+            )
+        }
+    }
+
+    func testMeetingsSetEventHiddenSurfaceAllowanceAndFeatureUsage() {
+        XCTAssertTrue(WebSurfaceLifecycleStateMachine.Surface.main.allows(.meetingsSetEventHidden))
+        XCTAssertTrue(WebSurfaceLifecycleStateMachine.Surface.companion.allows(.meetingsSetEventHidden))
+        XCTAssertFalse(WebSurfaceLifecycleStateMachine.Surface.auth.allows(.meetingsSetEventHidden))
+        XCTAssertFalse(WebSurfaceLifecycleStateMachine.Surface.onboarding.allows(.meetingsSetEventHidden))
+
+        let descriptor = WebUIBridge.featureUsageDescriptor(for: .meetingsSetEventHidden)
+        XCTAssertEqual(descriptor?.feature, "meetings")
+        XCTAssertEqual(descriptor?.action, "hide_calendar_event")
+    }
+}
+
+private actor StartupGate {
+    private var entered = false
+    private var released = false
+    private var enterWaiter: CheckedContinuation<Void, Never>?
+    private var releaseWaiter: CheckedContinuation<Void, Never>?
+
+    func markEnteredAndWaitForRelease() async {
+        entered = true
+        enterWaiter?.resume()
+        enterWaiter = nil
+        if released { return }
+        await withCheckedContinuation { cont in
+            releaseWaiter = cont
+        }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { cont in
+            enterWaiter = cont
+        }
+    }
+
+    func release() {
+        released = true
+        releaseWaiter?.resume()
+        releaseWaiter = nil
     }
 }
 

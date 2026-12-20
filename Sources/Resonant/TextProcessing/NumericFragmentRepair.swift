@@ -6,7 +6,7 @@ import Foundation
 enum NumericFragmentRepair {
 
     static func repair(_ input: String) -> String {
-        guard !input.isEmpty else {
+        guard !input.isEmpty, input.utf8.contains(where: { $0 >= 48 && $0 <= 57 }) else {
             return input
         }
 

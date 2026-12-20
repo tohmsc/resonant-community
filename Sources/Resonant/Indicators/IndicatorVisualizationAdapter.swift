@@ -23,7 +23,11 @@ enum IndicatorModelTransferResolver {
             downloadPhase: appState.modelRegistry.downloadPhase,
             activePreparationSource: appState.modelRegistry.activePreparationSource,
             meetingDownloadKind: appState.meetingBackendDownloader.activeKind,
-            meetingDownloadProgress: appState.meetingBackendDownloader.progress
+            meetingDownloadProgress: appState.meetingBackendDownloader.progress,
+            stagedDownloadModelName: appState.modelRegistry.stagedDownloadModel?.displayName,
+            stagedDownloadProgress: appState.modelRegistry.stagedDownloadProgress,
+            stagedDownloadPhase: appState.modelRegistry.stagedDownloadPhase,
+            stagedDownloadIsLoading: appState.modelRegistry.stagedDownloadIsLoading
         )
     }
 
@@ -36,7 +40,11 @@ enum IndicatorModelTransferResolver {
         downloadPhase: ModelDownloadProgress.Phase,
         activePreparationSource: ModelPreparationSource?,
         meetingDownloadKind: MeetingBackendKind?,
-        meetingDownloadProgress: Double
+        meetingDownloadProgress: Double,
+        stagedDownloadModelName: String? = nil,
+        stagedDownloadProgress: Double = 0,
+        stagedDownloadPhase: ModelDownloadProgress.Phase = .preparing,
+        stagedDownloadIsLoading: Bool = false
     ) -> IndicatorModelTransferState? {
         if onboardingCompleted {
             let cleanName = DictationModelDownloadGuidance.cleanModelName(activeModelDisplayName) ?? "Speech model"
@@ -78,6 +86,27 @@ enum IndicatorModelTransferResolver {
                         isLoading: false
                     )
                 }
+            }
+            if let stagedDownloadModelName {
+                let stagedCleanName = DictationModelDownloadGuidance.cleanModelName(stagedDownloadModelName)
+                    ?? stagedDownloadModelName
+                if stagedDownloadIsLoading {
+                    return IndicatorModelTransferState(
+                        modelName: stagedCleanName,
+                        statusText: "Loading \(stagedCleanName)…",
+                        detailText: nil,
+                        progress: nil,
+                        isLoading: true
+                    )
+                }
+                let resolvedProgress = min(max(stagedDownloadProgress, 0), 1)
+                return IndicatorModelTransferState(
+                    modelName: stagedCleanName,
+                    statusText: "Downloading \(stagedCleanName)…",
+                    detailText: stagedDownloadPhase == .preparing ? "Connecting…" : nil,
+                    progress: resolvedProgress,
+                    isLoading: false
+                )
             }
         }
 
@@ -185,6 +214,7 @@ protocol IndicatorVisualizationAdapter: AnyObject {
     func render(snapshot: IndicatorVisualizationSnapshot, isActiveForSelection: Bool)
     func indicatorAnchor() -> (rect: CGRect, edge: FloatingTooltipEdge)?
     func repositionForDisplayChange()
+    func handleActivationPolicyChange()
     func presentModelReady(
         title: String,
         detail: String?,
@@ -195,6 +225,8 @@ protocol IndicatorVisualizationAdapter: AnyObject {
 }
 
 extension IndicatorVisualizationAdapter {
+    func handleActivationPolicyChange() {}
+
     func presentModelReady(
         title: String,
         detail: String?,

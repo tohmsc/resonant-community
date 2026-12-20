@@ -5,6 +5,85 @@ import Foundation
 /// its controls, for the main window and the floating companion.
 extension WebUIBridge {
 
+    nonisolated static func parseFallbackCalendarOccurrence(_ rawEventId: String) -> (baseID: String, startDate: Date)? {
+        let trimmed = rawEventId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.contains("#") {
+            let parts = trimmed.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2 else { return nil }
+            let baseID = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !baseID.isEmpty else { return nil }
+            let tsString = String(parts[1])
+            guard let ts = Int64(tsString), ts >= 0, ts <= 4_102_444_800 else { return nil }
+            return (baseID: baseID, startDate: Date(timeIntervalSince1970: TimeInterval(ts)))
+        }
+        return (baseID: trimmed, startDate: .distantPast)
+    }
+
+    @MainActor
+    static func fallbackCalendarMeeting(forOccurrenceKey eventId: String) -> MeetingContextDetector.DetectedMeeting? {
+        guard let parsed = parseFallbackCalendarOccurrence(eventId) else {
+            return nil
+        }
+        let endDate = (parsed.startDate == .distantPast ? Date() : parsed.startDate).addingTimeInterval(3_600)
+        let fallbackHint = MeetingCalendarHint(
+            id: parsed.baseID,
+            title: "Scheduled meeting",
+            startDate: parsed.startDate,
+            endDate: endDate,
+            organizerName: nil,
+            attendeeNames: [],
+            attendeeEmails: [],
+            conferencingURL: nil,
+            calendarName: nil,
+            searchableText: ""
+        )
+        return MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(
+                bundleID: MeetingContextDetector.calendarOnlyBundleID,
+                name: "Scheduled meeting"
+            ),
+            windowTitle: fallbackHint.title,
+            browserURL: nil,
+            calendarHint: fallbackHint,
+            autoStartEligible: false
+        )
+    }
+
+    @MainActor
+    static func calendarMeeting(from event: MeetingCalendarEvent) -> MeetingContextDetector.DetectedMeeting {
+        MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(
+                bundleID: MeetingContextDetector.calendarOnlyBundleID,
+                name: "Scheduled meeting"
+            ),
+            windowTitle: event.title,
+            browserURL: event.conferencingURL,
+            calendarHint: event.hint,
+            autoStartEligible: false
+        )
+    }
+
+    @MainActor
+    static func dismissCalendarOccurrence(
+        _ eventId: String,
+        loadEvents: @MainActor () async -> [MeetingCalendarEvent],
+        applyDismissal: @MainActor (MeetingContextDetector.DetectedMeeting, String, Bool) -> Void
+    ) async {
+        // Record occurrence-based dismissal and cancel matching auto-start synchronously
+        // before suspending on EventKit lookup, then enrich with URL/endDate afterward.
+        let dismissedSynchronously: Bool
+        if let immediate = fallbackCalendarMeeting(forOccurrenceKey: eventId) {
+            applyDismissal(immediate, eventId, true)
+            dismissedSynchronously = true
+        } else {
+            dismissedSynchronously = false
+        }
+        if let event = await loadEvents().first(where: { $0.occurrenceKey == eventId }) {
+            applyDismissal(calendarMeeting(from: event), eventId, !dismissedSynchronously)
+        }
+    }
+
     // MARK: Payloads
 
     struct MeetingEvent: Encodable, Equatable {
@@ -117,6 +196,11 @@ extension WebUIBridge {
         let meetingId: String
     }
 
+    private struct SetEventHiddenParams: Decodable {
+        let eventId: String
+        let hidden: Bool
+    }
+
     private struct SelectMicParams: Decodable {
         var uid: String?
     }
@@ -223,11 +307,40 @@ extension WebUIBridge {
             }
             return await meetingsToday(appState: appState)
         case .meetingsDismiss:
-            if let dismissDetected = appState.meetingScratchpadWindowController.pendingDismissDetected {
+            let p = try BridgeParams.decode(EventParams.self, from: params)
+            let trimmedEventId = p.eventId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let eventId = trimmedEventId, !eventId.isEmpty {
+                await Self.dismissCalendarOccurrence(
+                    eventId,
+                    loadEvents: { await self.todaysEvents(appState: appState) },
+                    applyDismissal: { meeting, key, recordAnalytics in
+                        appState.dismissCalendarMeetingPrompt(
+                            meeting,
+                            occurrenceKey: key,
+                            recordAnalytics: recordAnalytics
+                        )
+                    }
+                )
+            } else if let dismissDetected = appState.meetingScratchpadWindowController.pendingDismissDetected {
                 dismissDetected()
             } else {
                 appState.dismissMeetingErrorOrPrompt()
             }
+            return await meetingsToday(appState: appState)
+        case .meetingsSetEventHidden:
+            let p = try BridgeParams.decode(
+                SetEventHiddenParams.self,
+                from: params,
+                errorDescription: "meetings.setEventHidden needs eventId and hidden"
+            )
+            try Self.applyCalendarEventHidden(
+                eventID: p.eventId,
+                hidden: p.hidden,
+                to: appState.settingsManager,
+                activeEventID: Self.activeLiveCalendarEventID(for: appState)
+            )
+            appState.syncMeetingCalendarPromptSchedule()
+            push("meeting.changed", payload: nil)
             return await meetingsToday(appState: appState)
         case .meetingsStop:
             await appState.stopMeetingRecording()
@@ -314,7 +427,15 @@ extension WebUIBridge {
                       startTimes: [appState.meetingCompanionState.startedAt, manager.recordingStartedAt]
                   )
             else { return OK(ok: false) }
+            if let activeSession = manager.activeSession {
+                let outcome = await appState.persistActiveSessionLiveNotes(text, for: activeSession)
+                guard outcome != .blocked else { return OK(ok: false) }
+                guard manager.isRecording, manager.activeSession?.id == activeSession.id else {
+                    return OK(ok: false)
+                }
+            }
             manager.notepad.liveNotes = text
+            push("meeting.changed", payload: nil)
             return OK(ok: true)
         case .meetingsFileSaved:
             let p = try BridgeParams.decode(FileSavedParams.self, from: params)
@@ -561,6 +682,91 @@ extension WebUIBridge {
         return nil
     }
 
+    static func activeLiveCalendarEventID(for appState: AppState) -> String? {
+        if let key = appState.meetingRecorderManager?.activeSession?.captureContext?.calendarOccurrenceKey {
+            return key
+        }
+        switch appState.meetingCompanionState.phase {
+        case .starting:
+            return appState.activeStartingCalendarOccurrenceKey
+        case .processing:
+            return appState.activeProcessingCalendarOccurrenceKey
+        default:
+            return nil
+        }
+    }
+
+    static func activeLiveMeetingID(
+        activeSessionID: UUID?,
+        processingMeetingID: UUID?,
+        lastSavedMeetingID: UUID?,
+        companionPhase: MeetingCompanionState.Phase
+    ) -> UUID? {
+        if let activeSessionID {
+            return activeSessionID
+        }
+        switch companionPhase {
+        case .processing:
+            return processingMeetingID
+        case .saved:
+            return lastSavedMeetingID
+        default:
+            return nil
+        }
+    }
+
+    static func activeLiveMeetingID(for appState: AppState) -> UUID? {
+        activeLiveMeetingID(
+            activeSessionID: appState.meetingRecorderManager?.activeSession?.id,
+            processingMeetingID: appState.activeProcessingMeetingID,
+            lastSavedMeetingID: appState.lastSavedMeetingID,
+            companionPhase: appState.meetingCompanionState.phase
+        )
+    }
+
+    static func isMatchingCalendarEvent(_ eventID: String, activeEventID: String?) -> Bool {
+        guard let activeEventID, !activeEventID.isEmpty else { return false }
+        return eventID == activeEventID
+            || activeEventID.hasPrefix("\(eventID)#")
+            || eventID.hasPrefix("\(activeEventID)#")
+    }
+
+    static func applyCalendarEventHidden(
+        eventID: String,
+        hidden: Bool,
+        to settings: SettingsManager,
+        now: Date = Date(),
+        activeEventID: String? = nil
+    ) throws {
+        let trimmed = eventID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw BridgeError(errorDescription: "meetings.setEventHidden needs an eventId")
+        }
+        if hidden, isMatchingCalendarEvent(trimmed, activeEventID: activeEventID) {
+            throw BridgeError(
+                errorDescription: "Cannot remove an actively recording or saving calendar meeting from Today"
+            )
+        }
+        let cutoff = Int(now.timeIntervalSince1970) - 30 * 86_400
+        var next = Set(
+            settings.meetingTimelineHiddenEventIDs.filter { entry in
+                if entry == trimmed { return true }
+                guard let hashIndex = entry.lastIndex(of: "#"),
+                      let epoch = Int(entry[entry.index(after: hashIndex)...])
+                else {
+                    return true
+                }
+                return epoch >= cutoff
+            }
+        )
+        if hidden {
+            next.insert(trimmed)
+        } else {
+            next.remove(trimmed)
+        }
+        settings.meetingTimelineHiddenEventIDs = Array(next).sorted()
+    }
+
     private func todaysEvents(appState: AppState, now: Date = Date()) async -> [MeetingCalendarEvent] {
         let source = appState.calendarHintSource
         guard source.authorizationStatus == .authorized else { return [] }
@@ -569,24 +775,40 @@ extension WebUIBridge {
         let end = calendar.date(byAdding: .day, value: 1, to: start) ?? now.addingTimeInterval(86_400)
         let hidden = Set(appState.settingsManager.meetingTimelineHiddenEventIDs)
         return await source.calendarEvents(from: start, to: end)
-            .filter { !hidden.contains($0.id) && $0.endDate > $0.startDate }
+            .filter { !$0.isHidden(in: hidden) && $0.endDate > $0.startDate }
             .sorted { $0.startDate < $1.startDate }
     }
 
     private func meetingsToday(appState: AppState) async -> MeetingsToday {
         let access = appState.calendarHintSource.authorizationStatus == .authorized
-        let events = await todaysEvents(appState: appState)
-        let candidates = await appState.recentMeetingContinuationCandidates()
+        let initialRecorder = appState.meetingRecorderManager
+        let initiallyLive = Self.liveMeeting(
+            from: appState.meetingCompanionState,
+            recorderIsRecording: initialRecorder?.isRecording ?? false,
+            recorderStartedAt: initialRecorder?.recordingStartedAt
+        ) != nil
+        async let eventsTask = todaysEvents(appState: appState)
+        async let candidatesTask = appState.recentMeetingContinuationCandidates()
+        async let capabilitiesTask: AICapabilities? = initiallyLive
+            ? await AIEngineService.probeCapabilities(settings: appState.settingsManager, allowCache: true)
+            : nil
+        let events = await eventsTask
+        let candidates = await candidatesTask
         let recorder = appState.meetingRecorderManager
         var live = Self.liveMeeting(
             from: appState.meetingCompanionState,
-            recorderIsRecording: recorder?.isRecording ?? false,
+            recorderIsRecording: (recorder?.isRecording == true) && !appState.isCancellingMeetingStart,
             recorderStartedAt: recorder?.recordingStartedAt
         )
         if live != nil {
             let companion = appState.meetingCompanionState
             let manager = appState.meetingRecorderManager
-            let capabilities = await AIEngineService.probeCapabilities(settings: appState.settingsManager, allowCache: true)
+            let capabilities: AICapabilities
+            if let preloaded = await capabilitiesTask {
+                capabilities = preloaded
+            } else {
+                capabilities = await AIEngineService.probeCapabilities(settings: appState.settingsManager, allowCache: true)
+            }
             let resolvedAI = AIEngineResolver.resolve(
                 mode: appState.settingsManager.aiProcessingModeEnum,
                 task: .meetingNotes,
@@ -594,9 +816,7 @@ extension WebUIBridge {
             )
             live?.aiEngineId = resolvedAI.engineId
             live?.aiEngineLabel = resolvedAI.label
-            live?.meetingId = (manager?.activeSession?.id
-                ?? appState.activeProcessingMeetingID
-                ?? appState.lastSavedMeetingID)?.uuidString
+            live?.meetingId = Self.activeLiveMeetingID(for: appState)?.uuidString
             live?.status = companion.statusDetail
             live?.audioHealth = companion.audioHealthMessage
             live?.error = companion.errorMessage
@@ -618,9 +838,8 @@ extension WebUIBridge {
                 live?.activeSeconds = active.rounded()
                 live?.clockStartedAt = Self.iso.string(from: now.addingTimeInterval(-active))
             }
-            if let context = manager?.activeSession?.captureContext,
-               let eventID = context.calendarEventID, let start = context.scheduledStartAt {
-                live?.eventId = "\(eventID)#\(Int(start.timeIntervalSince1970))"
+            if let resolvedEventID = Self.activeLiveCalendarEventID(for: appState) {
+                live?.eventId = resolvedEventID
             }
             let actions = appState.meetingScratchpadWindowController.webActions
             live?.canStartRoomMode = companion.phase == .detecting && actions?.startRoomMode != nil
@@ -661,7 +880,7 @@ extension WebUIBridge {
                 let folderByID = Dictionary(folders.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 let detectedSelf = await appState.calendarHintSource.currentUserEmails()
                 let selfEmails = orgStore.effectiveSelfEmails(userEmail: appState.settingsManager.userEmail, detectedEmails: detectedSelf)
-                let feedMeetings = Self.items(from: appState.feedManager.items).filter { $0.kind == "meeting" }
+                let feedMeetings = Self.items(from: appState.feedManager.items.filter { $0.kind == .meeting })
                 let own = orgStore.effectiveOwnDomains(selfEmails: selfEmails, meetings: feedMeetings.map(\.people))
                 let companyByEmail = Self.resolvedCompanyByEmail(in: feedMeetings, selfEmails: selfEmails, ownDomains: own, orgStore: orgStore)
                 let people = MeetingPerson.pair(names: entry.attendeeNames, emails: entry.attendeeEmails)
@@ -676,7 +895,7 @@ extension WebUIBridge {
                 live?.savedMeetingId = entry.id.uuidString
                 live?.savedFilingDismissed = orgReady && orgStore.state.dismissedFilingSuggestions.contains(entry.id.uuidString)
                 live?.savedFolders = folders.map { f in
-                    FolderSummary(id: f.id, name: f.name, count: 0, builtIn: f.isBuiltIn, origin: f.origin)
+                    FolderSummary(id: f.id, name: f.name, count: 0, builtIn: f.isBuiltIn, origin: f.origin, emoji: f.emoji)
                 }
                 if let fid = entry.folderID, let folder = folderByID[fid] {
                     live?.savedFolderId = folder.id
@@ -684,10 +903,16 @@ extension WebUIBridge {
                     live?.savedFiledReason = orgReady ? orgStore.state.filedByRuleMeetings[entry.id.uuidString] : nil
                 } else if orgReady && foldersReady {
                     let peopleByItem = Dictionary(feedMeetings.map { ($0.id, $0.people) }, uniquingKeysWith: { first, _ in first })
+                    var itemIDsByFolderID: [String: [String]] = [:]
+                    for meeting in feedMeetings {
+                        for folderID in meeting.folderIds {
+                            itemIDsByFolderID[folderID, default: []].append(meeting.id)
+                        }
+                    }
                     let members = folders.enumerated().map { offset, folder in
                         OrganizationSuggester.FolderMembers(
                             id: folder.id, name: folder.name, order: offset,
-                            itemIDs: feedMeetings.filter { $0.folderIds.contains(folder.id) }.map(\.id),
+                            itemIDs: itemIDsByFolderID[folder.id] ?? [],
                             origin: folder.origin
                         )
                     }

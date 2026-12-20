@@ -9,6 +9,11 @@ if firstArgument == AmbientClipboardWorker.argument {
         AmbientClipboardWorker.run(arguments: Array(CommandLine.arguments.dropFirst(2)))
     }
     exit(status)
+} else if firstArgument == AmbientClipboardWorker.daemonArgument {
+    let status = MainActor.assumeIsolated {
+        AmbientClipboardWorker.runDaemon(arguments: Array(CommandLine.arguments.dropFirst(2)))
+    }
+    exit(status)
 // When launched with --mcp, run as a headless MCP stdio server instead of the GUI.
 } else if firstArgument == "--mcp" {
     Task { @MainActor in

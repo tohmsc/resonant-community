@@ -11,6 +11,8 @@ final class NotchVisualizationAdapter: IndicatorVisualizationAdapter {
     private let coordinator: NotchCoordinator
     private let appState: AppState
     let windowManager: NotchWindowManager
+    private var isRouterSetUp = false
+    private var isWindowManagerSetUp = false
 
     var isVisible: Bool {
         windowManager.isPanelVisibleForTesting
@@ -23,14 +25,37 @@ final class NotchVisualizationAdapter: IndicatorVisualizationAdapter {
     }
 
     func setup() {
-        windowManager.setup()
+        isRouterSetUp = true
     }
 
     func teardown() {
-        windowManager.teardown()
+        isRouterSetUp = false
+        if isWindowManagerSetUp {
+            windowManager.teardown()
+            isWindowManagerSetUp = false
+        }
     }
 
     func render(snapshot: IndicatorVisualizationSnapshot, isActiveForSelection: Bool) {
+        let suppressed = NotchWindowManager.shouldSuppressNotchOverlay(
+            notchHidden: snapshot.isNotchHiddenSetting,
+            dictationIndicatorStyle: snapshot.activeDictationStyle,
+            meetingIndicatorStyle: snapshot.activeMeetingStyle,
+            isMeetingRecording: snapshot.isMeetingRecording,
+            isHotMicActive: snapshot.isHotMicActive,
+            isOverlayReadyForPresentation: snapshot.isOverlayReadyForPresentation
+        )
+        if suppressed {
+            if isWindowManagerSetUp {
+                windowManager.teardown()
+                isWindowManagerSetUp = false
+            }
+            return
+        }
+        if isRouterSetUp && !isWindowManagerSetUp {
+            windowManager.setup()
+            isWindowManagerSetUp = true
+        }
         windowManager.syncNotchOverlayVisibility()
     }
 
@@ -40,6 +65,10 @@ final class NotchVisualizationAdapter: IndicatorVisualizationAdapter {
 
     func repositionForDisplayChange() {
         windowManager.repositionToTargetScreen()
+    }
+
+    func handleActivationPolicyChange() {
+        windowManager.handleActivationPolicyChange()
     }
 
     func presentModelReady(
@@ -119,8 +148,20 @@ final class BottomPillVisualizationAdapter: IndicatorVisualizationAdapter {
 
     func render(snapshot: IndicatorVisualizationSnapshot, isActiveForSelection: Bool) {
         guard isActiveForSelection else {
-            capsuleController?.render(snapshot: snapshot, isActiveForSelection: false)
-            circleController?.render(snapshot: snapshot, isActiveForSelection: false)
+            if let capsuleController {
+                capsuleController.render(snapshot: snapshot, isActiveForSelection: false)
+                if !capsuleController.isPanelVisibleForTesting {
+                    capsuleController.teardown()
+                    self.capsuleController = nil
+                }
+            }
+            if let circleController {
+                circleController.render(snapshot: snapshot, isActiveForSelection: false)
+                if !circleController.isVisible {
+                    circleController.teardown()
+                    self.circleController = nil
+                }
+            }
             return
         }
         if usesCircle {
@@ -148,6 +189,14 @@ final class BottomPillVisualizationAdapter: IndicatorVisualizationAdapter {
             circleController?.repositionForDisplayChange()
         } else {
             capsuleController?.repositionForDisplayChange()
+        }
+    }
+
+    func handleActivationPolicyChange() {
+        if usesCircle {
+            circleController?.handleActivationPolicyChange()
+        } else {
+            capsuleController?.handleActivationPolicyChange()
         }
     }
 
@@ -237,11 +286,18 @@ class FloatingMicroVisualizationAdapter: IndicatorVisualizationAdapter {
     }
 
     func render(snapshot: IndicatorVisualizationSnapshot, isActiveForSelection: Bool) {
-        if !isActiveForSelection && controller == nil {
+        if !isActiveForSelection {
+            if let controller {
+                controller.render(snapshot: snapshot, isActiveForSelection: false)
+                if !controller.isVisible {
+                    controller.teardown()
+                    self.controller = nil
+                }
+            }
             return
         }
         let activeController = ensureController()
-        activeController.render(snapshot: snapshot, isActiveForSelection: isActiveForSelection)
+        activeController.render(snapshot: snapshot, isActiveForSelection: true)
     }
 
     func indicatorAnchor() -> (rect: CGRect, edge: FloatingTooltipEdge)? {
@@ -250,6 +306,10 @@ class FloatingMicroVisualizationAdapter: IndicatorVisualizationAdapter {
 
     func repositionForDisplayChange() {
         controller?.repositionForDisplayChange()
+    }
+
+    func handleActivationPolicyChange() {
+        controller?.handleActivationPolicyChange()
     }
 
     private func ensureController() -> MicroDictationIndicatorController {
@@ -273,6 +333,11 @@ class FloatingMicroVisualizationAdapter: IndicatorVisualizationAdapter {
 final class GlassOrbVisualizationAdapter: FloatingMicroVisualizationAdapter {
     init(coordinator: NotchCoordinator, appState: AppState) {
         super.init(style: .glassOrb, coordinator: coordinator, appState: appState)
+    }
+
+    override func setup() {
+        super.setup()
+        GlassOrbMetalPipeline.prewarmIfNeeded()
     }
 }
 

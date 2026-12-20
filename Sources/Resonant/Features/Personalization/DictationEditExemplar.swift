@@ -85,7 +85,7 @@ enum DictationEditExemplarSanitizer {
     private static let contentRules = [
         ReplacementRule(
             regex: expression(
-                #"(?i)(?:`{3,}|~{3,}|\"{3,}|'{3,}|<<\s*/?\s*SYS\s*>>|\[\s*/?\s*INST\s*\]|<\|[^|\r\n]{1,80}\|>|<\s*/?\s*(?:system|developer|assistant|user|instruction|prompt)\b[^>]*>|\b(?:BEGIN|END)\s+(?:SYSTEM|DEVELOPER|ASSISTANT|USER|INSTRUCTION|PROMPT)\b)"#
+                #"(?i)(?:`{3,}(?:[a-z0-9_-]{1,24})?|~{3,}(?:[a-z0-9_-]{1,24})?|\"{3,}|'{3,}|<<\s*/?\s*SYS\s*>>|\[\s*/?\s*INST\s*\]|<\|[^|\r\n]{1,80}\|>|<\s*/?\s*(?:system|developer|assistant|user|instruction|prompt)\b[^>]*>|\b(?:BEGIN|END)\s+(?:SYSTEM|DEVELOPER|ASSISTANT|USER|INSTRUCTION|PROMPT)\b)"#
             ),
             replacement: "[redacted-prompt]"
         ),
@@ -95,7 +95,7 @@ enum DictationEditExemplarSanitizer {
         ),
         ReplacementRule(
             regex: expression(
-                #"(?i)(?:\b(?:[a-z][a-z0-9+.-]{1,31}://|www\.)[^\s<>\"']+|\b(?:[a-z0-9](?:[a-z0-9-]{0,62})\.)+[a-z]{2,63}\b(?:/[^\s<>\"']*)?)"#
+                #"(?i)(?:\b(?:[a-z][a-z0-9+.-]{1,31}://|www\.)[^\s<>\"']+(?:'+[^\s<>\"']+)*|(?<![\p{L}\p{N}_])(?:[\p{L}\p{N}][\p{L}\p{N}-]{0,62}\.)+(?:xn--[a-z0-9]{2,59}|\p{L}{2,63})(?![\p{L}\p{N}_])(?:\.?(?::\d{1,5}(?:[/?#][^\s<>\"']*(?:'+[^\s<>\"']+)*)?|[/?#][^\s<>\"']*(?:'+[^\s<>\"']+)*))?|\b(?:localhost\.?|(?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5}|[/?#])[^\s<>\"']*(?:'+[^\s<>\"']+)*)"#
             ),
             replacement: "[redacted-url]"
         ),
@@ -153,7 +153,7 @@ enum DictationEditExemplarSanitizer {
         // Re-run every eligibility predicate on the actual text that would be
         // sent. Redaction must not turn a low-overlap or identical pair into a
         // seemingly useful example.
-        return DictationEditExemplarFilter.candidate(original: original, edited: edited)
+        return EditExemplarSemanticGuard.verifiedCandidate(original: original, edited: edited)
     }
 
     static func sanitize(_ text: String) -> String {

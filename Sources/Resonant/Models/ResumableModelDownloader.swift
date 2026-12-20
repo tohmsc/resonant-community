@@ -15,6 +15,20 @@ struct ModelFileManifest: Sendable {
     let files: [File]
 
     var totalBytes: Int64 { files.reduce(0) { $0 + $1.size } }
+
+    var approximateSizeText: String {
+        Self.formatApproximateByteSize(totalBytes)
+    }
+
+    static func formatApproximateByteSize(_ bytes: Int64) -> String {
+        guard bytes > 0 else { return "Built-in" }
+        let gb = Double(bytes) / 1_000_000_000
+        if gb >= 1.0 {
+            return String(format: "~%.1f GB", gb)
+        }
+        let mb = max(1, Int((Double(bytes) / 1_000_000).rounded()))
+        return "~\(mb) MB"
+    }
 }
 
 enum ModelDownloadError: LocalizedError {
@@ -108,6 +122,70 @@ struct ResumableModelDownloader: Sendable {
         }
         guard file.size <= 4 * 1024 * 1024 else { return true }
         return (try? sha256(of: url)) == file.sha256
+    }
+
+    /// Full byte-size and SHA-256 verification across every file in a manifest,
+    /// run off the main actor before any load-failure recovery purges verified caches.
+    static func verifyManifest(
+        _ manifest: ModelFileManifest,
+        in directory: URL
+    ) async throws -> DownloadedModelIntegrity {
+        let task = Task.detached(priority: .utility) { () throws -> DownloadedModelIntegrity in
+            let fm = FileManager.default
+            for file in manifest.files {
+                try Task.checkCancellation()
+                let url = directory.appendingPathComponent(file.path)
+                let actualSize: Int64
+                do {
+                    let attributes = try fm.attributesOfItem(atPath: url.path)
+                    if attributes[.type] as? FileAttributeType == .typeDirectory {
+                        return .corrupt
+                    }
+                    guard let sizeNumber = attributes[.size] as? NSNumber else {
+                        return .unverifiable
+                    }
+                    actualSize = sizeNumber.int64Value
+                } catch {
+                    return isMissingFileError(error) ? .corrupt : .unverifiable
+                }
+                guard actualSize == file.size else {
+                    return .corrupt
+                }
+                do {
+                    try Task.checkCancellation()
+                    let actualHash = try sha256(of: url)
+                    try Task.checkCancellation()
+                    if actualHash != file.sha256 {
+                        return .corrupt
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    return isMissingFileError(error) ? .corrupt : .unverifiable
+                }
+            }
+            return .verified
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private static func isMissingFileError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain
+            && (nsError.code == NSFileReadNoSuchFileError || nsError.code == NSFileNoSuchFileError) {
+            return true
+        }
+        if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(POSIXErrorCode.ENOENT.rawValue) {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isMissingFileError(underlying)
+        }
+        return false
     }
 
     // MARK: - One file
@@ -240,7 +318,12 @@ struct ResumableModelDownloader: Sendable {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()
-        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+        while true {
+            try Task.checkCancellation()
+            guard let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty else {
+                break
+            }
+            try Task.checkCancellation()
             hasher.update(data: chunk)
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()

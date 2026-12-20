@@ -477,13 +477,19 @@ final class GlassCircleTests: XCTestCase {
             .words("Hi", isHint: false),
             .words(String(repeating: "Readable live words at any corner ", count: 3), isHint: false),
             .issue(GlassPillIssue(message: "Microphone access is off in System Settings", solution: .init(label: "Open Settings", fix: .standard))),
-            // A memory whisper at each of its widths: spoken, resolved, with Undo, and a question.
+            // A memory whisper: spoken, resolved, under the pointer, a question, and the largest edit.
             .whisper(Self.circleWhisper(isMorphed: false)),
             .whisper(Self.circleWhisper()),
             .whisper(Self.circleWhisper(isHovered: true)),
             .whisper(GlassPillWhisper(WordLearningPrompt(
                 kind: .confirmSuggestion(pair: WordLearningPair(spoken: "savior complex", written: "Xavier Complex"))
             ).whisper)),
+            .whisper(GlassPillWhisper(WordLearningPrompt(kind: .memory(.editLearned(EditExemplarActivation(
+                eventID: UUID(),
+                before: String(repeating: "W", count: 42),
+                after: String(repeating: "M", count: 42),
+                surfaceName: "Slack"
+            )))).whisper)),
         ]
 
         let screens = [
@@ -1604,6 +1610,119 @@ final class GlassCircleTests: XCTestCase {
         }
     }
 
+    func testMeetingIssueUsesRecordingActiveCopyOnlyWhileRecording() async throws {
+        let root = try makeTempDirectory("GlassMeetingIssueCopy")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let appState = await makeIsolatedAppState(root: root)
+        defer { appState.shutdown() }
+
+        let activeSystemWarning = GlassPillMenuProvider.meetingIssue(
+            appState: appState,
+            meetingState: .recording(
+                title: "Sync",
+                isPaused: false,
+                healthWarning: "Not hearing the other side",
+                healthSubtype: .meetingSystemAudio
+            )
+        )
+        XCTAssertEqual(activeSystemWarning?.message, "Still recording. No call audio detected")
+        XCTAssertEqual(activeSystemWarning?.showsDismiss, true)
+        XCTAssertEqual(activeSystemWarning?.solution, .init(label: "Open Settings", fix: .standard))
+
+        let confirmedSystemFailure = GlassPillMenuProvider.meetingIssue(
+            appState: appState,
+            meetingState: .recording(
+                title: "Sync",
+                isPaused: false,
+                healthWarning: "System audio could not restart because the previous transcription task is still finishing.",
+                healthSubtype: .meetingSystemAudio
+            )
+        )
+        XCTAssertEqual(confirmedSystemFailure?.message, "Recording you, not others")
+        XCTAssertEqual(confirmedSystemFailure?.showsDismiss, true)
+
+        let activeMicWarning = GlassPillMenuProvider.meetingIssue(
+            appState: appState,
+            meetingState: .recording(
+                title: "Sync",
+                isPaused: false,
+                healthWarning: DictationMicrophoneGuidance.silentMicrophoneMessage(deviceName: "MacBook Pro Microphone"),
+                healthSubtype: .microphone
+            )
+        )
+        XCTAssertEqual(activeMicWarning?.message, "Still recording. No sound from MacBook Pro")
+        XCTAssertEqual(activeMicWarning?.showsDismiss, true)
+
+        let stoppedError = GlassPillMenuProvider.meetingIssue(
+            appState: appState,
+            meetingState: .error(
+                message: "Not hearing the other side",
+                subtype: .meetingSystemAudio,
+                canRetry: false
+            )
+        )
+        XCTAssertEqual(stoppedError?.message, "Not hearing the other side")
+
+        let pausedSystemWarning = GlassPillMenuProvider.meetingIssue(
+            appState: appState,
+            meetingState: .recording(
+                title: "Sync",
+                isPaused: true,
+                healthWarning: "Not hearing the other side",
+                healthSubtype: .meetingSystemAudio
+            )
+        )
+        XCTAssertEqual(pausedSystemWarning?.message, "Not hearing the other side")
+
+        let pausedMicWarning = GlassPillMenuProvider.meetingIssue(
+            appState: appState,
+            meetingState: .recording(
+                title: "Sync",
+                isPaused: true,
+                healthWarning: DictationMicrophoneGuidance.silentMicrophoneMessage(deviceName: "MacBook Pro Microphone"),
+                healthSubtype: .microphone
+            )
+        )
+        XCTAssertEqual(pausedMicWarning?.message, "No sound from MacBook Pro Microphone")
+
+        // End-to-end AppState callback sequence: restart failure must preserve captureFailed wording
+        // instead of overwriting with silence-watchdog "Still recording. No call audio detected".
+        appState.wireMeetingRecorderForTesting()
+        let manager = try XCTUnwrap(appState.meetingRecorderManager)
+        manager.onWarning?("System audio could not restart because the previous transcription task is still finishing.")
+        manager.onSystemAudioSilent?(.captureFailed)
+        XCTAssertEqual(
+            appState.meetingCompanionState.audioHealthMessage,
+            MeetingSystemAudioIssueReason.captureFailed.companionHealthMessage
+        )
+        let routedCaptureFailure = GlassPillMenuProvider.meetingIssue(
+            appState: appState,
+            meetingState: .recording(
+                title: "Sync",
+                isPaused: false,
+                healthWarning: appState.meetingCompanionState.audioHealthMessage,
+                healthSubtype: appState.meetingCompanionState.audioHealthSubtype
+            )
+        )
+        XCTAssertEqual(routedCaptureFailure?.message, "Recording you, not others")
+
+        manager.onSystemAudioSilent?(.noAudioDetected)
+        XCTAssertEqual(
+            appState.meetingCompanionState.audioHealthMessage,
+            MeetingSystemAudioIssueReason.noAudioDetected.companionHealthMessage
+        )
+        let routedSilenceWatchdog = GlassPillMenuProvider.meetingIssue(
+            appState: appState,
+            meetingState: .recording(
+                title: "Sync",
+                isPaused: false,
+                healthWarning: appState.meetingCompanionState.audioHealthMessage,
+                healthSubtype: appState.meetingCompanionState.audioHealthSubtype
+            )
+        )
+        XCTAssertEqual(routedSilenceWatchdog?.message, "Still recording. No call audio detected")
+    }
+
     // MARK: - Local Test Helpers
 
     private func makeTempDirectory(_ prefix: String) throws -> URL {
@@ -2347,24 +2466,22 @@ extension GlassCircleTests {
         XCTAssertTrue(condition(), description)
     }
 
-    func testWhisperDropIsACentredOneRowDropLikeTheReadyBanner() {
+    func testWhisperDropIsACentredDropThatHoldsStill() {
         let resting = Self.circleWhisper()
         let content = GlassCircleMenuContent.whisper(resting)
         XCTAssertTrue(content.isCentred)
         XCTAssertFalse(content.carriesVendorMark)
         XCTAssertEqual(content.size, resting.size)
-        XCTAssertEqual(content.size.height, GlassPillMetrics.height)
-        XCTAssertEqual(content.size.height, GlassCircleMenuContent.modelReady(modelName: "Parakeet v3").size.height)
+        XCTAssertEqual(content.size.height, GlassPillWhisper.twoLineHeight)
 
         XCTAssertEqual(content, .whisper(Self.circleWhisper()))
         XCTAssertNotEqual(content, .whisper(Self.circleWhisper(isHovered: true)))
         XCTAssertNotEqual(content, .whisper(Self.circleWhisper(isMorphed: false)))
         XCTAssertNotEqual(content, .modelReady(modelName: "Parakeet v3"))
 
-        // Hover reveals Undo: the same row, wider.
+        // Hover fills Undo in: the same drop, the same size.
         let hovered = GlassCircleMenuContent.whisper(Self.circleWhisper(isHovered: true))
-        XCTAssertGreaterThan(hovered.size.width, content.size.width)
-        XCTAssertEqual(hovered.size.height, content.size.height)
+        XCTAssertEqual(hovered.size, content.size)
 
         // Quadrant-aware: it rises from a circle low on the screen and
         // hangs from one high on it.
@@ -2389,7 +2506,7 @@ extension GlassCircleTests {
                     visibleFrame: visible
                 ),
                 preferred,
-                "one row always fits on the side it prefers"
+                "two lines always fit on the side it prefers"
             )
         }
     }
@@ -2630,6 +2747,52 @@ extension GlassCircleTests {
                 presentation.whisper == nil && presentation.isWhisperSettling
             }
             XCTAssertNil(presentation.whisperAbsorbedAt, "no ring for a learning that was taken back")
+        }
+    }
+
+    func testGlassPillFormSwitchesBetweenCapsuleAndCircleWithAdditionalIndicatorsEnabled() async throws {
+        try await withSavedIndicatorSettings { settings in
+            let prevLabs = settings.labsAllIndicatorsEnabled
+            defer { settings.labsAllIndicatorsEnabled = prevLabs }
+
+            settings.labsAllIndicatorsEnabled = true
+            settings.dictationIndicatorStyle = .bottomPill
+            settings.bottomPillLayout = .glass
+            settings.glassCircleEnabled = false
+            XCTAssertEqual(settings.glassPillForm, .capsule)
+
+            settings.glassCircleEnabled = true
+            XCTAssertEqual(settings.glassPillForm, .circle)
+
+            settings.glassCircleEnabled = false
+            XCTAssertEqual(settings.glassPillForm, .capsule)
+        }
+    }
+
+    func testCircleNoiseDropYieldsToInteractiveMenusAndCarriesAmbientCue() async throws {
+        try await withSavedIndicatorSettings { _ in
+            let root = try makeTempDirectory("GlassCircleNoiseDrop")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let appState = await makeIsolatedAppState(root: root)
+            defer { appState.shutdown() }
+
+            let presentation = GlassCirclePresentationModel()
+            presentation.renderedState = .recording(mode: .dictation, level: 0.3, elapsed: 2)
+            presentation.noiseWarningPhase = .announcing
+            XCTAssertEqual(presentation.desiredDropContent(appState: appState), .noise)
+
+            presentation.isHoverDropRequested = true
+            let hovered = presentation.desiredDropContent(appState: appState)
+            XCTAssertNotEqual(hovered, .noise)
+            if case .root(_, _, _, _, _, _, _, let micNoisy)? = hovered {
+                XCTAssertTrue(micNoisy)
+            } else {
+                XCTFail("Expected root menu with ambient mic noise cue")
+            }
+
+            presentation.isHoverDropRequested = false
+            presentation.noiseWarningPhase = .ambient
+            XCTAssertNil(presentation.desiredDropContent(appState: appState))
         }
     }
 }

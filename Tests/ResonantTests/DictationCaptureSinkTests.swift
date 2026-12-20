@@ -769,6 +769,52 @@ final class DictationCaptureSinkTests: XCTestCase {
         XCTAssertEqual(summary.frameCount, 2_000)
         XCTAssertEqual(try readInt16Samples(url), ramp(0..<2_000))
     }
+
+    func testWaitForCommittedDeliveryWakesImmediatelyOnCommitAndRespectsTimeout() async throws {
+        let url = temporaryCaptureURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let sink = DictationCaptureSink()
+        let token = try sink.beginRecording(to: url)
+
+        // Already committed before requestedAt: returns immediately even with long timeout.
+        sink.append(ramp(0..<160), arrivalUptime: 20.0)
+        let fastStart = ContinuousClock.now
+        await sink.waitForCommittedDelivery(for: token, atOrAfter: 20.0, timeout: 1.0)
+        XCTAssertLessThan(fastStart.duration(to: .now), .milliseconds(50))
+
+        // Unblocked immediately when matching chunk commits mid-wait.
+        let waiterStart = ContinuousClock.now
+        let commitTask = Task.detached(priority: .userInitiated) {
+            try? await Task.sleep(for: .milliseconds(15))
+            sink.append(ramp(160..<320), arrivalUptime: 25.0)
+        }
+        await sink.waitForCommittedDelivery(for: token, atOrAfter: 25.0, timeout: 1.0)
+        await commitTask.value
+        XCTAssertLessThan(waiterStart.duration(to: .now), .milliseconds(250))
+
+        // Timeout expires cleanly when no subsequent buffer arrives.
+        let timeoutStart = ContinuousClock.now
+        await sink.waitForCommittedDelivery(for: token, atOrAfter: 30.0, timeout: 0.03)
+        XCTAssertLessThan(timeoutStart.duration(to: .now), .milliseconds(250))
+        _ = sink.finish(token)
+    }
+
+    func testWaitForCommittedDeliveryUnblocksOnTaskCancellation() async throws {
+        let url = temporaryCaptureURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let sink = DictationCaptureSink()
+        let token = try sink.beginRecording(to: url)
+
+        let started = ContinuousClock.now
+        let waitTask = Task {
+            await sink.waitForCommittedDelivery(for: token, atOrAfter: 99.0, timeout: 5.0)
+        }
+        try? await Task.sleep(for: .milliseconds(15))
+        waitTask.cancel()
+        await waitTask.value
+        XCTAssertLessThan(started.duration(to: .now), .milliseconds(300))
+        _ = sink.finish(token)
+    }
 }
 
 private final class LockedBool: @unchecked Sendable {

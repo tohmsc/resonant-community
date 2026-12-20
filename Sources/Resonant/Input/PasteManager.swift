@@ -4968,6 +4968,15 @@ final class PasteManager {
     /// active keyboard layout (falling back to the active ASCII-capable layout,
     /// then `fallback`). TIS APIs assert main-thread execution, so non-main callers
     /// return `fallback` directly.
+    private static let virtualKeyCodeCache = OSAllocatedUnfairLock<[String: CGKeyCode]>(initialState: [:])
+
+    private static func inputSourceCacheID(_ source: TISInputSource) -> String? {
+        guard let raw = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else {
+            return nil
+        }
+        return Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue() as? String
+    }
+
     static func shortcutVirtualKeyCode(
         for character: Character,
         fallback: CGKeyCode,
@@ -4975,12 +4984,36 @@ final class PasteManager {
     ) -> CGKeyCode {
         guard isMainThread else { return fallback }
 
-        if let currentSource = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+        let currentSource = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue()
+        let asciiSource = currentSource == nil
+            ? TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue()
+            : nil
+        let cacheKey: String? = (currentSource ?? asciiSource).flatMap(inputSourceCacheID).map {
+            "\($0)|\(LMGetKbdType())|\(String(character).lowercased())"
+        }
+        if let cacheKey, let cached = virtualKeyCodeCache.withLock({ $0[cacheKey] }) {
+            return cached
+        }
+
+        if let currentSource,
            let keyCode = shortcutVirtualKeyCode(for: character, inInputSource: currentSource) {
+            if let cacheKey {
+                virtualKeyCodeCache.withLock {
+                    if $0.count >= 64 { $0.removeAll(keepingCapacity: true) }
+                    $0[cacheKey] = keyCode
+                }
+            }
             return keyCode
         }
-        if let asciiSource = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
-           let keyCode = shortcutVirtualKeyCode(for: character, inInputSource: asciiSource) {
+        let resolvedAscii = asciiSource ?? TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue()
+        if let resolvedAscii,
+           let keyCode = shortcutVirtualKeyCode(for: character, inInputSource: resolvedAscii) {
+            if let cacheKey {
+                virtualKeyCodeCache.withLock {
+                    if $0.count >= 64 { $0.removeAll(keepingCapacity: true) }
+                    $0[cacheKey] = keyCode
+                }
+            }
             return keyCode
         }
         return fallback
@@ -5456,7 +5489,14 @@ final class PasteManager {
             }
             let label = nsText.substring(with: match.range(at: 1))
             let url = nsText.substring(with: match.range(at: 2))
-            output += (label == url) ? url : "\(label) (\(url))"
+            let isFooterLink = label.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare("Resonant") == .orderedSame
+                && EmailSignatureSupport.isSignatureFooterURL(url)
+            if isFooterLink || label == url {
+                output += label
+            } else {
+                output += "\(label) (\(url))"
+            }
             currentLocation = match.range.location + match.range.length
         }
         if currentLocation < nsText.length {

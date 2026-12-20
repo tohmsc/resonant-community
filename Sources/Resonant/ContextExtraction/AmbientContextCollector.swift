@@ -219,6 +219,7 @@ final class AmbientContextCollector {
         }
         pollTimer?.invalidate()
         pollTimer = nil
+        clipboardReader.stop()
         isActive = false
         lifecycleGeneration &+= 1
         let stoppedGeneration = lifecycleGeneration
@@ -463,25 +464,19 @@ final class AmbientContextCollector {
         let notificationHint = matchingNotificationHint(for: storedContext, now: now)
         guard key != lastSnapshotKey || notificationHint != nil else { return }
 
-        // Stream events are built inside the background writes: re-fetching by
-        // ID on the main context scanned the unindexed snapshot table (APPLE-IOS-59).
-        if let previous = lastSnapshot, let prevTimestamp = lastSnapshotTimestamp {
-            let dwellDurationSeconds = now.timeIntervalSince(prevTimestamp)
-            let prevEvent = await dataStore.performBackgroundWrite { context -> (AmbientStreamEvent, Date)? in
-                guard let snapshot = Self.persistedSnapshot(for: previous, in: context) else { return nil }
-                snapshot.dwellDurationSeconds = dwellDurationSeconds
-                return (ActivityStreamWriter.makeAmbientEvent(from: snapshot), snapshot.timestamp)
-            }
-            guard isGenerationActive(generation), !Task.isCancelled else { return }
-            if let (event, timestamp) = prevEvent ?? nil {
-                await activityStreamWriter.writeAmbientEvent(event, timestamp: timestamp)
-                guard isGenerationActive(generation), !Task.isCancelled else { return }
-            }
-        }
-
+        let previous = lastSnapshot
+        let prevTimestamp = lastSnapshotTimestamp
+        let dwellDurationSeconds = prevTimestamp.map { now.timeIntervalSince($0) }
         let snapshotID = UUID()
         let clipboardText = lastClipboardText
-        let written = await dataStore.performBackgroundWrite { context -> (AmbientStreamEvent, SnapshotReference) in
+        let written = await dataStore.performBackgroundWrite {
+            context -> ((AmbientStreamEvent, Date)?, AmbientStreamEvent, SnapshotReference) in
+            var prevEvent: (AmbientStreamEvent, Date)?
+            if let previous, let dwellDurationSeconds,
+               let prevSnapshot = Self.persistedSnapshot(for: previous, in: context) {
+                prevSnapshot.dwellDurationSeconds = dwellDurationSeconds
+                prevEvent = (ActivityStreamWriter.makeAmbientEvent(from: prevSnapshot), prevSnapshot.timestamp)
+            }
             let snapshot = AmbientContextSnapshot(
                 id: snapshotID,
                 timestamp: now,
@@ -504,10 +499,14 @@ final class AmbientContextCollector {
                 notificationReceivedAt: notificationHint?.receivedAt
             )
             let reference = try Self.insertSnapshot(snapshot, in: context)
-            return (ActivityStreamWriter.makeAmbientEvent(from: snapshot), reference)
+            return (prevEvent, ActivityStreamWriter.makeAmbientEvent(from: snapshot), reference)
         }
         guard isGenerationActive(generation), !Task.isCancelled else { return }
-        if let (currentEvent, reference) = written {
+        if let (prevEvent, currentEvent, reference) = written {
+            if let (event, timestamp) = prevEvent {
+                await activityStreamWriter.writeAmbientEvent(event, timestamp: timestamp)
+                guard isGenerationActive(generation), !Task.isCancelled else { return }
+            }
             await activityStreamWriter.writeCurrentAmbientEvent(currentEvent)
             guard isGenerationActive(generation), !Task.isCancelled else { return }
             lastSnapshot = reference

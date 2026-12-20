@@ -320,9 +320,11 @@ final class LiveCursorStreamController: LiveFieldOverlayPresenter {
 
     private func presentAndReflowPanel() {
         let (panel, host) = ensurePanel()
+        let prevHeight = panel.frame.height
         let measured = measuredPanelSize(for: host)
         let sizeChanged = abs(panel.frame.width - measured.width) > 0.5
-            || abs(panel.frame.height - measured.height) > 0.5
+            || abs(prevHeight - measured.height) > 0.5
+        let heightChanged = abs(prevHeight - measured.height) > 0.5
         if sizeChanged {
             panel.setContentSize(measured)
         }
@@ -362,13 +364,12 @@ final class LiveCursorStreamController: LiveFieldOverlayPresenter {
                     self?.applyTrackedRead(read)
                 }
             )
-        } else if sizeChanged {
+        } else if heightChanged {
             anchorTracker.invalidate()
         }
     }
 
     private func measuredPanelSize(for host: NSHostingView<LiveCursorStreamView>) -> CGSize {
-        host.rootView = LiveCursorStreamView(model: model)
         let probeSize = CGSize(width: LiveCursorStreamLayout.maxPanelWidth, height: 400)
         host.frame = NSRect(origin: .zero, size: probeSize)
         host.invalidateIntrinsicContentSize()

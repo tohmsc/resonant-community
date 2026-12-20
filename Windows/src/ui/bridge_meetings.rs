@@ -7,9 +7,10 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use crate::app_state::{play_wav_file_background, AppState, HostEvent, Surface};
-use crate::db::{ActionItem, WebhookDeliveryDTO};
+use crate::db::{ActionItem, DataStore, MeetingRecord, WebhookDeliveryDTO};
+use crate::meetings::synthesizer::SynthesizedNotes;
 use crate::meetings::{
-    detect_running_meeting, parse_transcript_markdown, CompanionMode,
+    detect_running_meeting, parse_transcript_markdown, CalendarState, CompanionMode, MeetingPhase,
     MeetingSummaryStyle, SectionKind, SectionSpec,
 };
 use crate::organization::{add_to_folder, create_folder, ensure_built_in_folders};
@@ -19,9 +20,75 @@ use crate::win32::shell::{
     open_url, open_windows_calendar_settings, pick_open_files, reveal_in_explorer, FileDialogFilter,
 };
 
+pub(crate) fn commit_regenerated_meeting_notes(
+    store: &DataStore,
+    id: &str,
+    template_id: String,
+    synth: SynthesizedNotes,
+) -> Result<MeetingRecord, BridgeError> {
+    let outcome = store
+        .update_meeting_atomic(id, None, None, |latest| {
+            let (merged_items, synced_notes) =
+                crate::app_state::merge_action_items_preserving_completion(
+                    &latest.action_items,
+                    synth.action_items,
+                    &synth.enhanced_notes,
+                );
+            latest.template_id = Some(template_id);
+            latest.summary = crate::meetings::summary_gist::merged_regenerated_summary(
+                latest.summary.as_deref(),
+                latest.enhanced_notes.as_deref(),
+                &synth.summary,
+                Some(&latest.title),
+            );
+            latest.enhanced_notes = Some(synced_notes);
+            latest.enhanced_notes_engine = synth.engine_name;
+            latest.action_items = merged_items
+                .into_iter()
+                .map(|a| ActionItem {
+                    id: Some(a.id),
+                    text: a.text,
+                    owner: a.owner,
+                    due: a.due,
+                    done: a.done,
+                    seconds: a.seconds,
+                })
+                .collect();
+            Ok(())
+        })?
+        .ok_or_else(|| BridgeError::new("Meeting not found"))?;
+    match outcome {
+        crate::db::MeetingUpdateOutcome::Updated(updated)
+        | crate::db::MeetingUpdateOutcome::Conflict(updated) => Ok(updated),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_close_companion_on_dismiss(
+    current_mode: CompanionMode,
+    current_rev: u64,
+    initial_rev: Option<u64>,
+    close_companion: bool,
+    requested_event_id: Option<&str>,
+    preserve_active_error: bool,
+    displayed_matches_req: bool,
+    displayed_is_none: bool,
+    surface: Surface,
+) -> bool {
+    if !initial_rev.is_some_and(|r| current_rev == r) {
+        return false;
+    }
+    let should_close_detect = current_mode == CompanionMode::Detect
+        && (requested_event_id.is_none()
+            || (!preserve_active_error
+                && (displayed_matches_req
+                    || (surface == Surface::Companion && displayed_is_none))));
+    close_companion || should_close_detect
+}
+
 pub async fn handle(
     state: Arc<AppState>,
-    _surface: Surface,
+    surface: Surface,
     method: &str,
     params: &Map<String, Value>,
 ) -> Result<Value, BridgeError> {
@@ -34,16 +101,23 @@ pub async fn handle(
                     .lock()
                     .map(|m| {
                         (
-                            m.is_active_or_starting(),
+                            m.is_capturing_or_starting(),
                             m.session_id.clone().or_else(|| m.saved_meeting_id.clone()),
                         )
                     })
                     .unwrap_or((false, None));
                 let collapsed = if is_active { "dock" } else { "closed" };
-                if let Ok(mut c) = state.companion.lock() {
-                    c.set_mode(collapsed);
-                }
-                state.emit_host(HostEvent::SetCompanionMode(collapsed.to_string()));
+                let rev = state
+                    .companion
+                    .lock()
+                    .ok()
+                    .map(|mut c| {
+                        c.set_mode(collapsed);
+                        c.revision
+                    })
+                    .unwrap_or(0);
+                state.clear_displayed_prompt_identity();
+                state.emit_companion_mode(collapsed, rev);
                 if collapsed != "closed" {
                     state.push_to(
                         Surface::Companion,
@@ -58,34 +132,7 @@ pub async fn handle(
                 state.emit_host(HostEvent::ShowMain { route: Some(route) });
                 return Ok(json!({ "ok": true }));
             }
-            let is_active_capture = state
-                .meeting
-                .lock()
-                .map(|m| m.is_active_or_starting())
-                .unwrap_or(false);
-            let s = state.settings.snapshot();
-            let normalized = if mode == "close" {
-                if is_active_capture && s.meeting_indicator_style == "screenEdge" {
-                    "dock".to_string()
-                } else {
-                    "closed".to_string()
-                }
-            } else if mode == "dock-open" || mode == "dockOpen" {
-                "dock".to_string()
-            } else {
-                mode.clone()
-            };
-            if let Ok(mut c) = state.companion.lock() {
-                c.set_mode(&normalized);
-            }
-            state.emit_host(HostEvent::SetCompanionMode(normalized.clone()));
-            if normalized != "closed" {
-                state.push_to(
-                    Surface::Companion,
-                    "companion.mode",
-                    json!({ "mode": normalized }),
-                );
-            }
+            let _ = state.apply_bridge_companion_mode(&mode);
             Ok(json!({ "ok": true }))
         }
         "meetings.today" => {
@@ -124,7 +171,9 @@ pub async fn handle(
                 {
                     let _ = open_url(&url);
                 }
-            } else if let Some(det) = detect_running_meeting().and_then(|d| d.conferencing_url) {
+            } else if let Some(det) =
+                detect_running_meeting().and_then(|d| AppState::resolved_detected_url(&d))
+            {
                 let _ = open_url(&det);
             }
             let st = Arc::clone(&state);
@@ -154,37 +203,173 @@ pub async fn handle(
             Ok(res)
         }
         "meetings.dismiss" => {
+            let requested_event_id = opt_str(params, "eventId")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             let mut close_companion = false;
+            let mut was_saved = false;
+            let mut preserve_active_error = false;
+            let mut failed_ctx = None;
+            let initial_companion_rev = state.companion.lock().ok().map(|c| c.revision);
+            let initial_displayed_identity = state
+                .displayed_prompt_identity
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            let initial_displayed_sig = initial_displayed_identity
+                .as_ref()
+                .map(|p| p.signature.clone());
+            let (displayed_is_none, displayed_matches_req) = match requested_event_id.as_deref() {
+                Some(req) => {
+                    let norm = format!("cal::{}", req.trim().to_ascii_lowercase());
+                    (
+                        initial_displayed_identity.is_none(),
+                        initial_displayed_identity
+                            .as_ref()
+                            .is_some_and(|id| id.calendar_key.as_deref() == Some(norm.as_str())),
+                    )
+                }
+                None => (false, false),
+            };
             if let Ok(mut m) = state.meeting.lock() {
-                if m.phase == Some(crate::meetings::MeetingPhase::Error) {
+                if let Some(req_ev_id) = requested_event_id.as_deref() {
+                    let matches_active_meeting = m
+                        .event_id
+                        .as_deref()
+                        .is_some_and(|e| e.trim().eq_ignore_ascii_case(req_ev_id));
+                    if m.phase == Some(crate::meetings::MeetingPhase::Error) {
+                        if m.pending_retry.is_some() || !matches_active_meeting {
+                            // Never discard retryable in-memory audio or an unrelated error on
+                            // explicit calendar-card dismissal (even for the same event ID).
+                            preserve_active_error = true;
+                        } else {
+                            failed_ctx = Some((
+                                m.app_name.clone(),
+                                m.title.clone(),
+                                m.detect_url.clone(),
+                                m.event_id.clone(),
+                                m.captured_prompt_identity.clone(),
+                            ));
+                            m.clear_error();
+                            close_companion = true;
+                        }
+                    } else if matches_active_meeting
+                        && m.phase == Some(crate::meetings::MeetingPhase::Saved)
+                    {
+                        m.reset_to_idle();
+                        close_companion = true;
+                        was_saved = true;
+                    }
+                } else if m.phase == Some(crate::meetings::MeetingPhase::Error) {
+                    failed_ctx = Some((
+                        m.app_name.clone(),
+                        m.title.clone(),
+                        m.detect_url.clone(),
+                        m.event_id.clone(),
+                        m.captured_prompt_identity.clone(),
+                    ));
                     m.clear_error();
+                    close_companion = true;
                 } else if m.phase == Some(crate::meetings::MeetingPhase::Saved) {
                     m.reset_to_idle();
                     close_companion = true;
+                    was_saved = true;
+                }
+                if !was_saved {
+                    state.cancel_matching_auto_start_and_record_dismissal_locked(
+                        &mut m,
+                        requested_event_id.as_deref(),
+                        initial_displayed_identity.as_ref(),
+                        Utc::now(),
+                    );
                 }
             }
-            if let Some(det) = detect_running_meeting() {
-                if let Ok(mut d) = state.dismissed_meeting_keys.lock() {
-                    if !d.contains(&det.app_name) {
-                        d.push(det.app_name);
-                    }
-                }
+            if !was_saved {
+                let (app, title, url, err_ev, captured_id) = failed_ctx
+                    .as_ref()
+                    .map(|(a, t, u, e, c)| {
+                        (a.as_deref(), t.as_deref(), u.as_deref(), e.as_deref(), c.as_ref())
+                    })
+                    .unwrap_or((None, None, None, None, None));
+                let ev_hint_id = requested_event_id.as_deref().or(err_ev);
+                let allow_live_fallback = failed_ctx.is_none() && requested_event_id.is_none();
+                state.record_meeting_prompt_dismissal(
+                    app,
+                    title,
+                    url,
+                    ev_hint_id,
+                    captured_id,
+                    Some(initial_displayed_identity.as_ref()),
+                    allow_live_fallback,
+                    true,
+                    Utc::now(),
+                );
             }
-            let close_detect = state
+            let close_rev = state
                 .companion
                 .lock()
-                .map(|mut c| {
-                    if c.mode == CompanionMode::Detect || close_companion {
+                .ok()
+                .and_then(|mut c| {
+                    if should_close_companion_on_dismiss(
+                        c.mode,
+                        c.revision,
+                        initial_companion_rev,
+                        close_companion,
+                        requested_event_id.as_deref(),
+                        preserve_active_error,
+                        displayed_matches_req,
+                        displayed_is_none,
+                        surface,
+                    ) {
                         c.set_mode("closed");
-                        true
+                        Some(c.revision)
                     } else {
-                        false
+                        None
                     }
-                })
-                .unwrap_or(false);
-            if close_detect {
-                state.emit_host(HostEvent::SetCompanionMode("closed".to_string()));
+                });
+            if let Some(rev) = close_rev {
+                state.clear_displayed_prompt_identity_if_signature_matches(
+                    initial_displayed_sig.as_deref(),
+                );
+                state.emit_companion_mode("closed", rev);
             }
+            state.push("meeting.changed", Value::Null);
+            Ok(state.meetings_today_dto())
+        }
+        "meetings.setEventHidden" => {
+            let event_id = req_str(params, "eventId")?.trim().to_string();
+            if event_id.is_empty() {
+                return Err(BridgeError::new(
+                    "meetings.setEventHidden needs an eventId",
+                ));
+            }
+            let hidden = opt_bool(params, "hidden")
+                .ok_or_else(|| BridgeError::new("meetings.setEventHidden needs hidden"))?;
+            if hidden {
+                if let Some(active_id) = active_live_calendar_event_id(&state) {
+                    if is_matching_calendar_event(&event_id, &active_id) {
+                        return Err(BridgeError::new(
+                            "Cannot remove an actively recording or saving calendar meeting from Today",
+                        ));
+                    }
+                }
+            }
+            state.settings.update(|s| {
+                if hidden {
+                    if !s
+                        .meeting_timeline_hidden_event_ids
+                        .iter()
+                        .any(|id| id == &event_id)
+                    {
+                        s.meeting_timeline_hidden_event_ids.push(event_id.clone());
+                    }
+                } else {
+                    s.meeting_timeline_hidden_event_ids
+                        .retain(|id| id != &event_id);
+                }
+                s.meeting_timeline_hidden_event_ids.sort();
+                s.meeting_timeline_hidden_event_ids.dedup();
+            })?;
             state.push("meeting.changed", Value::Null);
             Ok(state.meetings_today_dto())
         }
@@ -298,17 +483,12 @@ pub async fn handle(
             state.emit_host(HostEvent::OpenSettingsAudio);
             Ok(json!({ "ok": true }))
         }
-        "calendar.state" => {
-            let s = state.settings.snapshot();
-            let cs = state.calendar.load_state(s.meeting_use_calendar_hints);
-            Ok(serde_json::to_value(cs)?)
-        }
+        "calendar.state" => Ok(serde_json::to_value(calendar_state_dto(&state))?),
         "calendar.connect" => {
             state.settings.update(|s| {
                 s.meeting_use_calendar_hints = true;
             })?;
-            let cs = state.calendar.load_state(true);
-            Ok(serde_json::to_value(cs)?)
+            Ok(serde_json::to_value(calendar_state_dto(&state))?)
         }
         "calendar.openAccounts" => {
             let _ = open_windows_calendar_settings();
@@ -330,8 +510,7 @@ pub async fn handle(
                 .lock()
                 .map(|s| s.contains(&id))
                 .unwrap_or(false);
-            detail.can_continue = rec.active_jsonl_path.is_none()
-                && !state.is_meeting_recording_or_processing(&id);
+            detail.can_continue = !state.should_defer_meeting_archive(&rec);
             state.enrich_meeting_detail(&mut detail);
             Ok(serde_json::to_value(detail)?)
         }
@@ -429,6 +608,7 @@ pub async fn handle(
                 .unwrap_or(false);
             if ok {
                 state.autosave_active_meeting();
+                state.push("meeting.changed", Value::Null);
             }
             Ok(json!({ "ok": ok }))
         }
@@ -477,48 +657,93 @@ pub async fn handle(
         }
         "meetings.update" => {
             let id = req_str(params, "id")?;
-            let mut rec = state
+            let fid_param = match params.get("folderId") {
+                Some(v) => {
+                    let fid = v.as_str().filter(|s| !s.is_empty()).map(String::from);
+                    if let Some(ref f) = fid {
+                        let folders = ensure_built_in_folders(&state.store)
+                            .map_err(|e| BridgeError::new(e.to_string()))?;
+                        if !folders.iter().any(|x| x.id == *f) {
+                            return Err(BridgeError::new("Folder not found"));
+                        }
+                    }
+                    Some(fid)
+                }
+                None => None,
+            };
+            let expected_user = params
+                .get("expectedUserNotes")
+                .map(|v| v.as_str().unwrap_or(""));
+            let expected_post = params
+                .get("expectedPostMeetingNotes")
+                .map(|v| v.as_str().unwrap_or(""));
+            let mut previous_folder = None;
+            let outcome = state
                 .store
-                .get_meeting(&id)?
+                .update_meeting_atomic(&id, expected_user, expected_post, |rec| {
+                    previous_folder = rec.folder_id.clone();
+                    if let Some(v) = params.get("customTitle") {
+                        if let Some(s) = v.as_str() {
+                            let t = s.trim();
+                            if !t.is_empty() {
+                                rec.title = t.to_string();
+                            }
+                        }
+                    }
+                    if let Some(v) = params.get("userNotes") {
+                        rec.user_notes = v.as_str().map(String::from);
+                    }
+                    if let Some(v) = params.get("postMeetingNotes") {
+                        rec.post_meeting_notes = v.as_str().map(String::from);
+                    }
+                    if let Some(pinned) = opt_bool(params, "pinned") {
+                        rec.pinned = pinned;
+                    }
+                    if let Some(ref fid) = fid_param {
+                        rec.folder_id = fid.clone();
+                    }
+                    Ok(())
+                })?
                 .ok_or_else(|| BridgeError::new("Meeting not found"))?;
-            if let Some(v) = params.get("customTitle") {
-                if let Some(s) = v.as_str() {
-                    let t = s.trim();
-                    if !t.is_empty() {
-                        rec.title = t.to_string();
+            let rec = match outcome {
+                crate::db::MeetingUpdateOutcome::Conflict(latest_rec) => {
+                    let mut latest = latest_rec.to_detail();
+                    state.enrich_meeting_detail(&mut latest);
+                    return Ok(serde_json::json!({
+                        "notesConflict": true,
+                        "latest": latest,
+                    }));
+                }
+                crate::db::MeetingUpdateOutcome::Updated(rec) => rec,
+            };
+            if let Ok(mut m) = state.meeting.lock() {
+                if m.session_id.as_deref() == Some(id.as_str()) {
+                    if params.contains_key("customTitle") {
+                        m.title = Some(rec.title.clone());
+                        if let Some(ref mut retry) = m.pending_retry {
+                            if retry.session_id == id {
+                                retry.title = rec.title.clone();
+                            }
+                        }
+                    }
+                    if params.contains_key("userNotes") {
+                        let notes = rec.user_notes.clone().unwrap_or_default();
+                        m.notes = notes.clone();
+                        if let Some(ref mut retry) = m.pending_retry {
+                            if retry.session_id == id {
+                                retry.user_notes = notes;
+                            }
+                        }
                     }
                 }
             }
-            if let Some(v) = params.get("userNotes") {
-                rec.user_notes = v.as_str().map(String::from);
-            }
-            if let Some(v) = params.get("postMeetingNotes") {
-                rec.post_meeting_notes = v.as_str().map(String::from);
-            }
-            if let Some(pinned) = opt_bool(params, "pinned") {
-                rec.pinned = pinned;
-            }
-            let previous_folder = rec.folder_id.clone();
-            if let Some(v) = params.get("folderId") {
-                let fid = v.as_str().filter(|s| !s.is_empty()).map(String::from);
-                if let Some(ref f) = fid {
-                    let folders = ensure_built_in_folders(&state.store)
-                        .map_err(|e| BridgeError::new(e.to_string()))?;
-                    if !folders.iter().any(|x| x.id == *f) {
-                        return Err(BridgeError::new("Folder not found"));
-                    }
-                }
-                rec.folder_id = fid;
-            }
-            state.store.insert_meeting(&rec)?;
             if rec.folder_id != previous_folder {
                 // Chosen by hand, so no rule and no undo may move it again.
                 state
                     .store
                     .set_manual_meeting_folder(&id, rec.folder_id.as_deref())?;
             }
-            let _ = state.archive.write_meeting(&rec);
-            state.memory.index_meeting(&rec);
+            state.sync_meeting_archive_if_ready(&id);
             state.push("feed.changed", Value::Null);
             let mut detail = rec.to_detail();
             state.enrich_meeting_detail(&mut detail);
@@ -526,55 +751,59 @@ pub async fn handle(
         }
         "meetings.toggleActionItem" => {
             let id = req_str(params, "id")?;
-            let mut rec = state
-                .store
-                .get_meeting(&id)?
-                .ok_or_else(|| BridgeError::new("Meeting not found"))?;
             let item_id = opt_str(params, "actionItemId");
             let text = req_str(params, "text")?;
+            let owner_param = opt_str(params, "owner");
+            let due_param = opt_str(params, "due");
+            let seconds_param = params.get("seconds").and_then(Value::as_f64);
             let done_override = opt_bool(params, "done");
 
-            let mut matched = false;
-            let mut toggled_text = text.clone();
-            let mut toggled_owner = opt_str(params, "owner");
-            let mut toggled_done = done_override.unwrap_or(true);
-            for ai in &mut rec.action_items {
-                let id_match = item_id
-                    .as_deref()
-                    .and_then(|aid| ai.id.as_deref().map(|existing| existing == aid))
-                    .unwrap_or(false);
-                if id_match || ai.text == text {
-                    ai.done = done_override.unwrap_or(!ai.done);
-                    toggled_text = ai.text.clone();
-                    toggled_owner = ai.owner.clone();
-                    toggled_done = ai.done;
-                    matched = true;
-                    break;
-                }
-            }
-            if !matched {
-                rec.action_items.push(ActionItem {
-                    id: item_id.or_else(|| Some(Uuid::new_v4().to_string())),
-                    text,
-                    owner: toggled_owner.clone(),
-                    due: opt_str(params, "due"),
-                    done: toggled_done,
-                    seconds: params.get("seconds").and_then(Value::as_f64),
-                });
-            }
-            if let Some(ref md) = rec.enhanced_notes {
-                if let Some(updated_md) = crate::app_state::set_markdown_checklist_state(
-                    md,
-                    &toggled_text,
-                    toggled_owner.as_deref(),
-                    toggled_done,
-                ) {
-                    rec.enhanced_notes = Some(updated_md);
-                }
-            }
-            state.store.insert_meeting(&rec)?;
-            let _ = state.archive.write_meeting(&rec);
-            state.memory.index_meeting(&rec);
+            let outcome = state
+                .store
+                .update_meeting_atomic(&id, None, None, |rec| {
+                    let mut toggled_text = text.clone();
+                    let mut toggled_owner = owner_param.clone();
+                    let mut toggled_done = done_override.unwrap_or(true);
+                    let target_idx = crate::meetings::action_items::find_matching_action_item_index(
+                        &rec.action_items,
+                        item_id.as_deref(),
+                        &text,
+                        owner_param.as_deref(),
+                    );
+                    if let Some(idx) = target_idx {
+                        let ai = &mut rec.action_items[idx];
+                        ai.done = done_override.unwrap_or(!ai.done);
+                        toggled_text = ai.text.clone();
+                        toggled_owner = ai.owner.clone();
+                        toggled_done = ai.done;
+                    } else {
+                        rec.action_items.push(ActionItem {
+                            id: item_id.or_else(|| Some(Uuid::new_v4().to_string())),
+                            text,
+                            owner: toggled_owner.clone(),
+                            due: due_param,
+                            done: toggled_done,
+                            seconds: seconds_param,
+                        });
+                    }
+                    if let Some(ref md) = rec.enhanced_notes {
+                        if let Some(updated_md) = crate::app_state::set_markdown_checklist_state(
+                            md,
+                            &toggled_text,
+                            toggled_owner.as_deref(),
+                            toggled_done,
+                        ) {
+                            rec.enhanced_notes = Some(updated_md);
+                        }
+                    }
+                    Ok(())
+                })?
+                .ok_or_else(|| BridgeError::new("Meeting not found"))?;
+            let rec = match outcome {
+                crate::db::MeetingUpdateOutcome::Updated(rec)
+                | crate::db::MeetingUpdateOutcome::Conflict(rec) => rec,
+            };
+            state.sync_meeting_archive_if_ready(&id);
             let mut detail = rec.to_detail();
             state.enrich_meeting_detail(&mut detail);
             Ok(serde_json::to_value(detail)?)
@@ -583,19 +812,49 @@ pub async fn handle(
             let id = req_str(params, "id")?;
             let key = req_str(params, "speakerKey")?;
             let label = req_str(params, "label")?;
-            let mut rec = state
+            let trimmed = label.trim().to_string();
+            let key_for_db = key.clone();
+            let trimmed_for_db = trimmed.clone();
+            let is_cleared = trimmed.is_empty();
+            let outcome = state
                 .store
-                .get_meeting(&id)?
+                .update_meeting_atomic(&id, None, None, |rec| {
+                    if is_cleared {
+                        rec.speaker_aliases.remove(&key_for_db);
+                    } else {
+                        rec.speaker_aliases.insert(key_for_db.clone(), trimmed_for_db);
+                    }
+                    state.record_speaker_alias_edit(&rec.id, &key_for_db, is_cleared);
+                    Ok(())
+                })?
                 .ok_or_else(|| BridgeError::new("Meeting not found"))?;
-            let trimmed = label.trim();
-            if trimmed.is_empty() {
-                rec.speaker_aliases.remove(&key);
-            } else {
-                rec.speaker_aliases.insert(key, trimmed.to_string());
+            let rec = match outcome {
+                crate::db::MeetingUpdateOutcome::Updated(rec)
+                | crate::db::MeetingUpdateOutcome::Conflict(rec) => rec,
+            };
+            if let Ok(mut m) = state.meeting.lock() {
+                if m.session_id.as_deref() == Some(id.as_str()) {
+                    if let Some(ref mut seed) = m.continuation_seed {
+                        if trimmed.is_empty() {
+                            seed.prior_speaker_aliases.remove(&key);
+                        } else {
+                            seed.prior_speaker_aliases.insert(key.clone(), trimmed.clone());
+                        }
+                    }
+                    if let Some(ref mut retry) = m.pending_retry {
+                        if retry.session_id == id {
+                            if let Some(ref mut seed) = retry.continuation_seed {
+                                if trimmed.is_empty() {
+                                    seed.prior_speaker_aliases.remove(&key);
+                                } else {
+                                    seed.prior_speaker_aliases.insert(key.clone(), trimmed.clone());
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            state.store.insert_meeting(&rec)?;
-            let _ = state.archive.write_meeting(&rec);
-            state.memory.index_meeting(&rec);
+            state.sync_meeting_archive_if_ready(&id);
             let mut detail = rec.to_detail();
             state.enrich_meeting_detail(&mut detail);
             Ok(serde_json::to_value(detail)?)
@@ -603,10 +862,56 @@ pub async fn handle(
         "meetings.regenerateNotes" => {
             let id = req_str(params, "id")?;
             let template_id = opt_str(params, "templateId");
-            let mut rec = state
+            let rec = state
                 .store
                 .get_meeting(&id)?
                 .ok_or_else(|| BridgeError::new("Meeting not found"))?;
+            if rec.active_jsonl_path.is_some() {
+                return Err(BridgeError::new(
+                    "Wait until this meeting finishes recording or processing before regenerating notes.",
+                ));
+            }
+            {
+                let m = state
+                    .meeting
+                    .lock()
+                    .map_err(|_| BridgeError::new("Internal state lock poisoned"))?;
+                let session_busy = (m.is_active_or_starting()
+                    || (m.phase == Some(crate::meetings::recorder::MeetingPhase::Error)
+                        && m.pending_retry.is_some()))
+                    && m.session_id.as_deref() == Some(id.as_str());
+                if session_busy {
+                    return Err(BridgeError::new(
+                        "Wait until this meeting finishes recording or processing before regenerating notes.",
+                    ));
+                }
+                let mut set = state
+                    .enhancing_meeting_ids
+                    .lock()
+                    .map_err(|_| BridgeError::new("Internal state lock poisoned"))?;
+                if !set.insert(id.clone()) {
+                    return Err(BridgeError::new(
+                        "Notes are already being generated for this meeting.",
+                    ));
+                }
+            }
+            struct EnhancingGuard {
+                state: Arc<AppState>,
+                id: String,
+            }
+            impl Drop for EnhancingGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut set) = self.state.enhancing_meeting_ids.lock() {
+                        set.remove(&self.id);
+                    }
+                    self.state.push("meeting.changed", Value::Null);
+                }
+            }
+            state.push("meeting.changed", Value::Null);
+            let _enhancing_guard = EnhancingGuard {
+                state: Arc::clone(&state),
+                id: id.clone(),
+            };
             let s = state.settings.snapshot();
             let tpl = state
                 .template_store
@@ -626,26 +931,6 @@ pub async fn handle(
                 .or(rec.transcript_md.as_deref())
                 .map(|md| parse_transcript_markdown(md, &rec.speaker_aliases))
                 .unwrap_or_default();
-            struct EnhancingGuard {
-                state: Arc<AppState>,
-                id: String,
-            }
-            impl Drop for EnhancingGuard {
-                fn drop(&mut self) {
-                    if let Ok(mut set) = self.state.enhancing_meeting_ids.lock() {
-                        set.remove(&self.id);
-                    }
-                    self.state.push("meeting.changed", Value::Null);
-                }
-            }
-            if let Ok(mut set) = state.enhancing_meeting_ids.lock() {
-                set.insert(id.clone());
-            }
-            state.push("meeting.changed", Value::Null);
-            let _enhancing_guard = EnhancingGuard {
-                state: Arc::clone(&state),
-                id: id.clone(),
-            };
             let synth = state
                 .synthesize_meeting_notes_async_with_screens(
                     &rec.title,
@@ -656,33 +941,13 @@ pub async fn handle(
                     &rec.screen_scenes,
                 )
                 .await;
-            let (merged_items, synced_notes) =
-                crate::app_state::merge_action_items_preserving_completion(
-                    &rec.action_items,
-                    synth.action_items,
-                    &synth.enhanced_notes,
-                );
-            rec.template_id = Some(tpl.id);
-            rec.summary = Some(synth.summary);
-            rec.enhanced_notes = Some(synced_notes);
-            rec.enhanced_notes_engine = synth.engine_name;
-            rec.action_items = merged_items
-                .into_iter()
-                .map(|a| ActionItem {
-                    id: Some(a.id),
-                    text: a.text,
-                    owner: a.owner,
-                    due: a.due,
-                    done: a.done,
-                    seconds: a.seconds,
-                })
-                .collect();
-            state.store.insert_meeting(&rec)?;
-            let _ = state.archive.write_meeting(&rec);
-            state.memory.index_meeting(&rec);
-            let mut detail = rec.to_detail();
-            state.enrich_meeting_detail(&mut detail);
+            let rec = commit_regenerated_meeting_notes(&state.store, &id, tpl.id, synth)?;
             drop(_enhancing_guard);
+            state.sync_meeting_archive_if_ready(&id);
+            let latest = state.store.get_meeting(&id)?.unwrap_or(rec);
+            state.memory.index_meeting(&latest);
+            let mut detail = latest.to_detail();
+            state.enrich_meeting_detail(&mut detail);
             Ok(serde_json::to_value(detail)?)
         }
         "meetings.importAudio" => {
@@ -874,5 +1139,210 @@ pub async fn handle(
             Ok(json!({ "ok": true, "paused": paused }))
         }
         _ => Err(BridgeError::new("Unhandled meetings bridge method")),
+    }
+}
+
+fn calendar_state_dto(state: &AppState) -> CalendarState {
+    let s = state.settings.snapshot();
+    state
+        .calendar
+        .load_state_excluding(s.meeting_use_calendar_hints, &s.meeting_timeline_hidden_event_ids)
+}
+
+fn active_live_calendar_event_id(state: &AppState) -> Option<String> {
+    state.meeting.lock().ok().and_then(|m| {
+        if matches!(
+            m.phase,
+            Some(MeetingPhase::Starting | MeetingPhase::Recording | MeetingPhase::Processing)
+        ) {
+            m.event_id.clone()
+        } else {
+            None
+        }
+    })
+}
+
+fn is_matching_calendar_event(event_id: &str, active_id: &str) -> bool {
+    event_id == active_id
+        || active_id.starts_with(&format!("{event_id}#"))
+        || event_id.starts_with(&format!("{active_id}#"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meetings::synthesizer::ExtractedActionItem;
+    use crate::paths::AppPaths;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn regenerate_commit_preserves_concurrent_personal_edits_and_action_completion() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path());
+        let state = AppState::new(paths, tokio::runtime::Handle::current()).unwrap();
+
+        let rec = MeetingRecord {
+            id: "m-regen".to_string(),
+            title: "Original Call".to_string(),
+            started_at: "2026-12-01T10:00:00Z".to_string(),
+            ended_at: Some("2026-12-01T10:30:00Z".to_string()),
+            scheduled_start: None,
+            scheduled_end: None,
+            duration_seconds: 1800.0,
+            word_count: 10,
+            app_name: None,
+            conferencing_url: None,
+            organizer: None,
+            calendar_name: None,
+            location: None,
+            calendar_account: None,
+            is_recurring: false,
+            summary: Some("Old notes".to_string()),
+            enhanced_notes: Some("Old notes".to_string()),
+            user_notes: Some("Initial note".to_string()),
+            post_meeting_notes: None,
+            action_items: vec![ActionItem {
+                id: Some("act-1".to_string()),
+                text: "Send recap".to_string(),
+                owner: None,
+                due: None,
+                done: false,
+                seconds: None,
+            }],
+            bookmarks: Vec::new(),
+            people: Vec::new(),
+            transcript_md: None,
+            refined_transcript_md: None,
+            speaker_aliases: HashMap::new(),
+            has_audio: false,
+            audio_path: None,
+            folder_id: None,
+            pinned: false,
+            template_id: None,
+            active_jsonl_path: None,
+            tags: Vec::new(),
+            enhanced_notes_engine: None,
+            calendar_event_id: None,
+            screen_scenes: Vec::new(),
+        };
+        state.store.insert_meeting(&rec).unwrap();
+
+        // While synthesis runs concurrently, user updates personal notes and toggles an action item.
+        crate::ui::dispatch_bridge_rpc(
+            Arc::clone(&state),
+            Surface::Main,
+            "meetings.update",
+            json!({
+                "id": "m-regen",
+                "customTitle": "Renamed During Regen",
+                "userNotes": "Saved personal notes during regen.",
+                "postMeetingNotes": "Post-meeting notes during regen.",
+                "expectedUserNotes": "Initial note",
+                "expectedPostMeetingNotes": ""
+            })
+            .as_object()
+            .unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        crate::ui::dispatch_bridge_rpc(
+            Arc::clone(&state),
+            Surface::Main,
+            "meetings.toggleActionItem",
+            json!({
+                "id": "m-regen",
+                "actionItemId": "act-1",
+                "text": "Send recap",
+                "done": true
+            })
+            .as_object()
+            .unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let synth = SynthesizedNotes {
+            summary: "Regenerated summary".to_string(),
+            enhanced_notes: "## Actions\n- [ ] Send recap\n".to_string(),
+            action_items: vec![ExtractedActionItem {
+                id: "act-1".to_string(),
+                text: "Send recap".to_string(),
+                owner: None,
+                due: None,
+                done: false,
+                seconds: None,
+            }],
+            engine_name: Some("local".to_string()),
+        };
+
+        let committed = commit_regenerated_meeting_notes(
+            &state.store,
+            "m-regen",
+            "engineering".to_string(),
+            synth,
+        )
+        .unwrap();
+        assert_eq!(committed.title, "Renamed During Regen");
+        assert_eq!(
+            committed.user_notes.as_deref(),
+            Some("Saved personal notes during regen.")
+        );
+        assert_eq!(
+            committed.post_meeting_notes.as_deref(),
+            Some("Post-meeting notes during regen.")
+        );
+        assert_eq!(committed.summary.as_deref(), Some("Regenerated summary"));
+        assert!(committed.action_items.first().is_some_and(|a| a.done));
+    }
+
+    #[test]
+    fn dismiss_does_not_close_companion_when_revision_changed() {
+        assert!(!should_close_companion_on_dismiss(
+            CompanionMode::Detect,
+            5,
+            Some(4),
+            false,
+            Some("ev-cal-a"),
+            false,
+            true,
+            false,
+            Surface::Companion,
+        ));
+        assert!(!should_close_companion_on_dismiss(
+            CompanionMode::Detect,
+            5,
+            Some(4),
+            false,
+            None,
+            false,
+            false,
+            false,
+            Surface::Companion,
+        ));
+        assert!(should_close_companion_on_dismiss(
+            CompanionMode::Detect,
+            4,
+            Some(4),
+            false,
+            Some("ev-cal-a"),
+            false,
+            true,
+            false,
+            Surface::Companion,
+        ));
+        assert!(!should_close_companion_on_dismiss(
+            CompanionMode::Detect,
+            4,
+            Some(4),
+            false,
+            Some("ev-cal-a"),
+            true,
+            true,
+            false,
+            Surface::Companion,
+        ));
     }
 }

@@ -1,120 +1,9 @@
 import AppKit
-import CoreGraphics
-
-enum FullScreenFrontmostDetector {
-    private static let ignoredBundleIDs: Set<String> = [
-        "com.apple.dock",
-        "com.apple.WindowManager",
-        "com.apple.controlcenter",
-        "com.apple.notificationcenterui",
-    ]
-
-    /// True when a normal-layer app window fills the entire display bounds
-    /// (covering the menu bar / dock area, as in macOS Full-Screen Spaces or
-    /// borderless full-screen presentations/video), or on notched MacBooks fills
-    /// the full screen area below the camera housing while the Dock still takes space.
-    nonisolated static func isWindowFrameFullScreen(
-        _ windowBounds: CGRect,
-        screenFrame: CGRect,
-        safeAreaTopInset: CGFloat = 0,
-        visibleFrame: CGRect? = nil
-    ) -> Bool {
-        guard screenFrame.width > 0, screenFrame.height > 0 else { return false }
-        let tolerance: CGFloat = 2
-        if windowBounds.width >= screenFrame.width - tolerance
-            && windowBounds.height >= screenFrame.height - tolerance {
-            return true
-        }
-        guard safeAreaTopInset > 0, let visibleFrame else { return false }
-        let belowNotchHeight = max(0, screenFrame.height - safeAreaTopInset)
-        let dockTakesSpace = visibleFrame.height < belowNotchHeight - 4
-            || visibleFrame.width < screenFrame.width - 4
-        guard dockTakesSpace else { return false }
-        return windowBounds.width >= screenFrame.width - tolerance
-            && windowBounds.height >= belowNotchHeight - tolerance
-    }
-
-    @MainActor
-    static func isFullScreenAppOnTop(
-        ownBundleIdentifier: String? = Bundle.main.bundleIdentifier,
-        systemPresentationOptions: NSApplication.PresentationOptions? = nil
-    ) -> Bool? {
-        let screens = NSScreen.screens
-        guard !screens.isEmpty else { return false }
-
-        let frontmostApp = NSWorkspace.shared.frontmostApplication
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-
-        let isOwnAppFrontmost = frontmostApp?.processIdentifier == ownPID
-            || (ownBundleIdentifier != nil && frontmostApp?.bundleIdentifier == ownBundleIdentifier)
-
-        let fallbackOptions = NSApp?.currentSystemPresentationOptions ?? []
-        let presentationOptions = systemPresentationOptions ?? fallbackOptions
-        if !isOwnAppFrontmost && presentationOptions.contains(.fullScreen) {
-            return true
-        }
-
-        let targetPID: pid_t?
-        if isOwnAppFrontmost {
-            targetPID = nil
-        } else if let frontmostApp,
-                  let bundleID = frontmostApp.bundleIdentifier,
-                  !ignoredBundleIDs.contains(bundleID) {
-            targetPID = frontmostApp.processIdentifier
-        } else {
-            targetPID = nil
-        }
-
-        guard let infoList = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-        ) as? [[String: Any]] else {
-            return nil
-        }
-
-        for entry in infoList {
-            guard let layer = entry[kCGWindowLayer as String] as? Int, layer == 0 else {
-                continue
-            }
-            guard let pid = entry[kCGWindowOwnerPID as String] as? pid_t, pid != ownPID else {
-                continue
-            }
-            if let targetPID, pid != targetPID {
-                continue
-            }
-            if let alpha = entry[kCGWindowAlpha as String] as? Double, alpha <= 0.01 {
-                continue
-            }
-            guard let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
-                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
-                  bounds.width > 100,
-                  bounds.height > 100 else {
-                continue
-            }
-
-            if screens.contains(where: {
-                isWindowFrameFullScreen(
-                    bounds,
-                    screenFrame: $0.frame,
-                    safeAreaTopInset: $0.safeAreaInsets.top,
-                    visibleFrame: $0.visibleFrame
-                )
-            }) {
-                return true
-            }
-        }
-
-        return false
-    }
-}
 
 @MainActor
 final class MeetingScratchpadWindowController {
 
     private weak var companionState: MeetingCompanionState?
-    private var workspaceObservers: [NSObjectProtocol] = []
-    private var appObservers: [NSObjectProtocol] = []
-    private var deferredFullScreenRecheckTask: Task<Void, Never>?
 
     weak var appState: AppState?
     private lazy var webCompanion = WebMeetingCompanionController()
@@ -135,13 +24,8 @@ final class MeetingScratchpadWindowController {
 
     var isVisible: Bool { webCompanion.isVisible }
 
-    deinit {
-        for observer in workspaceObservers {
-            NSWorkspace.shared.notificationCenter.removeObserver(observer)
-        }
-        for observer in appObservers {
-            NotificationCenter.default.removeObserver(observer)
-        }
+    func tearDownWebCompanionIfHidden() {
+        webCompanion.tearDownIfHidden()
     }
 
     func show(
@@ -194,7 +78,7 @@ final class MeetingScratchpadWindowController {
 
         guard let appState else { return }
         if appState.hostsMeetingIndicatorInBottomPill && (state.phase != .detecting || appState.hostsDetectedMeetingInGlassCircle) {
-            hideFloatingWindowOnly()
+            hideFloatingWindowOnly(clearPendingDetection: state.phase != .detecting)
             return
         }
         let mode: WebMeetingCompanionController.Mode = (state.phase == .detecting || state.phase == .error)
@@ -252,12 +136,13 @@ final class MeetingScratchpadWindowController {
         webCompanion.repositionForDisplayChange()
     }
 
-    func hideFloatingWindowOnly() {
-        removeFullScreenObservers()
-        pendingDetectedMeeting = nil
-        pendingStartDetected = nil
-        pendingStartNewDetected = nil
-        pendingDismissDetected = nil
+    func hideFloatingWindowOnly(clearPendingDetection: Bool = true) {
+        if clearPendingDetection {
+            pendingDetectedMeeting = nil
+            pendingStartDetected = nil
+            pendingStartNewDetected = nil
+            pendingDismissDetected = nil
+        }
         webActions = nil
         webCompanion.close()
     }
@@ -265,78 +150,5 @@ final class MeetingScratchpadWindowController {
     func close() {
         hideFloatingWindowOnly()
         companionState?.hide()
-    }
-
-    private func installFullScreenObserversIfNeeded() {
-        guard workspaceObservers.isEmpty && appObservers.isEmpty else { return }
-
-        let workspaceCenter = NSWorkspace.shared.notificationCenter
-        let spaceObserver = workspaceCenter.addObserver(
-            forName: NSWorkspace.activeSpaceDidChangeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleFullScreenEnvironmentChanged(scheduleFollowUp: true)
-            }
-        }
-        let appObserver = workspaceCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleFullScreenEnvironmentChanged(scheduleFollowUp: false)
-            }
-        }
-        workspaceObservers = [spaceObserver, appObserver]
-
-        let screenObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didChangeScreenParametersNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleFullScreenEnvironmentChanged(scheduleFollowUp: false)
-            }
-        }
-        appObservers = [screenObserver]
-    }
-
-    private func removeFullScreenObservers() {
-        deferredFullScreenRecheckTask?.cancel()
-        deferredFullScreenRecheckTask = nil
-        for observer in workspaceObservers {
-            NSWorkspace.shared.notificationCenter.removeObserver(observer)
-        }
-        workspaceObservers.removeAll()
-        for observer in appObservers {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        appObservers.removeAll()
-    }
-
-    private func handleFullScreenEnvironmentChanged(scheduleFollowUp: Bool) {
-        evaluateFullScreenAutoCollapse(animated: true)
-        guard scheduleFollowUp else { return }
-
-        deferredFullScreenRecheckTask?.cancel()
-        deferredFullScreenRecheckTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(280))
-            guard !Task.isCancelled else { return }
-            self?.evaluateFullScreenAutoCollapse(animated: true)
-        }
-    }
-
-    private func evaluateFullScreenAutoCollapse(animated: Bool) {
-        guard isVisible,
-              let state = companionState,
-              let isFullScreen = FullScreenFrontmostDetector.isFullScreenAppOnTop() else {
-            return
-        }
-
-        if state.applyFullScreenState(isFullScreen) {
-            setExpanded(state.isExpanded, animated: animated, userInitiated: false)
-        }
     }
 }

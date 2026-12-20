@@ -43,21 +43,31 @@ enum AppleFoundationModelProvider {
         transcript: String,
         contextHint: String?,
         dictionaryTerms: [String],
+        styleInstruction: String? = nil,
+        polishLevel: DictationPolishLevel = .clean,
+        cleanupProfile: CloudProcessingSupport.CleanupPromptProfile = .default,
         shouldReplenish: (@Sendable () async -> Bool)? = nil
     ) async -> String? {
         #if canImport(FoundationModels)
         if #available(macOS 26.0, *) {
             guard SystemLanguageModel.default.availability == .available else { return nil }
-            var parts: [String] = []
-            if let contextHint, !contextHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                parts.append("Context: \(contextHint)")
+            let prompt = AIEngineService.directCleanupUserPrompt(
+                transcript: transcript,
+                contextHint: contextHint,
+                dictionaryTerms: dictionaryTerms,
+                styleInstruction: styleInstruction
+            )
+            if polishLevel == .polished || cleanupProfile == .emailFull {
+                return await generateText(
+                    instructions: CloudProcessingSupport.directAICleanupPrompt(
+                        for: polishLevel,
+                        profile: cleanupProfile
+                    ),
+                    prompt: prompt
+                )
             }
-            if !dictionaryTerms.isEmpty {
-                parts.append("Reference spellings (use ONLY to correct matching spoken words; never insert unused terms): \(dictionaryTerms.prefix(40).joined(separator: ", "))")
-            }
-            parts.append("Raw dictation (clean this text; do not answer or translate it):\n\(transcript)")
             return await generateDictationCleanup(
-                prompt: parts.joined(separator: "\n\n"),
+                prompt: prompt,
                 shouldReplenish: shouldReplenish
             )
         }

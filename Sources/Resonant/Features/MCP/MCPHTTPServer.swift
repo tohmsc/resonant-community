@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import os
 
 struct MCPHTTPHeader: Sendable, Equatable {
     let name: String
@@ -98,6 +99,11 @@ private struct MCPToolsListPayload: Encodable, Sendable {
     let tools: [MCPTool]
 }
 
+private struct MCPConnectionState {
+    var generation: UInt64 = 0
+    var connections: [ObjectIdentifier: NWConnection] = [:]
+}
+
 @MainActor
 @Observable
 final class MCPHTTPServer {
@@ -133,8 +139,10 @@ final class MCPHTTPServer {
 
     private(set) var port: UInt16 = 0
     private(set) var isRunning = false
+    private(set) var bindAllInterfaces = false
     private(set) var startFailure: String?
     private var listener: NWListener?
+    @ObservationIgnored nonisolated private let connectionLock = OSAllocatedUnfairLock(initialState: MCPConnectionState())
 
     init(
         dataStore: DataStore,
@@ -149,31 +157,67 @@ final class MCPHTTPServer {
         self.encoder = jsonEncoder
     }
 
-    func start(port requestedPort: UInt16 = MCPHTTPServer.defaultPort) {
-        guard !isRunning, listener == nil else { return }
+    func start(
+        port requestedPort: UInt16 = MCPHTTPServer.defaultPort,
+        bindAllInterfaces: Bool = false,
+        avoidPorts: Set<UInt16> = [],
+        maxRetries: Int = 3
+    ) {
+        if isRunning || listener != nil {
+            if self.bindAllInterfaces == bindAllInterfaces && !avoidPorts.contains(self.port) {
+                return
+            }
+            stop()
+        }
+        self.bindAllInterfaces = bindAllInterfaces
         startFailure = nil
-        bind(port: requestedPort, isRetry: false)
+        let initialPort = avoidPorts.contains(requestedPort) ? 0 : requestedPort
+        bind(
+            port: initialPort,
+            bindAllInterfaces: bindAllInterfaces,
+            avoidPorts: avoidPorts,
+            retriesRemaining: max(0, maxRetries)
+        )
     }
 
     func stop() {
+        _ = retireAllConnections()
         let activeListener = listener
         listener = nil
         activeListener?.cancel()
         port = 0
         isRunning = false
+        bindAllInterfaces = false
         startFailure = nil
         removePortFile()
     }
 
-    private func bind(port requestedPort: UInt16, isRetry: Bool) {
+    private func bind(
+        port requestedPort: UInt16,
+        bindAllInterfaces: Bool,
+        avoidPorts: Set<UInt16>,
+        retriesRemaining: Int
+    ) {
+        let generation = retireAllConnections()
         do {
-            let newListener = try makeListener(port: requestedPort, isRetry: isRetry)
+            let newListener = try makeListener(
+                port: requestedPort,
+                bindAllInterfaces: bindAllInterfaces,
+                avoidPorts: avoidPorts,
+                generation: generation,
+                retriesRemaining: retriesRemaining
+            )
             self.listener = newListener
             newListener.start(queue: Self.networkQueue)
         } catch {
-            if !isRetry {
+            if retriesRemaining > 0 {
                 removePortFile()
-                bind(port: 0, isRetry: true)
+                bind(
+                    port: 0,
+                    bindAllInterfaces: bindAllInterfaces,
+                    avoidPorts: avoidPorts,
+                    retriesRemaining: retriesRemaining - 1
+                )
             } else {
                 isRunning = false
                 startFailure = "Failed to start MCP HTTP server: \(error.localizedDescription)"
@@ -181,8 +225,15 @@ final class MCPHTTPServer {
         }
     }
 
-    private func makeListener(port requestedPort: UInt16, isRetry: Bool) throws -> NWListener {
+    private func makeListener(
+        port requestedPort: UInt16,
+        bindAllInterfaces: Bool,
+        avoidPorts: Set<UInt16>,
+        generation: UInt64,
+        retriesRemaining: Int
+    ) throws -> NWListener {
         let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
         let endpointPort: NWEndpoint.Port
         if requestedPort == 0 {
             endpointPort = .any
@@ -196,11 +247,20 @@ final class MCPHTTPServer {
             }
             endpointPort = explicitPort
         }
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(
-            host: .ipv4(.loopback),
-            port: endpointPort
-        )
-        let newListener = try NWListener(using: params)
+        let newListener: NWListener
+        if bindAllInterfaces {
+            if requestedPort == 0 {
+                newListener = try NWListener(using: params)
+            } else {
+                newListener = try NWListener(using: params, on: endpointPort)
+            }
+        } else {
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(
+                host: .ipv4(.loopback),
+                port: endpointPort
+            )
+            newListener = try NWListener(using: params)
+        }
 
         newListener.stateUpdateHandler = { [weak self, weak newListener] state in
             Task { @MainActor [weak self, weak newListener] in
@@ -208,6 +268,26 @@ final class MCPHTTPServer {
                 switch state {
                 case .ready:
                     if let actualPort = newListener.port?.rawValue {
+                        if avoidPorts.contains(actualPort) {
+                            newListener.cancel()
+                            _ = self.retireAllConnections()
+                            self.listener = nil
+                            self.port = 0
+                            self.isRunning = false
+                            self.removePortFile()
+                            if retriesRemaining > 0 {
+                                self.bind(
+                                    port: 0,
+                                    bindAllInterfaces: bindAllInterfaces,
+                                    avoidPorts: avoidPorts,
+                                    retriesRemaining: retriesRemaining - 1
+                                )
+                            } else {
+                                self.startFailure =
+                                    "Unable to bind an MCP HTTP port not retired by pending Tailscale cleanup."
+                            }
+                            return
+                        }
                         self.port = actualPort
                         self.isRunning = true
                         self.startFailure = nil
@@ -219,8 +299,13 @@ final class MCPHTTPServer {
                     self.port = 0
                     self.isRunning = false
                     self.removePortFile()
-                    if !isRetry {
-                        self.bind(port: 0, isRetry: true)
+                    if retriesRemaining > 0 {
+                        self.bind(
+                            port: 0,
+                            bindAllInterfaces: bindAllInterfaces,
+                            avoidPorts: avoidPorts,
+                            retriesRemaining: retriesRemaining - 1
+                        )
                     } else {
                         self.startFailure = "Port unavailable: \(error.localizedDescription)"
                     }
@@ -234,8 +319,16 @@ final class MCPHTTPServer {
             }
         }
 
-        newListener.newConnectionHandler = { [weak self] connection in
-            self?.handleConnection(connection)
+        newListener.newConnectionHandler = { [weak self, weak newListener] connection in
+            if let boundPort = newListener?.port?.rawValue, avoidPorts.contains(boundPort) {
+                connection.cancel()
+                return
+            }
+            self?.handleConnection(
+                connection,
+                generation: generation,
+                restrictToPrivatePeers: bindAllInterfaces
+            )
         }
 
         return newListener
@@ -243,7 +336,15 @@ final class MCPHTTPServer {
 
     // MARK: - HTTP Routing & Streamable MCP Dispatch
 
-    func handleHTTPRequest(_ request: MCPHTTPParsedRequest) async -> MCPHTTPResponse {
+    func handleHTTPRequest(
+        _ request: MCPHTTPParsedRequest,
+        generation: UInt64? = nil
+    ) async -> MCPHTTPResponse {
+        if let generation, !isGenerationActive(generation) {
+            return Self.withCORSHeaders(
+                Self.jsonErrorResponse(status: 503, error: "MCP HTTP listener retired.")
+            )
+        }
         let response = await routeHTTPRequest(request)
         return Self.withCORSHeaders(response)
     }
@@ -393,8 +494,8 @@ final class MCPHTTPServer {
         }
 
         if secretPathToken == nil {
-            let bearer = Self.extractBearerToken(from: request.headers["authorization"])
-            let authResult = authStore.verifyBearerOrOAuthToken(bearer)
+            let credential = Self.extractAuthCredential(from: request.headers)
+            let authResult = authStore.verifyBearerOrOAuthToken(credential)
             guard authResult.authorized else {
                 return unauthorizedMCPResponse(headers: request.headers)
             }
@@ -598,7 +699,7 @@ final class MCPHTTPServer {
         let challenge = "Bearer realm=\"resonant-mcp\", resource_metadata=\"\(origin)/.well-known/oauth-protected-resource\""
         return Self.jsonErrorResponse(
             status: 401,
-            error: "Unauthorized. Authenticate via OAuth 2.1 or pass Authorization: Bearer <token>.",
+            error: "Unauthorized. Pass X-API-Key: <api-key>, Authorization: Bearer <api-key>, or authenticate via OAuth 2.1.",
             extraHeaders: [MCPHTTPHeader(name: "WWW-Authenticate", value: challenge)]
         )
     }
@@ -682,7 +783,7 @@ final class MCPHTTPServer {
             MCPHTTPHeader(name: "Access-Control-Allow-Methods", value: "GET, POST, DELETE, OPTIONS"),
             MCPHTTPHeader(
                 name: "Access-Control-Allow-Headers",
-                value: "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version"
+                value: "Authorization, X-API-Key, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version"
             ),
             MCPHTTPHeader(
                 name: "Access-Control-Expose-Headers",
@@ -699,14 +800,22 @@ final class MCPHTTPServer {
         return MCPHTTPResponse(status: response.status, headers: merged, body: response.body)
     }
 
-    private nonisolated static func extractBearerToken(from authHeader: String?) -> String {
-        guard let raw = authHeader?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty else {
-            return ""
+    private nonisolated static func extractAuthCredential(from headers: [String: String]) -> String {
+        if let rawAuth = headers["authorization"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawAuth.isEmpty {
+            let lower = rawAuth.lowercased()
+            for prefix in ["bearer ", "apikey "] where lower.hasPrefix(prefix) {
+                let value = String(rawAuth.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !value.isEmpty {
+                    return value
+                }
+            }
         }
-        let lower = raw.lowercased()
-        guard lower.hasPrefix("bearer ") else { return "" }
-        return String(raw.dropFirst("bearer ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rawApiKey = headers["x-api-key"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawApiKey.isEmpty {
+            return rawApiKey
+        }
+        return ""
     }
 
     private nonisolated static func validatedSessionID(from raw: String?) -> String? {
@@ -770,7 +879,7 @@ final class MCPHTTPServer {
 
         if let authority = sanitizedHost {
             let hostname = authorityHostname(authority)
-            let scheme = sanitizedProto ?? (isLoopbackHost(hostname) ? "http" : "https")
+            let scheme = sanitizedProto ?? (isPrivateOrLocalHost(hostname) ? "http" : "https")
             return "\(scheme)://\(authority)"
         }
 
@@ -821,16 +930,179 @@ final class MCPHTTPServer {
         return lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower == "[::1]"
     }
 
-    // MARK: - Socket Connection Handling & HTTP/1.1 Parser
-
-    private nonisolated func handleConnection(_ connection: NWConnection) {
-        connection.start(queue: Self.networkQueue)
-        receiveHeaders(connection: connection, accumulated: Data())
+    nonisolated static func parseIPv4Octets(_ host: String) -> (UInt8, UInt8, UInt8, UInt8)? {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        guard let a = UInt8(parts[0]),
+              let b = UInt8(parts[1]),
+              let c = UInt8(parts[2]),
+              let d = UInt8(parts[3]) else {
+            return nil
+        }
+        return (a, b, c, d)
     }
 
-    private nonisolated func receiveHeaders(connection: NWConnection, accumulated: Data) {
+    nonisolated static func isRFC1918PrivateIPv4(_ octets: (UInt8, UInt8, UInt8, UInt8)) -> Bool {
+        let (a, b, _, _) = octets
+        return a == 10 || (a == 172 && (16...31).contains(b)) || (a == 192 && b == 168)
+    }
+
+    nonisolated static func isPrivateIPv4(_ octets: (UInt8, UInt8, UInt8, UInt8)) -> Bool {
+        isRFC1918PrivateIPv4(octets) || isTailscaleCGNAT(octets) || octets.0 == 127
+    }
+
+    nonisolated static func isTailscaleCGNAT(_ octets: (UInt8, UInt8, UInt8, UInt8)) -> Bool {
+        octets.0 == 100 && (64...127).contains(octets.1)
+    }
+
+    nonisolated private static func isAllowedLANIPv4Octets(_ octets: (UInt8, UInt8, UInt8, UInt8)) -> Bool {
+        octets.0 == 127
+            || isRFC1918PrivateIPv4(octets)
+            || isTailscaleCGNAT(octets)
+            || (octets.0 == 169 && octets.1 == 254)
+    }
+
+    nonisolated private static func isAllowedLANIPv6(_ addr: IPv6Address) -> Bool {
+        if addr.isIPv4Mapped, let mapped = addr.asIPv4 {
+            let bytes = Array(mapped.rawValue)
+            guard bytes.count == 4 else { return false }
+            return isAllowedLANIPv4Octets((bytes[0], bytes[1], bytes[2], bytes[3]))
+        }
+        let bytes = Array(addr.rawValue)
+        guard bytes.count == 16 else { return false }
+        let isLoopback = bytes.prefix(15).allSatisfy { $0 == 0 } && bytes[15] == 1
+        let isULA = (bytes[0] & 0xfe) == 0xfc
+        let isLinkLocal = bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80
+        return isLoopback || isULA || isLinkLocal
+    }
+
+    nonisolated static func isAllowedLANPeerIPString(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let unwrapped: String
+        if trimmed.hasPrefix("["), let close = trimmed.firstIndex(of: "]") {
+            unwrapped = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
+        } else {
+            unwrapped = trimmed
+        }
+        let clean = unwrapped
+            .split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false)
+            .first
+            .map(String.init) ?? unwrapped
+        if let octets = parseIPv4Octets(clean) {
+            return isAllowedLANIPv4Octets(octets)
+        }
+        if let v6 = IPv6Address(clean) {
+            return isAllowedLANIPv6(v6)
+        }
+        return false
+    }
+
+    nonisolated static func isAllowedLANPeerEndpoint(_ endpoint: NWEndpoint) -> Bool {
+        switch endpoint {
+        case .hostPort(let host, _):
+            switch host {
+            case .ipv4(let addr):
+                let bytes = Array(addr.rawValue)
+                guard bytes.count == 4 else { return false }
+                return isAllowedLANIPv4Octets((bytes[0], bytes[1], bytes[2], bytes[3]))
+            case .ipv6(let addr):
+                return isAllowedLANIPv6(addr)
+            case .name(let name, _):
+                return isAllowedLANPeerIPString(name) || isLoopbackHost(name)
+            @unknown default:
+                return false
+            }
+        default:
+            return false
+        }
+    }
+
+    nonisolated static func isPrivateOrLocalHost(_ hostname: String) -> Bool {
+        let lower = hostname.lowercased()
+        if isLoopbackHost(lower) || lower.hasSuffix(".local") {
+            return true
+        }
+        if let octets = parseIPv4Octets(lower) {
+            return isPrivateIPv4(octets)
+        }
+        return false
+    }
+
+    // MARK: - Socket Connection Handling & HTTP/1.1 Parser
+
+    nonisolated var currentListenerGeneration: UInt64 {
+        connectionLock.withLock { $0.generation }
+    }
+
+    nonisolated func isGenerationActive(_ generation: UInt64) -> Bool {
+        connectionLock.withLock { $0.generation == generation }
+    }
+
+    private nonisolated func retireAllConnections() -> UInt64 {
+        let (nextGeneration, activeConnections) = connectionLock.withLock { state -> (UInt64, [NWConnection]) in
+            state.generation &+= 1
+            let drained = Array(state.connections.values)
+            state.connections.removeAll()
+            return (state.generation, drained)
+        }
+        for connection in activeConnections {
+            connection.cancel()
+        }
+        return nextGeneration
+    }
+
+    private nonisolated func registerConnection(_ connection: NWConnection, forGeneration generation: UInt64) -> Bool {
+        connectionLock.withLock { state in
+            guard state.generation == generation else { return false }
+            state.connections[ObjectIdentifier(connection)] = connection
+            return true
+        }
+    }
+
+    private nonisolated func unregisterConnection(_ connection: NWConnection) {
+        _ = connectionLock.withLock { state in
+            state.connections.removeValue(forKey: ObjectIdentifier(connection))
+        }
+    }
+
+    private nonisolated func closeConnection(_ connection: NWConnection) {
+        unregisterConnection(connection)
+        connection.cancel()
+    }
+
+    private nonisolated func handleConnection(
+        _ connection: NWConnection,
+        generation: UInt64,
+        restrictToPrivatePeers: Bool = false
+    ) {
+        if restrictToPrivatePeers && !Self.isAllowedLANPeerEndpoint(connection.endpoint) {
+            connection.cancel()
+            return
+        }
+        guard registerConnection(connection, forGeneration: generation) else {
+            connection.cancel()
+            return
+        }
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .cancelled, .failed:
+                self?.unregisterConnection(connection)
+            default:
+                break
+            }
+        }
+        connection.start(queue: Self.networkQueue)
+        receiveHeaders(connection: connection, accumulated: Data(), generation: generation)
+    }
+
+    private nonisolated func receiveHeaders(connection: NWConnection, accumulated: Data, generation: UInt64) {
+        guard isGenerationActive(generation) else {
+            closeConnection(connection)
+            return
+        }
         connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, isComplete, error in
-            guard let self else {
+            guard let self, self.isGenerationActive(generation) else {
+                self?.unregisterConnection(connection)
                 connection.cancel()
                 return
             }
@@ -860,7 +1132,8 @@ final class MCPHTTPServer {
                     connection: connection,
                     head: parsedHead,
                     initialBody: initialBody,
-                    isComplete: isComplete
+                    isComplete: isComplete,
+                    generation: generation
                 )
                 return
             }
@@ -873,7 +1146,7 @@ final class MCPHTTPServer {
                 self.sendErrorAndClose(connection: connection, status: 400, message: "Malformed HTTP request")
                 return
             }
-            self.receiveHeaders(connection: connection, accumulated: buffer)
+            self.receiveHeaders(connection: connection, accumulated: buffer, generation: generation)
         }
     }
 
@@ -881,17 +1154,28 @@ final class MCPHTTPServer {
         connection: NWConnection,
         head: MCPParsedHTTPHead,
         initialBody: Data,
-        isComplete: Bool
+        isComplete: Bool,
+        generation: UInt64
     ) {
+        guard isGenerationActive(generation) else {
+            closeConnection(connection)
+            return
+        }
         let method = head.method.uppercased()
         if method == "GET" || method == "DELETE" || method == "OPTIONS" {
-            dispatchParsedRequest(head: head, body: Data(), connection: connection)
+            dispatchParsedRequest(head: head, body: Data(), connection: connection, generation: generation)
             return
         }
 
         let transferEncoding = (head.headers["transfer-encoding"] ?? "").lowercased()
         if transferEncoding.contains("chunked") {
-            processChunkedBuffer(connection: connection, head: head, buffer: initialBody, isComplete: isComplete)
+            processChunkedBuffer(
+                connection: connection,
+                head: head,
+                buffer: initialBody,
+                isComplete: isComplete,
+                generation: generation
+            )
             return
         }
 
@@ -906,25 +1190,37 @@ final class MCPHTTPServer {
         }
         if contentLength == 0 || initialBody.count >= contentLength {
             let bodyData = contentLength > 0 ? Data(initialBody.prefix(contentLength)) : Data()
-            dispatchParsedRequest(head: head, body: bodyData, connection: connection)
+            dispatchParsedRequest(head: head, body: bodyData, connection: connection, generation: generation)
             return
         }
         if isComplete {
             sendErrorAndClose(connection: connection, status: 400, message: "Incomplete request body")
             return
         }
-        receiveFixedBody(connection: connection, head: head, accumulated: initialBody, expectedLength: contentLength)
+        receiveFixedBody(
+            connection: connection,
+            head: head,
+            accumulated: initialBody,
+            expectedLength: contentLength,
+            generation: generation
+        )
     }
 
     private nonisolated func receiveFixedBody(
         connection: NWConnection,
         head: MCPParsedHTTPHead,
         accumulated: Data,
-        expectedLength: Int
+        expectedLength: Int,
+        generation: UInt64
     ) {
+        guard isGenerationActive(generation) else {
+            closeConnection(connection)
+            return
+        }
         let remaining = expectedLength - accumulated.count
         connection.receive(minimumIncompleteLength: 1, maximumLength: min(remaining, 65_536)) { [weak self] data, _, isComplete, error in
-            guard let self else {
+            guard let self, self.isGenerationActive(generation) else {
+                self?.unregisterConnection(connection)
                 connection.cancel()
                 return
             }
@@ -940,7 +1236,8 @@ final class MCPHTTPServer {
                 self.dispatchParsedRequest(
                     head: head,
                     body: Data(buffer.prefix(expectedLength)),
-                    connection: connection
+                    connection: connection,
+                    generation: generation
                 )
                 return
             }
@@ -952,7 +1249,8 @@ final class MCPHTTPServer {
                 connection: connection,
                 head: head,
                 accumulated: buffer,
-                expectedLength: expectedLength
+                expectedLength: expectedLength,
+                generation: generation
             )
         }
     }
@@ -961,11 +1259,16 @@ final class MCPHTTPServer {
         connection: NWConnection,
         head: MCPParsedHTTPHead,
         buffer: Data,
-        isComplete: Bool
+        isComplete: Bool,
+        generation: UInt64
     ) {
+        guard isGenerationActive(generation) else {
+            closeConnection(connection)
+            return
+        }
         switch Self.decodeChunkedBody(buffer, maxBytes: Self.maxBodyBytes) {
         case .complete(let body):
-            dispatchParsedRequest(head: head, body: body, connection: connection)
+            dispatchParsedRequest(head: head, body: body, connection: connection, generation: generation)
         case .payloadTooLarge:
             sendErrorAndClose(connection: connection, status: 413, message: "Request body too large")
         case .malformed:
@@ -979,17 +1282,23 @@ final class MCPHTTPServer {
                 sendErrorAndClose(connection: connection, status: 413, message: "Request body too large")
                 return
             }
-            receiveMoreChunkedBody(connection: connection, head: head, accumulated: buffer)
+            receiveMoreChunkedBody(connection: connection, head: head, accumulated: buffer, generation: generation)
         }
     }
 
     private nonisolated func receiveMoreChunkedBody(
         connection: NWConnection,
         head: MCPParsedHTTPHead,
-        accumulated: Data
+        accumulated: Data,
+        generation: UInt64
     ) {
+        guard isGenerationActive(generation) else {
+            closeConnection(connection)
+            return
+        }
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, isComplete, error in
-            guard let self else {
+            guard let self, self.isGenerationActive(generation) else {
+                self?.unregisterConnection(connection)
                 connection.cancel()
                 return
             }
@@ -1001,14 +1310,21 @@ final class MCPHTTPServer {
             if let data, !data.isEmpty {
                 buffer.append(data)
             }
-            self.processChunkedBuffer(connection: connection, head: head, buffer: buffer, isComplete: isComplete)
+            self.processChunkedBuffer(
+                connection: connection,
+                head: head,
+                buffer: buffer,
+                isComplete: isComplete,
+                generation: generation
+            )
         }
     }
 
     private nonisolated func dispatchParsedRequest(
         head: MCPParsedHTTPHead,
         body: Data,
-        connection: NWConnection
+        connection: NWConnection,
+        generation: UInt64
     ) {
         let request = MCPHTTPParsedRequest(
             method: head.method,
@@ -1022,7 +1338,15 @@ final class MCPHTTPServer {
                 connection.cancel()
                 return
             }
-            let response = await self.handleHTTPRequest(request)
+            guard self.isRunning, self.isGenerationActive(generation) else {
+                self.closeConnection(connection)
+                return
+            }
+            let response = await self.handleHTTPRequest(request, generation: generation)
+            guard self.isRunning, self.isGenerationActive(generation) else {
+                self.closeConnection(connection)
+                return
+            }
             self.sendRawResponse(connection: connection, response: response)
         }
     }
@@ -1050,7 +1374,8 @@ final class MCPHTTPServer {
         var payload = Data(lines.joined(separator: "\r\n").utf8)
         payload.append(response.body)
 
-        connection.send(content: payload, completion: .contentProcessed { _ in
+        connection.send(content: payload, completion: .contentProcessed { [weak self] _ in
+            self?.unregisterConnection(connection)
             connection.cancel()
         })
     }

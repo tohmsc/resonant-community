@@ -28,14 +28,16 @@ enum MeetingMarkdownExporter {
         for session: CompletedMeetingSession,
         title: String? = nil,
         summary: String? = nil,
-        speakerAliases: MeetingSpeakerAliasMap = [:],
+        speakerAliases: MeetingSpeakerAliasMap? = nil,
         enhancedNotes: String? = nil,
         actionItems: [MeetingActionItem] = [],
         bookmarks: [MeetingBookmark] = [],
         templateID: String? = nil,
-        folderID: String? = nil
+        folderID: String? = nil,
+        userNotes: String? = nil,
+        postMeetingNotes: String? = nil
     ) -> String {
-        let resolvedSpeakerAliases = speakerAliases.isEmpty ? session.speakerAliases : speakerAliases
+        let resolvedSpeakerAliases = speakerAliases ?? session.speakerAliases
         let resolvedBookmarks = bookmarks.isEmpty ? session.bookmarks : bookmarks
         let resolvedTemplateID = templateID ?? session.selectedTemplateID
         var md = frontmatter(
@@ -86,15 +88,17 @@ enum MeetingMarkdownExporter {
 
         md += transcript(for: session, speakerAliases: resolvedSpeakerAliases)
 
-        if !session.liveNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let effectiveUserNotes = (userNotes ?? session.liveNotes).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !effectiveUserNotes.isEmpty {
             md += "\n## Notes\n\n"
-            md += session.liveNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+            md += effectiveUserNotes
             md += "\n"
         }
 
-        if !session.postMeetingNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let effectivePostNotes = (postMeetingNotes ?? session.postMeetingNotes).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !effectivePostNotes.isEmpty {
             md += "\n## Post-Meeting Notes\n\n"
-            md += session.postMeetingNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+            md += effectivePostNotes
             md += "\n"
         }
 

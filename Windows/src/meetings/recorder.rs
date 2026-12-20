@@ -50,6 +50,12 @@ pub struct CompanionState {
     pub dock_fraction: f64,
     pub dock_is_right: bool,
     pub dismissed_until_new_meeting: bool,
+    /// Monotonic revision bumped whenever `set_mode` applies a mode change so stale host
+    /// events / creation failures never clobber a newer Companion state.
+    pub revision: u64,
+    /// Subject stored when `ShowJoinPrompt` opens `CompanionMode::Detect` so host creation
+    /// failures can still surface a one-shot toast without duplicating normal presentation.
+    pub pending_detect_fallback_subject: Option<String>,
 }
 
 impl Default for CompanionState {
@@ -59,6 +65,8 @@ impl Default for CompanionState {
             dock_fraction: 0.62,
             dock_is_right: true,
             dismissed_until_new_meeting: false,
+            revision: 0,
+            pending_detect_fallback_subject: None,
         }
     }
 }
@@ -67,8 +75,12 @@ impl CompanionState {
     pub fn set_mode(&mut self, requested: &str) -> CompanionMode {
         if let Some(m) = CompanionMode::from_wire(requested) {
             self.mode = m;
+            self.revision = self.revision.wrapping_add(1);
             if matches!(m, CompanionMode::Closed | CompanionMode::Dock) {
                 self.dismissed_until_new_meeting = true;
+            }
+            if m != CompanionMode::Detect {
+                self.pending_detect_fallback_subject = None;
             }
         }
         self.mode
@@ -141,6 +153,10 @@ pub struct SavedFolderSummary {
     pub id: String,
     pub name: String,
     pub count: usize,
+    pub built_in: bool,
+    pub origin: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emoji: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -237,6 +253,7 @@ pub struct PendingMeetingRetry {
     pub mixed_16k: Vec<f32>,
     pub wav_path: Option<std::path::PathBuf>,
     pub screen_scenes: Vec<crate::meetings::screen_context::MeetingScreenScene>,
+    pub captured_prompt_identity: Option<crate::meetings::PromptIdentity>,
 }
 
 impl std::fmt::Debug for PendingMeetingRetry {
@@ -282,7 +299,10 @@ pub struct MeetingRecorderState {
     pub mic_name: Option<String>,
     pub error_message: Option<String>,
     pub pending_retry: Option<PendingMeetingRetry>,
+    pub captured_prompt_identity: Option<crate::meetings::PromptIdentity>,
+    pub start_generation: u64,
     pub cancel_requested: bool,
+    pub start_cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub auto_stop_at: Option<chrono::DateTime<chrono::Utc>>,
     pub auto_stop_reason: Option<String>,
     pub last_auto_stopped: Option<(std::time::Instant, String, String)>,
@@ -336,7 +356,10 @@ impl Default for MeetingRecorderState {
             mic_name: None,
             error_message: None,
             pending_retry: None,
+            captured_prompt_identity: None,
+            start_generation: 0,
             cancel_requested: false,
+            start_cancel_flag: None,
             auto_stop_at: None,
             auto_stop_reason: None,
             last_auto_stopped: None,
@@ -364,6 +387,11 @@ impl MeetingRecorderState {
         matches!(self.phase, Some(MeetingPhase::Recording))
     }
 
+    pub fn is_capturing_or_starting(&self) -> bool {
+        matches!(self.phase, Some(MeetingPhase::Recording))
+            || (self.phase == Some(MeetingPhase::Starting) && !self.cancel_requested)
+    }
+
     pub fn is_active_or_starting(&self) -> bool {
         matches!(
             self.phase,
@@ -379,7 +407,9 @@ impl MeetingRecorderState {
         self.continuation_seed = None;
         self.tracked_process_hint = None;
         self.observed_tracked_app_audio = false;
+        self.captured_prompt_identity = None;
         self.cancel_requested = false;
+        self.start_cancel_flag = None;
         self.auto_stop_at = None;
         self.auto_stop_reason = None;
         self.auto_started = false;
@@ -392,12 +422,26 @@ impl MeetingRecorderState {
         self.screen_scenes.clear();
     }
 
+    /// Signals cancellation for an in-flight `Starting` session and propagates it to
+    /// any active audio-device initialization worker.
+    pub fn request_start_cancel(&mut self) {
+        self.cancel_requested = true;
+        if let Some(ref flag) = self.start_cancel_flag {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// Resets session state back to idle while keeping `last_auto_stopped` so a quick resume can
     /// emit `meeting_resumed_after_auto_stop`.
     pub fn reset_to_idle(&mut self) {
+        if let Some(ref flag) = self.start_cancel_flag {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let last_auto_stopped = self.last_auto_stopped.take();
+        let start_generation = self.start_generation;
         *self = Self {
             last_auto_stopped,
+            start_generation,
             ..Self::default()
         };
     }
@@ -442,7 +486,9 @@ impl MeetingRecorderState {
         self.screen_scenes.clear();
         self.error_message = None;
         self.pending_retry = None;
+        self.captured_prompt_identity = None;
         self.cancel_requested = false;
+        self.start_cancel_flag = None;
         self.auto_stop_at = None;
         self.auto_stop_reason = None;
         self.auto_started = false;
@@ -500,7 +546,9 @@ impl MeetingRecorderState {
         self.continuing_meeting_title = None;
         self.error_message = None;
         self.pending_retry = None;
+        self.captured_prompt_identity = None;
         self.cancel_requested = false;
+        self.start_cancel_flag = None;
         self.auto_stop_at = None;
         self.auto_started = false;
         self.suppress_auto_stop = false;
@@ -585,6 +633,9 @@ impl MeetingRecorderState {
 
     pub fn snapshot(&self, available_mics: Vec<MicSummary>) -> Option<LiveMeetingSnapshot> {
         let phase = self.phase?;
+        if phase == MeetingPhase::Starting && self.cancel_requested {
+            return None;
+        }
         let active = self.active_seconds();
         let clock_started = if phase == MeetingPhase::Recording && !self.paused {
             Some((chrono::Utc::now() - chrono::Duration::milliseconds((active * 1000.0) as i64)).to_rfc3339())
@@ -673,5 +724,12 @@ mod tests {
         st.phase = Some(MeetingPhase::Starting);
         assert!(!st.is_recording());
         assert!(st.is_active_or_starting());
+        assert!(st.is_capturing_or_starting());
+        assert!(st.snapshot(Vec::new()).is_some());
+
+        // Cancelling during startup immediately drops UI capture visibility & snapshot.
+        st.cancel_requested = true;
+        assert!(!st.is_capturing_or_starting());
+        assert!(st.snapshot(Vec::new()).is_none());
     }
 }

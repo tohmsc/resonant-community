@@ -158,33 +158,49 @@ final class MeetingContextDetectorTests: XCTestCase {
         XCTAssertFalse(MeetingContextDetector.canHostMeeting(bundleID: "com.apple.TextEdit"))
     }
 
-    func testShouldPromptSuppressesRepeatWithinCooldown() {
-        let now = Date()
+    @MainActor
+    func testShouldPromptSuppressesRepeatWithinCooldown() async {
+        let detector = MeetingContextDetector(
+            contextExtractor: ContextExtractor(),
+            settingsManager: SettingsManager.shared,
+            audioSignalSource: MockMeetingAudioSignalSource(),
+            cameraSignalSource: MockMeetingCameraSignalSource(),
+            calendarHintSource: EmptyMeetingCalendarHintSource(),
+            runningApplications: { .init(applications: [], frontmostBundleID: nil) },
+            audioDetectionDebounceNanoseconds: 10_000_000
+        )
+        var promptCount = 0
+        detector.onMeetingDetected = { _ in
+            promptCount += 1
+        }
 
-        XCTAssertFalse(
-            MeetingContextDetector.shouldPrompt(
-                signature: "zoom|weekly-sync",
-                lastSignature: "zoom|weekly-sync",
-                lastPromptedAt: now.addingTimeInterval(-60),
-                now: now
-            )
+        let now = Date(timeIntervalSince1970: 10_000)
+        let zoomMeeting = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "us.zoom.xos", name: "Zoom"),
+            windowTitle: "Weekly sync",
+            browserURL: "https://zoom.us/j/123456789",
+            calendarHint: nil,
+            autoStartEligible: true
         )
-        XCTAssertTrue(
-            MeetingContextDetector.shouldPrompt(
-                signature: "zoom|weekly-sync",
-                lastSignature: "zoom|weekly-sync",
-                lastPromptedAt: now.addingTimeInterval(-(16 * 60)),
-                now: now
-            )
+        let teamsMeeting = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "com.microsoft.teams2", name: "Microsoft Teams"),
+            windowTitle: "Customer call",
+            browserURL: nil,
+            calendarHint: nil,
+            autoStartEligible: true
         )
-        XCTAssertTrue(
-            MeetingContextDetector.shouldPrompt(
-                signature: "teams|customer-call",
-                lastSignature: "zoom|weekly-sync",
-                lastPromptedAt: now,
-                now: now
-            )
-        )
+
+        await detector.deliverPromptIfNeeded(for: zoomMeeting, now: now)
+        XCTAssertEqual(promptCount, 1)
+
+        await detector.deliverPromptIfNeeded(for: zoomMeeting, now: now.addingTimeInterval(60))
+        XCTAssertEqual(promptCount, 1, "Same call within 15-minute cooldown must stay suppressed")
+
+        await detector.deliverPromptIfNeeded(for: teamsMeeting, now: now.addingTimeInterval(60))
+        XCTAssertEqual(promptCount, 2, "Distinct app/call must still prompt within another call's cooldown")
+
+        await detector.deliverPromptIfNeeded(for: zoomMeeting, now: now.addingTimeInterval(16 * 60))
+        XCTAssertEqual(promptCount, 3, "Expired 15-minute cooldown must allow re-prompting")
     }
 
     func testLifecycleSignalTreatsBackgroundNativeMissAsAmbiguous() {
@@ -779,32 +795,54 @@ final class MeetingContextDetectorTests: XCTestCase {
         XCTAssertEqual(arcMeeting.promptSuppressionKey, "url|https://meet.google.com/abc-defg-hij")
     }
 
+    @MainActor
     func testShouldSuppressDismissedPromptOnlyForMatchingKeyBeforeExpiry() {
+        let detector = MeetingContextDetector(
+            contextExtractor: ContextExtractor(),
+            settingsManager: SettingsManager.shared,
+            audioSignalSource: MockMeetingAudioSignalSource(),
+            cameraSignalSource: MockMeetingCameraSignalSource(),
+            calendarHintSource: EmptyMeetingCalendarHintSource(),
+            runningApplications: { .init(applications: [], frontmostBundleID: nil) },
+            audioDetectionDebounceNanoseconds: 10_000_000
+        )
         let now = Date(timeIntervalSince1970: 1_000)
+        let dismissedMeeting = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "us.zoom.xos", name: "Zoom"),
+            windowTitle: "Event A",
+            browserURL: nil,
+            calendarHint: MeetingCalendarHint(
+                id: "abc",
+                title: "Event A",
+                startDate: now,
+                endDate: now.addingTimeInterval(600),
+                searchableText: "event a"
+            ),
+            autoStartEligible: true
+        )
+        let otherCalendarMeeting = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "us.zoom.xos", name: "Zoom"),
+            windowTitle: "Event B",
+            browserURL: nil,
+            calendarHint: MeetingCalendarHint(
+                id: "different",
+                title: "Event B",
+                startDate: now,
+                endDate: now.addingTimeInterval(600),
+                searchableText: "event b"
+            ),
+            autoStartEligible: true
+        )
 
+        detector.recordPromptDismissal(for: dismissedMeeting, now: now)
         XCTAssertTrue(
-            MeetingContextDetector.shouldSuppressDismissedPrompt(
-                suppressionKey: "calendar|abc",
-                dismissedPromptKey: "calendar|abc",
-                dismissedUntil: now.addingTimeInterval(300),
-                now: now
-            )
+            detector.shouldSuppressDismissedPrompt(for: dismissedMeeting, now: now.addingTimeInterval(300))
         )
         XCTAssertFalse(
-            MeetingContextDetector.shouldSuppressDismissedPrompt(
-                suppressionKey: "calendar|abc",
-                dismissedPromptKey: "calendar|different",
-                dismissedUntil: now.addingTimeInterval(300),
-                now: now
-            )
+            detector.shouldSuppressDismissedPrompt(for: otherCalendarMeeting, now: now.addingTimeInterval(300))
         )
         XCTAssertFalse(
-            MeetingContextDetector.shouldSuppressDismissedPrompt(
-                suppressionKey: "calendar|abc",
-                dismissedPromptKey: "calendar|abc",
-                dismissedUntil: now.addingTimeInterval(-1),
-                now: now
-            )
+            detector.shouldSuppressDismissedPrompt(for: dismissedMeeting, now: now.addingTimeInterval(3 * 60 * 60))
         )
     }
 
@@ -2775,6 +2813,523 @@ final class MeetingContextDetectorTests: XCTestCase {
         )
         XCTAssertFalse(teamsA.isSameCall(as: teamsB))
         XCTAssertTrue(teamsA.isSameCall(as: teamsGeneric))
+    }
+
+    @MainActor
+    func testWindowTitleTicksAndAlternatingSignalsDoNotSpamCallNotifications() async {
+        let settings = SettingsManager.shared
+        let previousRecording = settings.meetingRecordingEnabled
+        let previousPrompt = settings.meetingJoinPromptEnabled
+        let previousAutoStart = settings.meetingAutoStartEnabled
+        let previousCalendar = settings.meetingUseCalendarHints
+        defer {
+            settings.meetingRecordingEnabled = previousRecording
+            settings.meetingJoinPromptEnabled = previousPrompt
+            settings.meetingAutoStartEnabled = previousAutoStart
+            settings.meetingUseCalendarHints = previousCalendar
+        }
+        settings.meetingRecordingEnabled = true
+        settings.meetingJoinPromptEnabled = true
+        settings.meetingAutoStartEnabled = false
+        settings.meetingUseCalendarHints = false
+
+        let audioSource = MockMeetingAudioSignalSource(
+            initialActive: false,
+            initialProcesses: []
+        )
+        let detector = MeetingContextDetector(
+            contextExtractor: ContextExtractor(),
+            settingsManager: settings,
+            audioSignalSource: audioSource,
+            cameraSignalSource: MockMeetingCameraSignalSource(),
+            calendarHintSource: EmptyMeetingCalendarHintSource(),
+            runningApplications: { .init(applications: [], frontmostBundleID: nil) },
+            audioDetectionDebounceNanoseconds: 10_000_000
+        )
+        defer { detector.stop() }
+
+        var promptCount = 0
+        detector.onMeetingDetected = { _ in
+            promptCount += 1
+        }
+        detector.start()
+
+        // Ticking window titles every second on a browser messaging call (no room URL) must prompt once.
+        for second in 1...5 {
+            var whatsappContext = ContextExtractor.Context()
+            whatsappContext.appName = "Google Chrome"
+            whatsappContext.bundleId = "com.google.Chrome"
+            whatsappContext.windowTitle = "WhatsApp (00:0\(second))"
+            whatsappContext.browserURL = "https://web.whatsapp.com/"
+            whatsappContext.visibleTextSnippets = ["Alex", "Mute", "End call"]
+            await detector.evaluateExtractedContext(whatsappContext)
+        }
+        XCTAssertEqual(promptCount, 1, "Ticking call timer in window title must not re-prompt every second")
+
+        // Same Chrome bundle holding mic fallback after switching to an unrelated tab must not prompt a second time.
+        audioSource.emitProcesses(["com.google.Chrome.helper"])
+        try? await Task.sleep(for: .milliseconds(100))
+        var gmailContext = ContextExtractor.Context()
+        gmailContext.appName = "Google Chrome"
+        gmailContext.bundleId = "com.google.Chrome"
+        gmailContext.windowTitle = "Inbox"
+        gmailContext.browserURL = "https://mail.google.com/mail/u/0/#inbox"
+        await detector.evaluateExtractedContext(gmailContext)
+        XCTAssertEqual(promptCount, 1, "Fallback mic sighting for already-prompted browser call must stay suppressed")
+
+        // Switching back to WhatsApp tab or dismissing and switching apps must not clear dismissal or spam.
+        let activeMeeting = try? XCTUnwrap(detector.currentMeeting)
+        if let activeMeeting {
+            detector.recordPromptDismissal(for: activeMeeting)
+        }
+        await detector.evaluateExtractedContext(gmailContext)
+        var whatsappTick6 = ContextExtractor.Context()
+        whatsappTick6.appName = "Google Chrome"
+        whatsappTick6.bundleId = "com.google.Chrome"
+        whatsappTick6.windowTitle = "WhatsApp (00:06)"
+        whatsappTick6.browserURL = "https://web.whatsapp.com/"
+        whatsappTick6.visibleTextSnippets = ["Alex", "Mute", "End call"]
+        await detector.evaluateExtractedContext(whatsappTick6)
+        XCTAssertEqual(promptCount, 1, "Dismissal and cooldown must persist across tab switches")
+    }
+
+    func testPromptSignatureIgnoresVolatileWindowTitleInNativeAndMessagingCalls() {
+        let zoom1 = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "us.zoom.xos", name: "Zoom"),
+            windowTitle: "Zoom Meeting 00:01",
+            browserURL: nil,
+            calendarHint: nil,
+            autoStartEligible: true
+        )
+        let zoom2 = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "us.zoom.xos", name: "Zoom"),
+            windowTitle: "Zoom Meeting 00:02 - Alex speaking",
+            browserURL: nil,
+            calendarHint: nil,
+            autoStartEligible: true
+        )
+        XCTAssertEqual(zoom1.promptSignature, zoom2.promptSignature)
+
+        let slack1 = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "com.google.chrome", name: "Slack Huddle"),
+            windowTitle: "Huddle - #eng (00:10)",
+            browserURL: "https://app.slack.com/client/T1/C1",
+            calendarHint: nil,
+            autoStartEligible: true
+        )
+        let slack2 = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "com.google.chrome", name: "Slack Huddle"),
+            windowTitle: "Huddle - #eng (00:11)",
+            browserURL: "https://app.slack.com/client/T1/C1",
+            calendarHint: nil,
+            autoStartEligible: true
+        )
+        XCTAssertEqual(slack1.promptSignature, slack2.promptSignature)
+    }
+
+    @MainActor
+    func testAlternatingAppsAndDismissedGoogleMeetSuppressesMicFallback() async throws {
+        let settings = SettingsManager.shared
+        let previousRecording = settings.meetingRecordingEnabled
+        let previousPrompt = settings.meetingJoinPromptEnabled
+        let previousAutoStart = settings.meetingAutoStartEnabled
+        let previousCalendar = settings.meetingUseCalendarHints
+        defer {
+            settings.meetingRecordingEnabled = previousRecording
+            settings.meetingJoinPromptEnabled = previousPrompt
+            settings.meetingAutoStartEnabled = previousAutoStart
+            settings.meetingUseCalendarHints = previousCalendar
+        }
+        settings.meetingRecordingEnabled = true
+        settings.meetingJoinPromptEnabled = true
+        settings.meetingAutoStartEnabled = false
+        settings.meetingUseCalendarHints = false
+
+        let audioSource = MockMeetingAudioSignalSource(
+            initialActive: false,
+            initialProcesses: ["com.google.Chrome.helper"]
+        )
+        let detector = MeetingContextDetector(
+            contextExtractor: ContextExtractor(),
+            settingsManager: settings,
+            audioSignalSource: audioSource,
+            cameraSignalSource: MockMeetingCameraSignalSource(),
+            calendarHintSource: EmptyMeetingCalendarHintSource(),
+            runningApplications: { .init(applications: [], frontmostBundleID: nil) },
+            audioDetectionDebounceNanoseconds: 10_000_000
+        )
+        defer { detector.stop() }
+
+        var promptCount = 0
+        detector.onMeetingDetected = { _ in
+            promptCount += 1
+        }
+        detector.start()
+
+        var meetContext = ContextExtractor.Context()
+        meetContext.appName = "Google Chrome"
+        meetContext.bundleId = "com.google.Chrome"
+        meetContext.windowTitle = "Weekly Sync"
+        meetContext.browserURL = "https://meet.google.com/abc-defg-hij"
+        await detector.evaluateExtractedContext(meetContext)
+        XCTAssertEqual(promptCount, 1)
+
+        // Dismiss the Meet prompt, then allow mic-only fallback to run as user switches to another tab.
+        let dismissedMeet = try XCTUnwrap(detector.currentMeeting)
+        detector.recordPromptDismissal(for: dismissedMeet)
+
+        try? await Task.sleep(for: .milliseconds(100))
+        var docsContext = ContextExtractor.Context()
+        docsContext.appName = "Google Chrome"
+        docsContext.bundleId = "com.google.Chrome"
+        docsContext.windowTitle = "Notes"
+        docsContext.browserURL = "https://docs.google.com/document/d/123"
+        await detector.evaluateExtractedContext(docsContext)
+        XCTAssertEqual(promptCount, 1, "Dismissing Meet URL must also suppress Chrome mic-only fallback while mic is held")
+    }
+
+    @MainActor
+    func testBackToBackCalendarEventsSharingRoomURLAreNotCrossSuppressed() async {
+        let detector = MeetingContextDetector(
+            contextExtractor: ContextExtractor(),
+            settingsManager: SettingsManager.shared,
+            audioSignalSource: MockMeetingAudioSignalSource(),
+            cameraSignalSource: MockMeetingCameraSignalSource(),
+            calendarHintSource: EmptyMeetingCalendarHintSource(),
+            runningApplications: { .init(applications: [], frontmostBundleID: nil) },
+            audioDetectionDebounceNanoseconds: 10_000_000
+        )
+        var promptedEventIDs: [String?] = []
+        detector.onMeetingDetected = { meeting in
+            promptedEventIDs.append(meeting.calendarHint?.id)
+        }
+
+        let now = Date(timeIntervalSince1970: 20_000)
+        let roomURL = "https://zoom.us/j/555666777"
+        let event1 = MeetingCalendarHint(
+            id: "evt-1",
+            title: "1:1 with Alex",
+            startDate: now,
+            endDate: now.addingTimeInterval(1800),
+            conferencingURL: roomURL,
+            searchableText: "1:1 with alex"
+        )
+        let event2 = MeetingCalendarHint(
+            id: "evt-2",
+            title: "1:1 with Sam",
+            startDate: now.addingTimeInterval(1800),
+            endDate: now.addingTimeInterval(3600),
+            conferencingURL: roomURL,
+            searchableText: "1:1 with sam"
+        )
+        let meeting1 = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "us.zoom.xos", name: "Zoom"),
+            windowTitle: "Zoom Meeting",
+            browserURL: roomURL,
+            calendarHint: event1,
+            autoStartEligible: true
+        )
+        let meeting2 = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "us.zoom.xos", name: "Zoom"),
+            windowTitle: "Zoom Meeting",
+            browserURL: roomURL,
+            calendarHint: event2,
+            autoStartEligible: true
+        )
+        let bareRoomSighting = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "com.google.Chrome", name: "Zoom"),
+            windowTitle: "Zoom",
+            browserURL: roomURL,
+            calendarHint: nil,
+            autoStartEligible: true
+        )
+
+        detector.recordPromptDismissal(for: meeting1, now: now)
+        await detector.deliverPromptIfNeeded(for: bareRoomSighting, now: now.addingTimeInterval(30))
+        XCTAssertTrue(promptedEventIDs.isEmpty, "Bare URL sighting belonging to dismissed event 1 stays suppressed")
+
+        await detector.deliverPromptIfNeeded(for: meeting2, now: now.addingTimeInterval(60))
+        XCTAssertEqual(promptedEventIDs, ["evt-2"], "Distinct calendar event 2 sharing the same Zoom room URL must still prompt")
+
+        await detector.deliverPromptIfNeeded(for: meeting2, now: now.addingTimeInterval(90))
+        XCTAssertEqual(promptedEventIDs, ["evt-2"], "Event 2 stays on its own cooldown after prompting")
+    }
+
+    @MainActor
+    func testMicOnlyFallbackCooldownExpiresAfterMicrophoneReleaseForSubsequentMeetCall() async throws {
+        let settings = SettingsManager.shared
+        let previousRecording = settings.meetingRecordingEnabled
+        let previousPrompt = settings.meetingJoinPromptEnabled
+        let previousAutoStart = settings.meetingAutoStartEnabled
+        let previousCalendar = settings.meetingUseCalendarHints
+        defer {
+            settings.meetingRecordingEnabled = previousRecording
+            settings.meetingJoinPromptEnabled = previousPrompt
+            settings.meetingAutoStartEnabled = previousAutoStart
+            settings.meetingUseCalendarHints = previousCalendar
+        }
+        settings.meetingRecordingEnabled = true
+        settings.meetingJoinPromptEnabled = true
+        settings.meetingAutoStartEnabled = false
+        settings.meetingUseCalendarHints = false
+
+        let audioSource = MockMeetingAudioSignalSource(initialActive: true, initialProcesses: [])
+        let detector = MeetingContextDetector(
+            contextExtractor: ContextExtractor(),
+            settingsManager: settings,
+            audioSignalSource: audioSource,
+            cameraSignalSource: MockMeetingCameraSignalSource(),
+            calendarHintSource: EmptyMeetingCalendarHintSource(),
+            runningApplications: { .init(applications: [], frontmostBundleID: nil) },
+            audioDetectionDebounceNanoseconds: 80_000_000
+        )
+        defer { detector.stop() }
+
+        var promptedURLs: [String?] = []
+        detector.onMeetingDetected = { meeting in
+            promptedURLs.append(meeting.browserURL)
+        }
+        detector.start()
+
+        // 1. Chrome holds the microphone with no recognizable meeting tab -> mic-only fallback prompts.
+        audioSource.emitProcesses(["com.google.Chrome.helper"])
+        let firstPrompted = await waitUntil(timeoutNanoseconds: 1_500_000_000) {
+            promptedURLs.count == 1
+        }
+        XCTAssertTrue(firstPrompted)
+        XCTAssertEqual(detector.currentMeeting?.isMicOnlyFallback, true)
+
+        // 2. Chrome releases the microphone -> fallback-derived bundle cooldown must clear.
+        audioSource.emitProcesses([])
+        let cleared = await waitUntil(timeoutNanoseconds: 1_000_000_000) {
+            detector.currentMeeting == nil
+        }
+        XCTAssertTrue(cleared)
+
+        // 3. Shortly after, Chrome starts a real Google Meet call holding the mic -> must prompt!
+        audioSource.emitProcesses(["com.google.Chrome.helper"])
+        var meetContext = ContextExtractor.Context()
+        meetContext.appName = "Google Chrome"
+        meetContext.bundleId = "com.google.Chrome"
+        meetContext.windowTitle = "Sprint Review"
+        meetContext.browserURL = "https://meet.google.com/new-room-xyz"
+        await detector.evaluateExtractedContext(meetContext)
+        try? await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(promptedURLs.count, 2)
+        XCTAssertEqual(promptedURLs.last ?? nil, "https://meet.google.com/new-room-xyz")
+
+        // 4. Releasing the mic after a real Meet room must STILL preserve that room's stable URL cooldown.
+        audioSource.emitProcesses([])
+        try? await Task.sleep(for: .milliseconds(50))
+        await detector.evaluateExtractedContext(meetContext)
+        XCTAssertEqual(promptedURLs.count, 2)
+    }
+
+    @MainActor
+    func testNativeCallWithoutURLOrCalendarRepromptsAfterMicrophoneRelease() async {
+        let settings = SettingsManager.shared
+        let previousRecording = settings.meetingRecordingEnabled
+        let previousPrompt = settings.meetingJoinPromptEnabled
+        let previousAutoStart = settings.meetingAutoStartEnabled
+        let previousCalendar = settings.meetingUseCalendarHints
+        defer {
+            settings.meetingRecordingEnabled = previousRecording
+            settings.meetingJoinPromptEnabled = previousPrompt
+            settings.meetingAutoStartEnabled = previousAutoStart
+            settings.meetingUseCalendarHints = previousCalendar
+        }
+        settings.meetingRecordingEnabled = true
+        settings.meetingJoinPromptEnabled = true
+        settings.meetingAutoStartEnabled = false
+        settings.meetingUseCalendarHints = false
+
+        let audioSource = MockMeetingAudioSignalSource(initialActive: false, initialProcesses: [])
+        let detector = MeetingContextDetector(
+            contextExtractor: ContextExtractor(),
+            settingsManager: settings,
+            audioSignalSource: audioSource,
+            cameraSignalSource: MockMeetingCameraSignalSource(),
+            calendarHintSource: EmptyMeetingCalendarHintSource(),
+            runningApplications: { .init(applications: [], frontmostBundleID: nil) },
+            audioDetectionDebounceNanoseconds: 5_000_000_000
+        )
+        defer { detector.stop() }
+
+        var promptCount = 0
+        detector.onMeetingDetected = { _ in
+            promptCount += 1
+        }
+        detector.start()
+
+        let nativeZoomCall = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "us.zoom.xos", name: "Zoom"),
+            windowTitle: "Weekly sync",
+            browserURL: nil,
+            calendarHint: nil,
+            autoStartEligible: true
+        )
+
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        audioSource.emitProcesses(["us.zoom.xos"])
+        try? await Task.sleep(for: .milliseconds(50))
+        await detector.deliverPromptIfNeeded(for: nativeZoomCall, now: now)
+        XCTAssertEqual(promptCount, 1)
+
+        await detector.deliverPromptIfNeeded(for: nativeZoomCall, now: now.addingTimeInterval(60))
+        XCTAssertEqual(promptCount, 1, "Same native call holding mic stays on cooldown")
+
+        audioSource.emitProcesses([])
+        try? await Task.sleep(for: .milliseconds(80))
+        audioSource.emitProcesses(["us.zoom.xos"])
+        try? await Task.sleep(for: .milliseconds(50))
+        await detector.deliverPromptIfNeeded(for: nativeZoomCall, now: now.addingTimeInterval(180))
+        XCTAssertEqual(promptCount, 2, "Second native Zoom call after mic release must prompt immediately")
+    }
+
+    @MainActor
+    func testCalendarOnlyDismissalAndCooldownAssociateBrowserBundleAgainstMicFallback() async {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let roomURL = "https://meet.google.com/cal-room-1"
+        let hint = MeetingCalendarHint(
+            id: "evt-cal-1",
+            title: "Design Review",
+            startDate: now,
+            endDate: now.addingTimeInterval(3600),
+            conferencingURL: roomURL,
+            calendarName: "Work",
+            searchableText: "design review"
+        )
+        let calendarOnlyMeeting = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: MeetingContextDetector.calendarOnlyBundleID, name: "Google Meet"),
+            windowTitle: "Design Review",
+            browserURL: roomURL,
+            calendarHint: hint,
+            autoStartEligible: false
+        )
+        let chromeMeet = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "com.google.Chrome", name: "Google Chrome"),
+            windowTitle: "Meet - cal-room-1",
+            browserURL: roomURL,
+            calendarHint: nil,
+            autoStartEligible: true
+        )
+        let chromeMicFallback = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "com.google.Chrome", name: "Google Chrome"),
+            windowTitle: nil,
+            browserURL: nil,
+            calendarHint: nil,
+            autoStartEligible: false,
+            isMicOnlyFallback: true
+        )
+
+        // Part A: Dismissal on calendar-only placeholder -> visible Meet -> unreadable Docs mic fallback.
+        let dismissalDetector = MeetingContextDetector(
+            contextExtractor: ContextExtractor(),
+            settingsManager: SettingsManager.shared,
+            audioSignalSource: MockMeetingAudioSignalSource(),
+            cameraSignalSource: MockMeetingCameraSignalSource(),
+            calendarHintSource: EmptyMeetingCalendarHintSource(),
+            runningApplications: { .init(applications: [], frontmostBundleID: nil) },
+            audioDetectionDebounceNanoseconds: 10_000_000
+        )
+        var dismissalPrompts = 0
+        dismissalDetector.onMeetingDetected = { _ in dismissalPrompts += 1 }
+        dismissalDetector.recordPromptDismissal(for: calendarOnlyMeeting, now: now)
+        await dismissalDetector.deliverPromptIfNeeded(for: chromeMeet, now: now.addingTimeInterval(30))
+        await dismissalDetector.deliverPromptIfNeeded(for: chromeMicFallback, now: now.addingTimeInterval(60))
+        XCTAssertEqual(dismissalPrompts, 0, "Dismissed calendar call associated with Chrome must stay suppressed across unreadable Docs fallback")
+
+        // Part B: Cooldown on calendar-only placeholder -> visible Meet -> unreadable Docs mic fallback.
+        let cooldownDetector = MeetingContextDetector(
+            contextExtractor: ContextExtractor(),
+            settingsManager: SettingsManager.shared,
+            audioSignalSource: MockMeetingAudioSignalSource(),
+            cameraSignalSource: MockMeetingCameraSignalSource(),
+            calendarHintSource: EmptyMeetingCalendarHintSource(),
+            runningApplications: { .init(applications: [], frontmostBundleID: nil) },
+            audioDetectionDebounceNanoseconds: 10_000_000
+        )
+        var cooldownPrompts = 0
+        cooldownDetector.onMeetingDetected = { _ in cooldownPrompts += 1 }
+        await cooldownDetector.deliverPromptIfNeeded(for: calendarOnlyMeeting, now: now)
+        await cooldownDetector.deliverPromptIfNeeded(for: chromeMeet, now: now.addingTimeInterval(30))
+        await cooldownDetector.deliverPromptIfNeeded(for: chromeMicFallback, now: now.addingTimeInterval(60))
+        XCTAssertEqual(cooldownPrompts, 1, "Prompted calendar call associated with Chrome must keep unreadable Docs fallback on cooldown")
+    }
+
+    func testDismissingRecurringCalendarOccurrenceDoesNotSuppressSiblingOccurrence() async {
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+        // Occurrence A ends at t0 + 30m and is dismissed at t0 + 5m, so its suppression
+        // deadline is max(t0 + 20m, t0 + 40m) = t0 + 40m. Check overlapping Occurrence B at t0 + 35m.
+        let tB = t0.addingTimeInterval(35 * 60)
+        let sharedURL = "https://meet.google.com/rec-sync-abc"
+        let hintA = MeetingCalendarHint(
+            id: "ev-recurring",
+            title: "Daily Standup",
+            startDate: t0,
+            endDate: t0.addingTimeInterval(30 * 60),
+            conferencingURL: sharedURL,
+            searchableText: "daily standup"
+        )
+        let hintB = MeetingCalendarHint(
+            id: "ev-recurring",
+            title: "Daily Standup",
+            startDate: tB,
+            endDate: tB.addingTimeInterval(30 * 60),
+            conferencingURL: sharedURL,
+            searchableText: "daily standup"
+        )
+        let occACal = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: MeetingContextDetector.calendarOnlyBundleID, name: "Scheduled meeting"),
+            windowTitle: "Daily Standup",
+            browserURL: sharedURL,
+            calendarHint: hintA,
+            autoStartEligible: false
+        )
+        let occBCal = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: MeetingContextDetector.calendarOnlyBundleID, name: "Scheduled meeting"),
+            windowTitle: "Daily Standup",
+            browserURL: sharedURL,
+            calendarHint: hintB,
+            autoStartEligible: false
+        )
+        let occBChrome = MeetingContextDetector.DetectedMeeting(
+            app: MeetingApp(bundleID: "com.google.Chrome", name: "Google Meet"),
+            windowTitle: "Meet - rec-sync-abc",
+            browserURL: sharedURL,
+            calendarHint: hintB,
+            autoStartEligible: true
+        )
+
+        let detector = MeetingContextDetector(
+            contextExtractor: ContextExtractor(),
+            settingsManager: SettingsManager.shared,
+            audioSignalSource: MockMeetingAudioSignalSource(),
+            cameraSignalSource: MockMeetingCameraSignalSource(),
+            calendarHintSource: EmptyMeetingCalendarHintSource(),
+            runningApplications: { .init(applications: [], frontmostBundleID: nil) },
+            audioDetectionDebounceNanoseconds: 10_000_000
+        )
+        var prompts = 0
+        detector.onMeetingDetected = { _ in prompts += 1 }
+
+        // Dismiss Occurrence A at t0 + 5m (suppression active through t0 + 40m, overlapping Occurrence B at t0 + 35m).
+        detector.recordPromptDismissal(for: occACal, now: t0.addingTimeInterval(5 * 60))
+
+        XCTAssertTrue(detector.shouldSuppressDismissedPrompt(for: occACal, now: tB))
+        XCTAssertFalse(detector.shouldSuppressDismissedPrompt(for: occBCal, now: tB))
+        XCTAssertFalse(detector.shouldSuppressDismissedPrompt(for: occBChrome, now: tB))
+
+        await detector.deliverPromptIfNeeded(for: occBChrome, now: tB)
+        XCTAssertEqual(prompts, 1)
+
+        XCTAssertFalse(AppState.shouldCancelInFlightAutomaticStart(
+            isRecording: false,
+            isStartingSession: true,
+            startOrigin: .automatic,
+            recordingOriginOverride: nil,
+            isDismissed: detector.shouldSuppressDismissedPrompt(for: occBChrome, now: tB)
+        ))
     }
 
     private final class MockMeetingAudioSignalSource: MeetingAudioSignalSource, @unchecked Sendable {

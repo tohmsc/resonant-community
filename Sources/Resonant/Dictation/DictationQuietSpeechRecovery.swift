@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 import os
 
@@ -106,10 +107,14 @@ enum DictationQuietSpeechRecovery {
 
         let durationSeconds = Double(audioSamples.count) / Double(sampleRate)
         var truePeak: Float = 0
-        for sample in audioSamples {
-            guard sample.isFinite else { continue }
-            let mag = abs(sample)
-            if mag > truePeak { truePeak = mag }
+        audioSamples.withUnsafeBufferPointer { buf in
+            if let base = buf.baseAddress { vDSP_maxmgv(base, 1, &truePeak, vDSP_Length(buf.count)) }
+        }
+        if !truePeak.isFinite {
+            truePeak = 0
+            for sample in audioSamples where sample.isFinite {
+                truePeak = max(truePeak, abs(sample))
+            }
         }
 
         let frames = rmsFrames(audioSamples)
@@ -409,39 +414,32 @@ enum DictationQuietSpeechRecovery {
     }
 
     private static func rmsFrames(_ samples: [Float]) -> [Float] {
-        if samples.count <= frameSize {
-            return [rms(samples, start: 0, end: samples.count)]
+        samples.withUnsafeBufferPointer { buf in
+            guard buf.count > frameSize else { return [rms(buf, start: 0, end: buf.count)] }
+            var values: [Float] = []
+            values.reserveCapacity(((buf.count - frameSize) / hopSize) + 1)
+            var start = 0
+            while start < buf.count {
+                let end = min(buf.count, start + frameSize)
+                values.append(rms(buf, start: start, end: end))
+                if end == buf.count { break }
+                start += hopSize
+            }
+            return values
         }
-
-        var values: [Float] = []
-        values.reserveCapacity(((samples.count - frameSize) / hopSize) + 1)
-
-        var start = 0
-        while start < samples.count {
-            let end = min(samples.count, start + frameSize)
-            values.append(rms(samples, start: start, end: end))
-            if end == samples.count { break }
-            start += hopSize
-        }
-        return values
     }
 
-    private static func rms(_ samples: [Float], start: Int, end: Int) -> Float {
-        var sum: Float = 0
-        var count = 0
-        var idx = start
-        while idx < end {
-            let value = samples[idx]
-            if value.isFinite {
-                let sq = value * value
-                if sq.isFinite {
-                    sum += sq
-                    count += 1
-                }
-            }
-            idx += 1
+    private static func rms(_ buf: UnsafeBufferPointer<Float>, start: Int, end: Int) -> Float {
+        let len = end - start
+        guard let base = buf.baseAddress, len > 0 else { return 0 }
+        var meanSquare: Float = 0
+        vDSP_measqv(base + start, 1, &meanSquare, vDSP_Length(len))
+        if meanSquare.isFinite { return sqrtf(max(0, meanSquare)) }
+        var sum: Float = 0, count = 0
+        for idx in start..<end where buf[idx].isFinite {
+            let sq = buf[idx] * buf[idx]
+            if sq.isFinite { sum += sq; count += 1 }
         }
-        guard count > 0 else { return 0 }
-        return sqrtf(sum / Float(count))
+        return count > 0 ? sqrtf(sum / Float(count)) : 0
     }
 }

@@ -40,7 +40,7 @@ final class ScreenNameSpellingRepairTests: XCTestCase {
     }
 
     func testLeavesDifferentSoundingNamesAlone() {
-        for (spoken, screen) in [("Dan", "Don"), ("Tim", "Tom"), ("Jan", "Jen"), ("Kristen", "Kirsten")] {
+        for (spoken, screen) in [("Dan", "Don"), ("Tim", "Tom"), ("Jan", "Jen"), ("Kristen", "Kirsten"), ("Hanri", "Henri")] {
             let packet = slackPacket(windowTitle: "\(screen) Lindqvist (DM) - Acme - Slack")
             let text = "I talked to \(spoken) today"
             XCTAssertEqual(
@@ -49,6 +49,44 @@ final class ScreenNameSpellingRepairTests: XCTestCase {
                 "\(spoken) vs \(screen)"
             )
         }
+        let nickPacket = slackPacket(windowTitle: "Nick Lindqvist (DM) - Acme - Slack")
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("I saw Neck today", using: nickPacket).text,
+            "I saw Neck today"
+        )
+    }
+
+    func testRepairsFrontVowelNameSpellingVariants() {
+        for (spoken, screen) in [("Ilona", "Elona"), ("Elina", "Elena"), ("Ilina", "Elena"), ("Erwin", "Irwin"), ("Lina", "Lena")] {
+            let packet = slackPacket(windowTitle: "\(screen) Nessim (DM) - Acme - Slack")
+            XCTAssertEqual(
+                ContextualEntityRepair.repair("Hey \(spoken), quick update.", using: packet).text,
+                "Hey \(screen), quick update.",
+                "\(spoken) → \(screen)"
+            )
+        }
+
+        let elonaPacket = slackPacket(windowTitle: "Elona Nessim (DM) - Acme - Slack")
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("I talked to Ilona Nessim yesterday.", using: elonaPacket).text,
+            "I talked to Elona Nessim yesterday."
+        )
+
+        let ivanPacket = slackPacket(windowTitle: "Ivan Smith (DM) - Acme - Slack")
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("I talked to Evan yesterday.", using: ivanPacket).text,
+            "I talked to Evan yesterday."
+        )
+
+        let appositivePacket = slackPacket(windowTitle: "Elona Nessim (DM) - Acme - Slack")
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("Ilona, the account manager, will join.", using: appositivePacket).text,
+            "Ilona, the account manager, will join."
+        )
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("Ilona, can you review this?", using: appositivePacket).text,
+            "Elona, can you review this?"
+        )
     }
 
     func testLeavesLowercaseCommonWordAndSentenceInitialWordAlone() {
@@ -379,6 +417,37 @@ final class ScreenNameSpellingRepairTests: XCTestCase {
         XCTAssertEqual(
             ContextualEntityRepair.repair("Will Liam come to the meeting?", using: williamPacket).text,
             "Will Liam come to the meeting?"
+        )
+    }
+
+    func testEmailClosingAndStandaloneSenderAreProtectedFromVisibleScreenNames() {
+        let packet = inboxPacket(
+            focusedField: "",
+            visibleSnippets: ["Henri Smith"]
+        )
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("Henry", using: packet, fallbackSenderName: "Henry").text,
+            "Henry"
+        )
+        XCTAssertEqual(
+            ContextualEntityRepair.repair("Henry.", using: packet, fallbackSenderName: "Henry").text,
+            "Henry."
+        )
+        XCTAssertEqual(
+            ContextualEntityRepair.repair(
+                "Hi team. Let's ship Friday. Best regards, Henry.",
+                using: packet,
+                fallbackSenderName: "Henry"
+            ).text,
+            "Hi team. Let's ship Friday. Best regards, Henry."
+        )
+        XCTAssertEqual(
+            ContextualEntityRepair.repair(
+                "Hi Henry, let's ship Friday.",
+                using: packet,
+                fallbackSenderName: "Henry"
+            ).text,
+            "Hi Henri, let's ship Friday."
         )
     }
 

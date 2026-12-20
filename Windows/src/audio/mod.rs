@@ -6,6 +6,8 @@ pub mod cues;
 pub mod devices;
 pub mod loopback;
 
+pub mod quiet_speech;
+
 pub use capture::{
     AudioCaptureSession, CaptureConfig, CaptureLevelSnapshot, CaptureOutput, CaptureSampleBuffer,
     StreamingResampler,
@@ -16,13 +18,14 @@ pub use capture::{
 pub use cues::{AudioCueKind, AudioCuePlayer, SystemAudioDucker, play_cue, toggle_media_play_pause};
 pub use devices::{
     AudioInputDevice, MicDto, MicLevelMonitor, MicTestLevel, MicTestStatus,
-    MicrophoneRoutingResult, MicrophoneSelection, default_capture_device, default_render_device,
-    enumerate_capture_devices, enumerate_render_devices, remember_priority_uids,
-    resolve_microphone_routing,
+    MicrophoneAccessStatus, MicrophoneRoutingResult, MicrophoneSelection,
+    WindowsMicrophonePrivacySnapshot, check_windows_microphone_access, default_capture_device,
+    default_render_device, enumerate_capture_devices, enumerate_render_devices,
+    evaluate_microphone_privacy, remember_priority_uids, resolve_microphone_routing,
 };
 pub use loopback::{
-    LoopbackConfig, MeetingAudioCapture, MeetingAudioHealth, MeetingLevels, MeetingLoopbackSession,
-    mix_tracks, write_stereo_wav,
+    compact_mic_name, HealthTickInput, LoopbackConfig, MeetingAudioCapture, MeetingAudioHealth,
+    MeetingAudioHealthTracker, MeetingLevels, MeetingLoopbackSession, mix_tracks, write_stereo_wav,
 };
 
 /// RAII guard for COM multithreaded apartment (MTA) initialization on worker threads.

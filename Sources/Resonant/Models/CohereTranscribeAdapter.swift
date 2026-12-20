@@ -30,14 +30,15 @@ final class CohereTranscribeAdapter: Transcriber, @unchecked Sendable {
         var description: String {
             switch self {
             case .march2026: "14 languages · ANE · ~2 GB"
-            case .transcribe2NanoANE: "14 languages · auto-detect · Neural Engine · low RAM · ~530 MB"
+            case .transcribe2NanoANE:
+                "14 languages · auto-detect · Neural Engine · low RAM · \(ModelFileManifest.cohereTranscribe2NanoANE.approximateSizeText)"
             }
         }
 
         var downloadSizeBytes: Int64 {
             switch self {
             case .march2026: 2_000_000_000
-            case .transcribe2NanoANE: 530_000_000
+            case .transcribe2NanoANE: ModelFileManifest.cohereTranscribe2NanoANE.totalBytes
             }
         }
 
@@ -81,6 +82,8 @@ final class CohereTranscribeAdapter: Transcriber, @unchecked Sendable {
     private let lock = NSLock()
     private var pipeline: CoherePipeline?
     private var loadedModels: CoherePipeline.LoadedModels?
+    private var holdsSharedRef = false
+    private var loadGeneration: UInt64 = 0
 
     /// Cohere 03-2026 has no language-ID; pick a default when caller doesn't specify one.
     /// English is the lowest-WER setting on the published benchmarks.
@@ -88,6 +91,15 @@ final class CohereTranscribeAdapter: Transcriber, @unchecked Sendable {
 
     init(variant: Variant = .march2026) {
         self.variant = variant
+    }
+
+    deinit {
+        if lock.withLock({ holdsSharedRef }) {
+            if #available(macOS 15, *) {
+                let variant = self.variant
+                Task { await MeetingSharedModelStore.shared.releaseCohere(variant: variant) }
+            }
+        }
     }
 
     var isLoaded: Bool {
@@ -123,7 +135,29 @@ final class CohereTranscribeAdapter: Transcriber, @unchecked Sendable {
     var requiresDownload: Bool { true }
     var preservesVerifiedDownloadOnLoadTimeout: Bool { variant == .transcribe2NanoANE }
 
+    func verifyDownloadedIntegrity() async throws -> DownloadedModelIntegrity {
+        switch variant {
+        case .transcribe2NanoANE:
+            return try await ResumableModelDownloader.verifyManifest(
+                .cohereTranscribe2NanoANE,
+                in: Self.repoDirectory(for: .transcribe2NanoANE)
+            )
+        case .march2026:
+            return .noManifest
+        }
+    }
+
+    static func repoDirectory(for variant: Variant = .transcribe2NanoANE) -> URL {
+        modelDirectory(for: variant).deletingLastPathComponent()
+    }
+
     static func isDownloaded(variant: Variant = .march2026) -> Bool {
+        if variant == .transcribe2NanoANE {
+            let repoDir = repoDirectory(for: .transcribe2NanoANE)
+            return ModelFileManifest.cohereTranscribe2NanoANE.files.allSatisfy { file in
+                ResumableModelDownloader.fileSize(repoDir.appendingPathComponent(file.path)) == file.size
+            }
+        }
         let dir = modelDirectory(for: variant)
         let fm = FileManager.default
         return ModelNames.CohereTranscribe.requiredModels.allSatisfy { fileName in
@@ -152,6 +186,22 @@ final class CohereTranscribeAdapter: Transcriber, @unchecked Sendable {
         onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void
     ) async throws {
         try await ModelDownloadLock.withLock(reportingWaitTo: onProgress) {
+            if variant == .transcribe2NanoANE {
+                let parent = parentDirectory()
+                let repoDir = repoDirectory(for: .transcribe2NanoANE)
+                let modelDir = modelDirectory(for: .transcribe2NanoANE)
+                try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+                ModelCacheBackupExclusion.excludeDirectory(parent)
+                ModelCacheBackupExclusion.excludeDirectory(repoDir)
+                onProgress(ModelDownloadProgress(fraction: 0, phase: .preparing))
+                try await ResumableModelDownloader(manifest: .cohereTranscribe2NanoANE)
+                    .download(to: repoDir) { completedBytes, totalBytes in
+                        let fraction = totalBytes > 0 ? Double(completedBytes) / Double(totalBytes) : 0
+                        onProgress(ModelDownloadProgress(fraction: min(fraction, 1), phase: .downloading))
+                    }
+                ModelCacheBackupExclusion.excludeDirectory(modelDir)
+                return
+            }
             if variant.needsRootVocabWorkaround {
                 // FluidAudio's ModelHub.download walks only the `q8/` subPath and then
                 // verifies every entry in `requiredModels` is on disk — including
@@ -176,7 +226,41 @@ final class CohereTranscribeAdapter: Transcriber, @unchecked Sendable {
     func load() async throws {
         guard !isLoaded else { return }
         guard isDownloaded else { throw TranscriberError.notDownloaded }
-        try await loadFromDisk()
+        if #available(macOS 15, *) {
+            let generation = lock.withLock { loadGeneration }
+            let (pipeline, models) = try await MeetingSharedModelStore.shared.acquireCohere(variant: variant)
+            var ownsAcquisition = true
+            do {
+                try await Self.warmUp(pipeline: pipeline, models: models, variant: variant)
+                let shouldRelease: Bool = lock.withLock {
+                    guard self.loadGeneration == generation,
+                          !AppTerminationGate.isTerminating,
+                          self.loadedModels == nil else {
+                        return true
+                    }
+                    self.pipeline = pipeline
+                    self.loadedModels = models
+                    self.holdsSharedRef = true
+                    return false
+                }
+                if shouldRelease {
+                    ownsAcquisition = false
+                    await MeetingSharedModelStore.shared.releaseCohere(variant: variant)
+                    if !isLoaded {
+                        throw CancellationError()
+                    }
+                } else {
+                    ownsAcquisition = false
+                }
+            } catch {
+                if ownsAcquisition {
+                    await MeetingSharedModelStore.shared.releaseCohere(variant: variant)
+                }
+                throw error
+            }
+        } else {
+            try await loadFromDisk()
+        }
     }
 
     func transcribe(audioURL: URL, language: String? = nil) async throws -> String {
@@ -192,10 +276,19 @@ final class CohereTranscribeAdapter: Transcriber, @unchecked Sendable {
     }
 
     func unload() {
-        let releaseHandle = lock.withLock {
-            TranscriberAudioSupport.detachForOffMainRelease(&pipeline, &loadedModels)
+        let (releaseHandle, shouldRelease) = lock.withLock {
+            () -> (TranscriberAudioSupport.OffMainReleaseHandle?, Bool) in
+            loadGeneration &+= 1
+            let handle = TranscriberAudioSupport.detachForOffMainRelease(&pipeline, &loadedModels)
+            let held = holdsSharedRef
+            holdsSharedRef = false
+            return (handle, held)
         }
         TranscriberAudioSupport.releaseOffMain(releaseHandle)
+        if shouldRelease, #available(macOS 15, *) {
+            let variant = self.variant
+            Task { await MeetingSharedModelStore.shared.releaseCohere(variant: variant) }
+        }
     }
 
     /// Without this the registry's load-failure recovery re-runs the same failing
@@ -261,17 +354,24 @@ final class CohereTranscribeAdapter: Transcriber, @unchecked Sendable {
 
     private func loadFromDisk() async throws {
         try Task.checkCancellation()
+        let generation = lock.withLock { loadGeneration }
         let dir = Self.modelDirectory(for: variant)
         let models = try await CoherePipeline.loadModels(
             encoderDir: dir,
             decoderDir: dir,
             vocabDir: dir,
-            model: variant.cohereModel
+            model: variant.cohereModel,
+            wordTimestamps: false
         )
         try Task.checkCancellation()
         let pipeline = CoherePipeline()
         try await Self.warmUp(pipeline: pipeline, models: models, variant: variant)
         lock.withLock {
+            guard self.loadGeneration == generation,
+                  !AppTerminationGate.isTerminating,
+                  self.loadedModels == nil else {
+                return
+            }
             self.pipeline = pipeline
             self.loadedModels = models
         }

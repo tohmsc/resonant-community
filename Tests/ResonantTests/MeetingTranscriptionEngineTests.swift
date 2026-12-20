@@ -605,9 +605,9 @@ final class MeetingTranscriptionEngineTests: XCTestCase {
         await fulfillment(of: [hungEntered], timeout: 2)
 
         var warnings: [String] = []
-        var silentCount = 0
+        var silentReasons: [MeetingSystemAudioIssueReason] = []
         engine.onWarning = { warnings.append($0) }
-        engine.onSystemAudioSilent = { silentCount += 1 }
+        engine.onSystemAudioSilent = { silentReasons.append($0) }
         engine.configureForSystemCaptureRestartTesting(
             systemCaptureFactory: { replacementCapture },
             backend: backend,
@@ -623,7 +623,7 @@ final class MeetingTranscriptionEngineTests: XCTestCase {
         XCTAssertEqual(replacementCapture.bufferStreamCallCount, 0)
         XCTAssertEqual(engine.lingeringSystemTranscriberTaskCountForTesting, 1)
         XCTAssertNil(engine.systemTranscriberTaskForTesting)
-        XCTAssertEqual(silentCount, 1)
+        XCTAssertEqual(silentReasons, [.captureFailed])
         XCTAssertFalse(warnings.isEmpty)
 
         // Subsequent restart attempt must also refuse to reuse the backend while the task lingers.

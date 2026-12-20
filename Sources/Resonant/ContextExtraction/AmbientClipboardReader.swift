@@ -58,6 +58,7 @@ final class AmbientClipboardReader: @unchecked Sendable {
     }
 
     private let pollResult: @Sendable (Int?) -> PollResult
+    private let daemonClient: DaemonClient?
     private let queue: DispatchQueue
     private let lock = NSLock()
     private var isReadInFlight = false
@@ -74,6 +75,7 @@ final class AmbientClipboardReader: @unchecked Sendable {
         // Injection is for scripted tests. The default never touches AppKit in
         // this process, including for the initial change-count read.
         if let pasteboard {
+            self.daemonClient = nil
             self.pollResult = { lastChangeCount in
                 switch Self.poll(pasteboard, since: lastChangeCount) {
                 case .baseline(let changeCount):
@@ -84,10 +86,24 @@ final class AmbientClipboardReader: @unchecked Sendable {
                     return .unchanged
                 }
             }
+        } else if worker.supportsDaemonMode {
+            let client = DaemonClient(worker: worker)
+            self.daemonClient = client
+            self.pollResult = { client.pollResult(since: $0) }
         } else {
+            self.daemonClient = nil
             self.pollResult = { worker.pollResult(since: $0) }
         }
         self.queue = queue
+    }
+
+    deinit {
+        daemonClient?.stop()
+    }
+
+    /// Terminates any long-lived worker process so idle/sleep states leave no child running.
+    func stop() {
+        daemonClient?.stop()
     }
 
     /// Polls once on the reader's queue. Returns nil when the clipboard is
@@ -185,6 +201,171 @@ final class AmbientClipboardReader: @unchecked Sendable {
                 return continuation
             }
             target?.resume(returning: result)
+        }
+    }
+
+    /// Persistent headless child process that handles clipboard polls over
+    /// newline-delimited stdin/stdout JSON, avoiding a `fork+exec` per poll.
+    private final class DaemonClient: @unchecked Sendable {
+        private struct Session {
+            let process: Process
+            let stdinHandle: FileHandle
+            let stdoutHandle: FileHandle
+        }
+
+        private let worker: AmbientClipboardWorker
+        private let stateLock = NSLock()
+        private var session: Session?
+
+        init(worker: AmbientClipboardWorker) {
+            self.worker = worker
+        }
+
+        deinit {
+            stop()
+        }
+
+        func stop() {
+            let current = stateLock.withLock { () -> Session? in
+                let s = session
+                session = nil
+                return s
+            }
+            guard let current else { return }
+            try? current.stdinHandle.close()
+            if current.process.isRunning {
+                kill(current.process.processIdentifier, SIGKILL)
+            }
+            DispatchQueue.global(qos: .utility).async {
+                current.process.waitUntilExit()
+                try? current.stdoutHandle.close()
+            }
+        }
+
+        func pollResult(since lastChangeCount: Int?) -> PollResult {
+            guard let active = acquireSession() else { return .unavailable }
+            let command = "\(lastChangeCount.map(String.init) ?? "baseline")\n"
+            let deadline = DispatchWorkItem { [weak self] in
+                self?.killIfCurrent(process: active.process)
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(
+                deadline: .now() + worker.timeout,
+                execute: deadline
+            )
+
+            do {
+                try active.stdinHandle.write(contentsOf: Data(command.utf8))
+            } catch {
+                deadline.cancel()
+                discardSession(matching: active.process)
+                return .unavailable
+            }
+
+            let lineData = readLine(from: active.stdoutHandle.fileDescriptor)
+            deadline.cancel()
+
+            guard let lineData else {
+                discardSession(matching: active.process)
+                return .unavailable
+            }
+            return AmbientClipboardWorker.decodePollResult(from: lineData)
+        }
+
+        private func acquireSession() -> Session? {
+            if let existing = stateLock.withLock({ session }), existing.process.isRunning {
+                return existing
+            }
+            guard let executableURL = worker.executableURL else { return nil }
+            let process = Process()
+            process.executableURL = executableURL
+            var args = [AmbientClipboardWorker.daemonArgument]
+            if let pasteboardName = worker.pasteboardName {
+                args.append(pasteboardName)
+            }
+            process.arguments = args
+
+            let stdinPipe = Pipe()
+            let stdoutPipe = Pipe()
+            process.standardInput = stdinPipe
+            process.standardOutput = stdoutPipe
+            process.standardError = FileHandle.nullDevice
+
+            do {
+                try process.run()
+            } catch {
+                try? stdinPipe.fileHandleForWriting.close()
+                try? stdoutPipe.fileHandleForReading.close()
+                return nil
+            }
+
+            // Close parent copies of child-side pipe ends so EOF works as expected.
+            try? stdinPipe.fileHandleForReading.close()
+            try? stdoutPipe.fileHandleForWriting.close()
+
+            let created = Session(
+                process: process,
+                stdinHandle: stdinPipe.fileHandleForWriting,
+                stdoutHandle: stdoutPipe.fileHandleForReading
+            )
+            let previous = stateLock.withLock { () -> Session? in
+                let old = session
+                session = created
+                return old
+            }
+            if let previous {
+                try? previous.stdinHandle.close()
+                if previous.process.isRunning {
+                    kill(previous.process.processIdentifier, SIGKILL)
+                }
+                DispatchQueue.global(qos: .utility).async {
+                    previous.process.waitUntilExit()
+                    try? previous.stdoutHandle.close()
+                }
+            }
+            return created
+        }
+
+        private func killIfCurrent(process target: Process) {
+            let shouldKill = stateLock.withLock { session?.process === target }
+            guard shouldKill, target.isRunning else { return }
+            kill(target.processIdentifier, SIGKILL)
+        }
+
+        private func discardSession(matching target: Process) {
+            let stale = stateLock.withLock { () -> Session? in
+                guard session?.process === target else { return nil }
+                let s = session
+                session = nil
+                return s
+            }
+            guard let stale else { return }
+            try? stale.stdinHandle.close()
+            if stale.process.isRunning {
+                kill(stale.process.processIdentifier, SIGKILL)
+            }
+            DispatchQueue.global(qos: .utility).async {
+                stale.process.waitUntilExit()
+                try? stale.stdoutHandle.close()
+            }
+        }
+
+        private func readLine(from fd: Int32) -> Data? {
+            var data = Data()
+            var chunk = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let count = Darwin.read(fd, &chunk, chunk.count)
+                if count > 0 {
+                    if let newlineIndex = chunk.prefix(count).firstIndex(of: 0x0A) {
+                        data.append(contentsOf: chunk.prefix(newlineIndex))
+                        return data
+                    }
+                    data.append(contentsOf: chunk.prefix(count))
+                } else if count < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return nil
+                }
+            }
         }
     }
 }

@@ -18,39 +18,10 @@ const OFFICE_BUNDLE_IDS: &[&str] = &[
     "onenote.exe",
 ];
 
-const BROWSER_BUNDLE_IDS: &[&str] = &[
-    "win.msedge.exe",
-    "win.chrome.exe",
-    "win.firefox.exe",
-    "win.brave.exe",
-    "win.opera.exe",
-    "win.vivaldi.exe",
-    "win.arc.exe",
-    "win.zen.exe",
-    "msedge.exe",
-    "chrome.exe",
-    "firefox.exe",
-    "brave.exe",
-];
-
 const MICROSOFT_WORD_WEB_HOSTS: &[&str] = &[
     "word.cloud.microsoft",
     "word-edit.officeapps.live.com",
     "word-view.officeapps.live.com",
-];
-
-const TRAILING_BROWSER_NAMES: &[&str] = &[
-    "microsoft edge",
-    "google chrome",
-    "mozilla firefox",
-    "zen browser",
-    "brave browser",
-    "brave",
-    "opera",
-    "vivaldi",
-    "chrome",
-    "firefox",
-    "arc",
 ];
 
 fn normalize(value: Option<&str>) -> Option<String> {
@@ -80,30 +51,13 @@ fn is_search_result_url(parsed: Option<&Url>) -> bool {
         || is_host(&host, "perplexity.ai")
 }
 
-fn strip_trailing_browser_name(title: &str) -> String {
-    let separators = [" - ", " \u{2014} ", " \u{2013} ", " | "];
-    for name in TRAILING_BROWSER_NAMES {
-        for sep in separators {
-            let suffix = format!("{sep}{name}");
-            if let Some(stripped) = title.strip_suffix(&suffix) {
-                return stripped.trim().to_string();
-            }
-        }
-    }
-    title.to_string()
-}
-
 fn is_microsoft_word_window_title(title: &str, parsed_url: Option<&Url>) -> bool {
     if is_search_result_url(parsed_url) {
         return false;
     }
-    let page_title = strip_trailing_browser_name(title);
-    let token = "microsoft word";
-    page_title == token
-        || page_title.ends_with(&format!(" - {token}"))
-        || page_title.ends_with(&format!(" \u{2014} {token}"))
-        || page_title.ends_with(&format!(" \u{2013} {token}"))
-        || page_title.ends_with(&format!(" | {token}"))
+    crate::win32::context::browser_page_title_segments(title, false)
+        .last()
+        .is_some_and(|seg| seg.eq_ignore_ascii_case("microsoft word"))
 }
 
 /// Returns `true` when the active target is Microsoft Word, Excel, PowerPoint,
@@ -127,7 +81,7 @@ pub fn is_microsoft_office_target(
             return true;
         }
     }
-    if BROWSER_BUNDLE_IDS.contains(&norm_bundle.as_str()) {
+    if crate::win32::context::is_browser_process(bundle_id, "") {
         if let Some(title) = normalize(Some(window_title)) {
             return is_microsoft_word_window_title(&title, parsed_url.as_ref());
         }
@@ -192,6 +146,97 @@ mod tests {
         assert!(is_microsoft_office_target(
             "win.chrome.exe",
             "Proposal - Microsoft Word - Google Chrome",
+            None
+        ));
+        assert!(is_microsoft_office_target(
+            "win.chromium.exe",
+            "Proposal - Microsoft Word - Chromium",
+            Some("https://contoso.sharepoint.com/:w:/r/sites/eng/Proposal.docx")
+        ));
+        assert!(requires_live_selection_check(
+            "win.chromium.exe",
+            "Proposal - Microsoft Word - Chromium",
+            Some("https://contoso.sharepoint.com/:w:/r/sites/eng/Proposal.docx"),
+            true,
+            Some("old text")
+        ));
+        assert!(bypasses_correction_readback(
+            "win.chromium.exe",
+            "Proposal - Microsoft Word - Chromium",
+            Some("https://contoso.sharepoint.com/:w:/r/sites/eng/Proposal.docx")
+        ));
+        assert!(is_microsoft_office_target(
+            "win.chromium.exe",
+            "Proposal - Microsoft Word \u{2014} Chromium",
+            Some("https://contoso.sharepoint.com/:w:/r/sites/eng/Proposal.docx")
+        ));
+        assert!(is_microsoft_office_target(
+            "win.dia.exe",
+            "Proposal - Microsoft Word - Dia",
+            None
+        ));
+        assert!(!is_microsoft_office_target(
+            "win.chromium.exe",
+            "Microsoft Word - Chromium",
+            Some("https://www.google.com/search?q=microsoft+word")
+        ));
+
+        // Edge profile suffixes and stacked-tab titles must preserve Word on the Web safety checks.
+        assert!(is_microsoft_office_target(
+            "win.msedge.exe",
+            "Proposal - Microsoft Word - Work - Microsoft Edge",
+            Some("https://contoso.sharepoint.com/:w:/r/sites/eng/Proposal.docx")
+        ));
+        assert!(requires_live_selection_check(
+            "win.msedge.exe",
+            "Proposal - Microsoft Word - Work - Microsoft Edge",
+            Some("https://contoso.sharepoint.com/:w:/r/sites/eng/Proposal.docx"),
+            true,
+            Some("old text")
+        ));
+        assert!(bypasses_correction_readback(
+            "win.msedge.exe",
+            "Proposal - Microsoft Word - Work - Microsoft Edge",
+            Some("https://contoso.sharepoint.com/:w:/r/sites/eng/Proposal.docx")
+        ));
+        assert!(is_microsoft_office_target(
+            "win.msedge.exe",
+            "Proposal - Microsoft Word · Work · Microsoft Edge",
+            Some("https://contoso.sharepoint.com/:w:/r/sites/eng/Proposal.docx")
+        ));
+        assert!(is_microsoft_office_target(
+            "win.msedge.exe",
+            "Proposal - Microsoft Word · Work · Microsoft Edge",
+            None
+        ));
+        assert!(!is_microsoft_office_target(
+            "win.msedge.exe",
+            "Proposal - Microsoft Word · Work · Microsoft Edge",
+            Some("https://www.google.com/search?q=microsoft+word")
+        ));
+        assert!(is_microsoft_office_target(
+            "win.msedge.exe",
+            "Proposal - Microsoft Word and 3 more pages - Work - Microsoft Edge",
+            Some("https://contoso.sharepoint.com/:w:/r/sites/eng/Proposal.docx")
+        ));
+        assert!(is_microsoft_office_target(
+            "win.msedge.exe",
+            "Proposal - Microsoft Word - Profile 2 - Microsoft Edge",
+            Some("https://contoso.sharepoint.com/:w:/r/sites/eng/Proposal.docx")
+        ));
+        assert!(is_microsoft_office_target(
+            "win.msedge.exe",
+            "Proposal - Microsoft Word - InPrivate - Microsoft Edge",
+            Some("https://contoso.sharepoint.com/:w:/r/sites/eng/Proposal.docx")
+        ));
+        assert!(!is_microsoft_office_target(
+            "win.msedge.exe",
+            "Microsoft Word - Work - Microsoft Edge",
+            Some("https://www.google.com/search?q=microsoft+word")
+        ));
+        assert!(!is_microsoft_office_target(
+            "win.notepad.exe",
+            "Proposal - Microsoft Word - Work",
             None
         ));
         assert!(is_microsoft_office_target(

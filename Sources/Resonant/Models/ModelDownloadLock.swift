@@ -17,36 +17,63 @@ enum ModelDownloadLock {
     private static let log = Logger.resonant("ModelDownloadLock")
 
     private static let lockFileName = ".resonant-download.lock"
+    private static let retryPollInterval: Duration = .milliseconds(200)
 
-    /// Runs `body` while holding the exclusive cache lock. If the lock can't be
-    /// taken (unwritable cache parent, EOVERFLOW, …) the download proceeds
-    /// unlocked — a contention risk beats refusing to install the model.
-    ///
-    /// The wait is unbounded here; it is bounded by the registry's preparing-phase
-    /// stall watchdog, so a progress tick is emitted before blocking to measure
-    /// that budget from the start of the wait rather than from the last real tick.
+    /// Runs `body` while holding the exclusive cache lock. If the lock cannot
+    /// be created (unwritable cache parent, …) the download proceeds unlocked —
+    /// a contention risk beats refusing to install the model.
     static func withLock<T>(
         reportingWaitTo onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void,
+        in directory: URL? = nil,
+        onContention: (@Sendable () -> Void)? = nil,
         _ body: () async throws -> T
-    ) async rethrows -> T {
+    ) async throws -> T {
         onProgress(ModelDownloadProgress(fraction: 0, phase: .preparing))
-        let descriptor = await acquire()
+        let lockDir = directory ?? MLModelConfigurationUtils.defaultModelsDirectory()
+        let descriptor = try await acquire(in: lockDir, onContention: onContention)
         defer { release(descriptor) }
         return try await body()
     }
 
-    /// `flock` blocks its thread for as long as the peer download runs, so it
-    /// must not run on the cooperative pool (or the main actor).
-    private static func acquire() async -> Int32? {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                continuation.resume(returning: openAndLock())
+    private static func acquire(
+        in directory: URL,
+        onContention: (@Sendable () -> Void)?
+    ) async throws -> Int32? {
+        guard let descriptor = openLockFile(in: directory) else {
+            return nil
+        }
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            let code = errno
+            if code == EINTR {
+                continue
+            }
+            if code != EWOULDBLOCK {
+                log.error("Model cache lock unavailable (flock failed: \(code, privacy: .public))")
+                close(descriptor)
+                return nil
+            }
+            onContention?()
+            if Task.isCancelled {
+                close(descriptor)
+                throw CancellationError()
+            }
+            do {
+                try await Task.sleep(for: retryPollInterval)
+            } catch {
+                close(descriptor)
+                throw error
             }
         }
+        return descriptor
     }
 
-    private static func openAndLock() -> Int32? {
-        let modelsDirectory = MLModelConfigurationUtils.defaultModelsDirectory()
+    private static func openLockFile(in modelsDirectory: URL) -> Int32? {
+        do {
+            try FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
+        } catch {
+            log.error("Model cache directory unavailable (\(error.localizedDescription, privacy: .public))")
+            return nil
+        }
         let url = modelsDirectory.appendingPathComponent(lockFileName)
         _ = ModelCacheBackupExclusion.excludeDirectory(modelsDirectory)
 
@@ -54,14 +81,6 @@ enum ModelDownloadLock {
         guard descriptor >= 0 else {
             log.error("Model cache lock unavailable (open failed: \(errno, privacy: .public))")
             return nil
-        }
-
-        while flock(descriptor, LOCK_EX) != 0 {
-            guard errno == EINTR else {
-                log.error("Model cache lock unavailable (flock failed: \(errno, privacy: .public))")
-                close(descriptor)
-                return nil
-            }
         }
         return descriptor
     }

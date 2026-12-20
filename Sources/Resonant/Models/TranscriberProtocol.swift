@@ -1,4 +1,5 @@
 import AVFoundation
+import Accelerate
 import Foundation
 
 // MARK: - Download progress
@@ -40,6 +41,13 @@ struct ModelDownloadProgress: Sendable, Equatable {
 
 // MARK: - Protocol
 
+enum DownloadedModelIntegrity: Equatable, Sendable {
+    case verified
+    case corrupt
+    case unverifiable
+    case noManifest
+}
+
 /// Uniform interface for all STT backends.
 /// DictationManager only knows about this — never about FluidAudio or sherpa-onnx directly.
 protocol Transcriber: AnyObject, Sendable {
@@ -59,9 +67,16 @@ protocol Transcriber: AnyObject, Sendable {
     /// Whether URL transcription remains bounded-memory for long recordings.
     /// Backends that decode the whole file before inference must keep this false.
     var supportsDiskBackedURLTranscription: Bool { get }
-    /// Whether verified on-disk weights (e.g. SHA-256 checked single GGUF files)
+    /// Whether verified on-disk weights (e.g. SHA-256 checked manifest/GGUF files)
     /// should be kept rather than purged and re-downloaded after a load timeout.
     var preservesVerifiedDownloadOnLoadTimeout: Bool { get }
+    /// Bytes of this model already present in the on-disk cache.
+    var onDiskCacheBytes: Int64 { get }
+    /// True when the adapter holds in-memory or ref-counted resources that
+    /// `ModelRegistry` should release when switching away.
+    var hasHeldResources: Bool { get }
+    /// Re-verifies downloaded weights on disk before deciding to purge on load failure.
+    func verifyDownloadedIntegrity() async throws -> DownloadedModelIntegrity
 
     func download(onProgress: @escaping @Sendable (ModelDownloadProgress) -> Void) async throws
     func load() async throws
@@ -141,6 +156,8 @@ extension Transcriber {
 
     func prewarm(language: String?) async {}
 
+    func verifyDownloadedIntegrity() async throws -> DownloadedModelIntegrity { .noManifest }
+
     /// Bytes of this model already present in the on-disk cache. Lets the
     /// disk-space precheck demand only the *remaining* download, so a retry
     /// after a partial fetch isn't refused for space the files already occupy.
@@ -206,41 +223,94 @@ enum TranscriberAudioSupport {
         try preparedInput(audioSamples).preparedSamples
     }
 
+    private static let mono16kPCMFormat = AVAudioFormat(
+        commonFormat: .pcmFormatFloat32,
+        sampleRate: 16_000,
+        channels: 1,
+        interleaved: false
+    )
+
+    static func copyIntoReusableMonoPCMBuffer(
+        _ samples: [Float],
+        cache: inout AVAudioPCMBuffer?
+    ) throws -> AVAudioPCMBuffer {
+        let neededFrames = AVAudioFrameCount(samples.count)
+        let buffer: AVAudioPCMBuffer
+        if let existing = cache, existing.frameCapacity >= neededFrames {
+            buffer = existing
+        } else {
+            guard let format = mono16kPCMFormat,
+                  let created = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: neededFrames)
+            else {
+                throw TranscriberError.transcriptionFailed("Cannot prepare audio")
+            }
+            cache = created
+            buffer = created
+        }
+        guard let channel = buffer.floatChannelData?[0] else {
+            throw TranscriberError.transcriptionFailed("Cannot prepare audio")
+        }
+        buffer.frameLength = neededFrames
+        samples.withUnsafeBufferPointer { source in
+            if let base = source.baseAddress, !samples.isEmpty {
+                channel.update(from: base, count: samples.count)
+            }
+        }
+        return buffer
+    }
+
+    private static func attenuatedCopy(_ samples: [Float], peak: Float) -> [Float] {
+        var scale = normalizationTargetPeak / peak
+        return [Float](unsafeUninitializedCapacity: samples.count) { buffer, initializedCount in
+            samples.withUnsafeBufferPointer { source in
+                vDSP_vsmul(source.baseAddress!, 1, &scale, buffer.baseAddress!, 1, vDSP_Length(samples.count))
+            }
+            initializedCount = samples.count
+        }
+    }
+
     static func preparedInput(_ audioSamples: [Float]) throws -> PreparedInput {
         guard !audioSamples.isEmpty else {
             throw TranscriberError.transcriptionFailed("Audio too short")
         }
 
-        var sanitized: [Float] = []
-        sanitized.reserveCapacity(audioSamples.count)
-        var hasUsableSignal = false
-        var peak: Float = 0
+        var maxMag: Float = 0
+        vDSP_maxmgv(audioSamples, 1, &maxMag, vDSP_Length(audioSamples.count))
 
-        for sample in audioSamples {
-            let sanitizedSample = sample.isFinite ? sample : 0
-            sanitized.append(sanitizedSample)
-            let magnitude = abs(sanitizedSample)
-            if magnitude > minimumUsableAmplitude {
-                hasUsableSignal = true
+        let sanitized: [Float]
+        if maxMag.isFinite {
+            guard maxMag > minimumUsableAmplitude else {
+                throw TranscriberError.transcriptionFailed("Audio contained no usable samples")
             }
-            if magnitude > peak {
-                peak = magnitude
-            }
-        }
 
-        guard hasUsableSignal else {
-            throw TranscriberError.transcriptionFailed("Audio contained no usable samples")
-        }
+            // Attenuate — never amplify — an over-driven capture so the ASR mel front-end
+            // sees a consistent, in-distribution peak. This cannot recover information lost
+            // to hard clipping at capture, but prevents front-end overflow and helps the
+            // moderate over-drive case.
+            sanitized = maxMag > normalizationPeakCeiling
+                ? attenuatedCopy(audioSamples, peak: maxMag)
+                : audioSamples
+        } else {
+            var filtered: [Float] = []
+            filtered.reserveCapacity(audioSamples.count)
+            var hasUsableSignal = false
+            var peak: Float = 0
 
-        // Attenuate — never amplify — an over-driven capture so the ASR mel front-end
-        // sees a consistent, in-distribution peak. This cannot recover information lost
-        // to hard clipping at capture, but prevents front-end overflow and helps the
-        // moderate over-drive case.
-        if peak > normalizationPeakCeiling {
-            let scale = normalizationTargetPeak / peak
-            for index in sanitized.indices {
-                sanitized[index] *= scale
+            for sample in audioSamples {
+                let sanitizedSample = sample.isFinite ? sample : 0
+                filtered.append(sanitizedSample)
+                let magnitude = abs(sanitizedSample)
+                if magnitude > minimumUsableAmplitude { hasUsableSignal = true }
+                if magnitude > peak { peak = magnitude }
             }
+
+            guard hasUsableSignal else {
+                throw TranscriberError.transcriptionFailed("Audio contained no usable samples")
+            }
+
+            sanitized = peak > normalizationPeakCeiling
+                ? attenuatedCopy(filtered, peak: peak)
+                : filtered
         }
 
         guard sanitized.count < minimumSampleCount else {

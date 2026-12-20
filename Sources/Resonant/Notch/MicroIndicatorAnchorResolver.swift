@@ -97,6 +97,33 @@ enum MicroIndicatorAnchorResolver {
         return screens.first
     }
 
+    nonisolated static func resolveDropScreen(
+        rect: CGRect,
+        screens: [MicroScreenSnapshot]
+    ) -> MicroScreenSnapshot? {
+        guard !screens.isEmpty else { return nil }
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        if let containing = screens.first(where: { $0.frame.contains(center) }) {
+            return containing
+        }
+        if !rect.isEmpty {
+            let bestOverlap = screens
+                .map { screen -> (screen: MicroScreenSnapshot, area: CGFloat) in
+                    let intersection = screen.frame.intersection(rect)
+                    let area = intersection.isNull ? 0 : intersection.width * intersection.height
+                    return (screen, area)
+                }
+                .max { $0.area < $1.area }
+            if let bestOverlap, bestOverlap.area > 0 {
+                return bestOverlap.screen
+            }
+        }
+        return screens.min {
+            BottomDictationPillController.squaredDistance(from: center, to: $0.frame)
+                < BottomDictationPillController.squaredDistance(from: center, to: $1.frame)
+        }
+    }
+
     nonisolated static func primaryScreenMaxY(from screens: [MicroScreenSnapshot]) -> CGFloat {
         screens.first?.frame.maxY ?? 0
     }

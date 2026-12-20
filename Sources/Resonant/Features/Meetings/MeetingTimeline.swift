@@ -326,7 +326,7 @@ enum MeetingTimelineBuilder {
         let earlierCutoff = now.addingTimeInterval(-earlierWindow)
 
         let visibleSortedEvents = calendarEvents
-            .filter { !hiddenCalendarEventIDs.contains($0.id) }
+            .filter { !$0.isHidden(in: hiddenCalendarEventIDs) }
             .sorted(by: { $0.startDate < $1.startDate })
         let legacyRecurringByOccurrenceKey = Self.assignLegacyRecurringMeetings(
             visibleSortedEvents: visibleSortedEvents,

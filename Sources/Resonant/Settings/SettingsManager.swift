@@ -36,8 +36,9 @@ extension Defaults.Keys {
     static let primedLanguages       = Key<[String]>("primedLanguages", default: [], suite: AppDefaults.suite)
 
     // Text processing
-    static let removeFillersEnabled      = Key<Bool>("removeFillersEnabled",      default: true, suite: AppDefaults.suite)
-    static let removeFalseStartsEnabled  = Key<Bool>("removeFalseStartsEnabled",  default: true, suite: AppDefaults.suite)
+    static let removeFillersEnabled            = Key<Bool>("removeFillersEnabled",            default: true, suite: AppDefaults.suite)
+    static let removeFalseStartsEnabled        = Key<Bool>("removeFalseStartsEnabled",        default: true, suite: AppDefaults.suite)
+    static let localDisfluencyClassifierEnabled = Key<Bool>("localDisfluencyClassifierEnabled", default: true, suite: AppDefaults.suite)
     static let itnEnabled                = Key<Bool>("itnEnabled",                default: true, suite: AppDefaults.suite)
     static let vocabularyBoostEnabled    = Key<Bool>("vocabularyBoostEnabled",    default: true, suite: AppDefaults.suite)
     static let dictationFinishingMode = Key<String>("dictationFinishingMode", default: DictationFinishingMode.balanced.rawValue, suite: AppDefaults.suite)
@@ -135,6 +136,7 @@ extension Defaults.Keys {
     static let meetingDefaultTemplateID  = Key<String>("meetingDefaultTemplateID",  default: MeetingTemplate.topicsTemplateID, suite: AppDefaults.suite)
     static let meetingAutoOpenEnhancedNotes = Key<Bool>("meetingAutoOpenEnhancedNotes", default: true, suite: AppDefaults.suite)
     static let meetingAutoOpenFloatingNotes = Key<Bool>("meetingAutoOpenFloatingNotes", default: false, suite: AppDefaults.suite)
+    static let meetingAutoOpenLiveNotes = Key<Bool>("meetingAutoOpenLiveNotes", default: true, suite: AppDefaults.suite)
     // Where a recording meeting shows itself on this Mac's screen; never synced.
     static let meetingIndicatorStyle     = Key<String>("meetingIndicatorStyle",     default: MeetingIndicatorStyle.defaultStyle.rawValue, suite: AppDefaults.suite)
     static let meetingWebhookURL         = Key<String>("meetingWebhookURL",        default: "", suite: AppDefaults.suite)
@@ -241,6 +243,7 @@ extension Defaults.Keys {
     static let aiCommandDefaultFolder      = Key<String>("aiCommandDefaultFolder",    default: "", suite: AppDefaults.suite)
     static let aiCommandFolderBindingsJSON = Key<String>("aiCommandFolderBindingsJSON", default: "[]", suite: AppDefaults.suite)
     static let aiCommandWebhooksJSON       = Key<String>("aiCommandWebhooksJSON",      default: "[]", suite: AppDefaults.suite)
+    static let writingStyleRulesJSON       = Key<String>("writingStyleRulesJSON",      default: "[]", suite: AppDefaults.suite)
     static let aiCommandReplyMode          = Key<String>("aiCommandReplyMode",         default: CommandReplyMode.adaptive.rawValue, suite: AppDefaults.suite)
 }
 
@@ -358,6 +361,7 @@ final class SettingsManager {
         "primedLanguages",
         "removeFillersEnabled",
         "removeFalseStartsEnabled",
+        "localDisfluencyClassifierEnabled",
         "itnEnabled",
         "liveFieldStreamingEnabled",
         "memoLiveTranscriptPreviewEnabled",
@@ -425,6 +429,7 @@ final class SettingsManager {
         "aiCommandDefaultFolder",
         "aiCommandFolderBindingsJSON",
         "aiCommandWebhooksJSON",
+        "writingStyleRulesJSON",
         "aiCommandReplyMode",
         "autoLearnVocabularyEnabled",
         "lowLatencyMode",
@@ -473,6 +478,7 @@ final class SettingsManager {
         "meetingDefaultTemplateID",
         "meetingAutoOpenEnhancedNotes",
         "meetingAutoOpenFloatingNotes",
+        "meetingAutoOpenLiveNotes",
         "meetingIndicatorStyle",
         "meetingWebhookURL",
         "meetingWebhookEnabled",
@@ -577,8 +583,9 @@ final class SettingsManager {
     }
 
     // Text processing
-    var removeFillersEnabled: Bool       { didSet { Defaults[.removeFillersEnabled]     = removeFillersEnabled } }
-    var removeFalseStartsEnabled: Bool   { didSet { Defaults[.removeFalseStartsEnabled] = removeFalseStartsEnabled } }
+    var removeFillersEnabled: Bool             { didSet { Defaults[.removeFillersEnabled]             = removeFillersEnabled } }
+    var removeFalseStartsEnabled: Bool         { didSet { Defaults[.removeFalseStartsEnabled]         = removeFalseStartsEnabled } }
+    var localDisfluencyClassifierEnabled: Bool { didSet { Defaults[.localDisfluencyClassifierEnabled] = localDisfluencyClassifierEnabled } }
     var itnEnabled: Bool                 { didSet { Defaults[.itnEnabled]               = itnEnabled } }
     /// Recognition-level biasing toward dictionary/learned words (Parakeet +
     /// CTC helper model). On by default, but automatic acquisition remains
@@ -1212,6 +1219,17 @@ final class SettingsManager {
         }
     }
 
+    var writingStyleRulesJSON: String {
+        didSet {
+            Defaults[.writingStyleRulesJSON] = writingStyleRulesJSON
+        }
+    }
+
+    var writingStyleRules: [WritingStyleRule] {
+        get { WritingStyleRuleEngine.decode(json: writingStyleRulesJSON) }
+        set { writingStyleRulesJSON = WritingStyleRuleEngine.encode(newValue) }
+    }
+
     var aiCommandReplyMode: CommandReplyMode {
         didSet {
             Defaults[.aiCommandReplyMode] = aiCommandReplyMode.rawValue
@@ -1686,6 +1704,12 @@ final class SettingsManager {
             NotificationCenter.default.post(name: .workspaceRoamingSettingsChanged, object: nil)
         }
     }
+    var meetingAutoOpenLiveNotes: Bool {
+        didSet {
+            Defaults[.meetingAutoOpenLiveNotes] = meetingAutoOpenLiveNotes
+            NotificationCenter.default.post(name: .workspaceRoamingSettingsChanged, object: nil)
+        }
+    }
     /// Where a recording meeting shows itself: the right-edge tab or the notch.
     /// A display preference for this Mac, so it doesn't roam with the workspace.
     var meetingIndicatorStyle: MeetingIndicatorStyle {
@@ -2027,8 +2051,9 @@ final class SettingsManager {
         if Defaults[.primedLanguages] != initialPrimedLanguages {
             Defaults[.primedLanguages] = initialPrimedLanguages
         }
-        removeFillersEnabled     = Defaults[.removeFillersEnabled]
-        removeFalseStartsEnabled = Defaults[.removeFalseStartsEnabled]
+        removeFillersEnabled             = Defaults[.removeFillersEnabled]
+        removeFalseStartsEnabled         = Defaults[.removeFalseStartsEnabled]
+        localDisfluencyClassifierEnabled = Defaults[.localDisfluencyClassifierEnabled]
         itnEnabled               = Defaults[.itnEnabled]
         vocabularyBoostEnabled   = Defaults[.vocabularyBoostEnabled]
         dictationFinishingMode = DictationFinishingMode(rawValue: Defaults[.dictationFinishingMode]) ?? .balanced
@@ -2136,6 +2161,7 @@ final class SettingsManager {
         aiCommandDefaultFolder     = Defaults[.aiCommandDefaultFolder]
         aiCommandFolderBindingsJSON = Defaults[.aiCommandFolderBindingsJSON]
         aiCommandWebhooksJSON      = Defaults[.aiCommandWebhooksJSON]
+        writingStyleRulesJSON      = Defaults[.writingStyleRulesJSON]
         aiCommandReplyMode         = CommandReplyMode(rawValue: Defaults[.aiCommandReplyMode]) ?? .adaptive
         lowLatencyMode           = Defaults[.lowLatencyMode]
         saveAudioEnabled         = Defaults[.saveAudioEnabled]
@@ -2190,6 +2216,7 @@ final class SettingsManager {
         meetingDefaultTemplateID = Defaults[.meetingDefaultTemplateID]
         meetingAutoOpenEnhancedNotes = Defaults[.meetingAutoOpenEnhancedNotes]
         meetingAutoOpenFloatingNotes = Defaults[.meetingAutoOpenFloatingNotes]
+        meetingAutoOpenLiveNotes = Defaults[.meetingAutoOpenLiveNotes]
         meetingIndicatorStyle    = IndicatorOffering.meetingStyle(
             MeetingIndicatorStyle(rawValue: Defaults[.meetingIndicatorStyle]) ?? .defaultStyle,
             labsAllIndicatorsEnabled: initialLabsAllIndicatorsEnabled
@@ -2255,6 +2282,7 @@ final class SettingsManager {
         Defaults[.primedLanguages] = primedLanguages
         Defaults[.removeFillersEnabled] = removeFillersEnabled
         Defaults[.removeFalseStartsEnabled] = removeFalseStartsEnabled
+        Defaults[.localDisfluencyClassifierEnabled] = localDisfluencyClassifierEnabled
         Defaults[.itnEnabled] = itnEnabled
         Defaults[.liveFieldStreamingEnabled] = liveFieldStreamingEnabled
         Defaults[.memoLiveTranscriptPreviewEnabled] = memoLiveTranscriptPreviewEnabled
@@ -2327,6 +2355,7 @@ final class SettingsManager {
         Defaults[.aiCommandDefaultFolder] = aiCommandDefaultFolder
         Defaults[.aiCommandFolderBindingsJSON] = aiCommandFolderBindingsJSON
         Defaults[.aiCommandWebhooksJSON] = aiCommandWebhooksJSON
+        Defaults[.writingStyleRulesJSON] = writingStyleRulesJSON
         Defaults[.aiCommandReplyMode] = aiCommandReplyMode.rawValue
         Defaults[.lowLatencyMode] = lowLatencyMode
         Defaults[.followSystemMicrophone] = followSystemMicrophone
@@ -2380,6 +2409,7 @@ final class SettingsManager {
         Defaults[.meetingDefaultTemplateID] = meetingDefaultTemplateID
         Defaults[.meetingAutoOpenEnhancedNotes] = meetingAutoOpenEnhancedNotes
         Defaults[.meetingAutoOpenFloatingNotes] = meetingAutoOpenFloatingNotes
+        Defaults[.meetingAutoOpenLiveNotes] = meetingAutoOpenLiveNotes
         Defaults[.meetingIndicatorStyle] = meetingIndicatorStyle.rawValue
         Defaults[.meetingWebhookURL] = meetingWebhookURL
         Defaults[.meetingWebhookEnabled] = meetingWebhookEnabled

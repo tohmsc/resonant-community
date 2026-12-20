@@ -109,7 +109,7 @@ describe("?settings= deep links", () => {
 
 describe("nav.open pushes", () => {
   /** Every route Swift (AppNavigation.swift, AppState.swift) and Windows (app_state.rs, e2e_tour.rs) send. */
-  const SWIFT_SETTINGS_SECTIONS = ["ai", "backup", "commands", "dictation", "general", "labs", "meetings", "models", "privacy", "writing"];
+  const SWIFT_SETTINGS_SECTIONS = ["ai", "backup", "commands", "dictation", "general", "indicators", "labs", "meetings", "models", "privacy", "writing"];
   const WINDOWS_SETTINGS_SECTIONS = ["account", "ai", "commands", "dictation", "general", "indicators", "mcp", "meetings", "privacy", "speech-models"];
 
   it("finds every section Swift and Windows send in their source", () => {

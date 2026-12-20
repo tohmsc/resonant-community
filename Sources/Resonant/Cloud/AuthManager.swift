@@ -68,11 +68,44 @@ final class AuthManager {
     private nonisolated static let pendingAuthInitiatedAtDefaultsKey = "pendingDesktopAuthStartedAt"
 
     nonisolated static var preferredCallbackScheme: String {
-        preferredCallbackScheme(bundleIdentifier: Bundle.main.bundleIdentifier ?? AppRuntime.bundleIdentifier)
+        preferredCallbackScheme(
+            bundleIdentifier: Bundle.main.bundleIdentifier ?? AppRuntime.bundleIdentifier,
+            infoDictionary: Bundle.main.infoDictionary
+        )
     }
 
-    nonisolated static func preferredCallbackScheme(bundleIdentifier: String?) -> String {
+    private nonisolated static func packagedURLScheme(from infoDictionary: [String: Any]?) -> String? {
+        guard let urlTypes = infoDictionary?["CFBundleURLTypes"] as? [[String: Any]] else {
+            return nil
+        }
+        for entry in urlTypes {
+            guard let schemes = entry["CFBundleURLSchemes"] as? [String] else { continue }
+            for raw in schemes {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !trimmed.isEmpty {
+                    return trimmed
+                }
+            }
+        }
+        return nil
+    }
+
+    nonisolated static func preferredCallbackScheme(
+        bundleIdentifier: String?,
+        infoDictionary: [String: Any]? = nil
+    ) -> String {
         let normalizedBundleID = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if AppEnvironment.isCommunityDistribution(infoDictionary: infoDictionary)
+            || normalizedBundleID == "org.resonant.community"
+            || normalizedBundleID == "org.resonant.community.dev" {
+            if let packagedScheme = packagedURLScheme(from: infoDictionary) {
+                return packagedScheme
+            }
+            if normalizedBundleID?.hasSuffix(".dev") == true {
+                return "resonant-community-dev"
+            }
+            return "resonant-community"
+        }
         if normalizedBundleID == "com.resonance.resonant.dev" || normalizedBundleID?.hasSuffix(".dev") == true {
             return "resonantmac-dev"
         }
@@ -108,8 +141,17 @@ final class AuthManager {
     }
 
     nonisolated static func isAppScheme(_ url: URL) -> Bool {
-        guard let scheme = url.scheme else { return false }
-        return ["resonantmac", "resonant", "resonantmac-dev", "resonant-dev"].contains(scheme)
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        let knownSchemes = Set([
+            "resonantmac",
+            "resonant",
+            "resonantmac-dev",
+            "resonant-dev",
+            "resonant-community",
+            "resonant-community-dev",
+            preferredCallbackScheme.lowercased(),
+        ])
+        return knownSchemes.contains(scheme)
     }
 
     nonisolated static var preferredCallbackURL: String {
@@ -1324,6 +1366,9 @@ final class AuthManager {
     // MARK: - Legacy browser bridge (fallback only)
 
     func initiateLogin(onComplete: (@MainActor @Sendable (URL) async -> Void)? = nil) {
+        guard AppRuntime.appEnvironment.configuredAuthBaseURL() != nil else {
+            return
+        }
         Self.registerPreferredURLSchemeHandler()
         // A new attempt: older interactive attempts stop at their next step.
         activeInteractiveAttemptID = UUID()

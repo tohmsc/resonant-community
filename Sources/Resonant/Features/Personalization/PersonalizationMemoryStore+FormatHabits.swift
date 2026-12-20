@@ -32,15 +32,14 @@ extension PersonalizationMemoryStore {
     /// Called with a style record about to replace the stored one: raises
     /// each rule this edit tipped the surface's policy into.
     func noteStylePolicyChange(to record: StyleRecord, forKey key: String, surface: SurfaceDescriptor) {
-        guard let onFormatHabitActivated else { return }
         let before = stylesByKey[key] ?? Self.blankStyleRecord(key: key, surface: surface)
-        let surfaceName = Self.normalizedOptional(surface.appName) ?? Self.normalizedOptional(surface.siteName)
+        let surfaceName = Self.displayOptional(surface.appName) ?? Self.displayOptional(surface.siteName)
         let rules = FormatHabitActivation.activatedStyleRules(
             from: Self.stylePolicy(from: before),
             to: Self.stylePolicy(from: record)
         )
         for rule in rules {
-            onFormatHabitActivated(FormatHabitActivation(
+            emitFormatHabitActivated(FormatHabitActivation(
                 kind: .stylePolicy(rule: rule, surfaceName: surfaceName, styleKey: key)
             ))
         }

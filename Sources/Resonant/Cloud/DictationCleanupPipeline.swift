@@ -31,6 +31,15 @@ struct DictationCleanupPipeline {
     /// Direct on-device / Local AI / BYOK cleanup provider used when no hosted
     /// cloud cleanup runs. Nil by default so unit tests stay deterministic.
     var directAICleanupProvider: (@MainActor (_ transcript: String, _ contextHint: String?, _ dictionaryTerms: [String]) async -> (text: String, engineLabel: String)?)? = nil
+    var directAICleanupWithStyleProvider: (@MainActor (_ transcript: String, _ contextHint: String?, _ dictionaryTerms: [String], _ styleInstruction: String?, _ polishLevel: DictationPolishLevel) async -> (text: String, engineLabel: String)?)? = nil
+    var livePostAIFormattingProvider: (@MainActor (_ transcript: String) -> DirectCleanupPostAIFormattingSnapshot?)? = nil
+    var liveHostedEditExemplarsProvider: (@MainActor (_ captured: [DictationEditExemplar], _ surface: SurfaceDescriptor) -> [DictationEditExemplar])? = nil
+    /// Explicit per-surface and per-app style overrides configured in Settings.
+    var writingStyleRules: [WritingStyleRule] = []
+    /// Learned per-surface token casings re-applied after AI cleanup so
+    /// brand casing and acronyms survive model rewrites.
+    var learnedWordCasings: [String: String] = [:]
+    var autoPunctuationEnabled: Bool = true
     /// Per-surface cleanup latitude; `.standard` keeps today's behavior.
     var polishSettings: DictationPolishSettings = .standard
     /// The dictation language setting and the user's dictionary terms, for
@@ -38,6 +47,9 @@ struct DictationCleanupPipeline {
     /// each result's context packet.
     var language: String?
     var dictionaryTerms: [String] = []
+    /// Threshold-eligible dictionary written forms safe for post-AI casing
+    /// restoration. When nil, falls back to `dictionaryTerms` for test callers.
+    var eligibleDictionaryWrittenForms: [String]? = nil
     /// Confirmed dictionary written forms safe for AI spelling reference. When
     /// nil, falls back to `dictionaryTerms` for test callers.
     var aiDictionaryTerms: [String]? = nil
@@ -58,12 +70,29 @@ struct DictationCleanupPipeline {
         emailMode: CloudProcessingSupport.EmailDictationMode
     ) async -> Outcome {
         let budget = DictationFinishingBudget(duration: finishingBudget)
+        let hasTargetContext = Self.hasTargetContext(for: result)
+        let resolvedSurface = result.contextPacket?.surface ?? SurfaceClassifier.classify(
+            appName: result.targetApp,
+            bundleId: result.targetBundleId,
+            windowTitle: result.windowTitle,
+            browserURL: result.browserURL,
+            focusedFieldContent: result.focusedFieldContent
+        )
+        let effectiveSurfaceScope = WritingStyleRuleEngine.effectiveSurfaceScope(for: resolvedSurface)
+        let explicitRule = hasTargetContext && !writingStyleRules.isEmpty
+            ? WritingStyleRuleEngine.resolve(
+                rules: writingStyleRules,
+                surface: resolvedSurface,
+                surfaceScopeOverride: effectiveSurfaceScope
+            )
+            : nil
         let cleanupProfile = CloudProcessingSupport.cleanupPromptProfile(
             appName: result.targetApp,
             bundleId: result.targetBundleId,
             windowTitle: result.windowTitle,
             browserURL: result.browserURL,
-            emailMode: emailMode
+            emailMode: emailMode,
+            surface: resolvedSurface
         )
         let listIntent = CloudProcessingSupport.listIntent(
             transcript: transcript,
@@ -88,11 +117,14 @@ struct DictationCleanupPipeline {
             serverDurationMs: Int? = nil,
             cloudSubmission: CloudContextPersonalizationSubmission = .none
         ) async -> Outcome {
+            let liveFormatting = livePostAIFormattingProvider?(transcript)
+            let activeStyleRule = liveFormatting != nil ? liveFormatting?.styleRule : explicitRule
+            let activeResult = liveFormatting.map { result.withContextPacket($0.contextPacket) } ?? result
             let normalized = EmailSignatureSupport.normalizeDictatedEmailText(
                 transcript,
                 mode: emailMode,
                 fallbackSenderName: fallbackSenderName,
-                existingFieldContent: result.focusedFieldContent
+                existingFieldContent: activeResult.focusedFieldContent
             )
             var cleanupTrace = DictationQualityTrace.Cleanup(
                 status: status,
@@ -107,13 +139,20 @@ struct DictationCleanupPipeline {
                 serverDurationMs: serverDurationMs
             )
             cleanupTrace.recordCloudContextSubmission(cloudSubmission)
-            return await localQualityOutcome(
+            let local = await localQualityOutcome(
                 transcript: transcript,
                 normalizedText: normalized,
-                result: result,
+                result: activeResult,
                 cleanupProfile: cleanupProfile,
-                cleanupTrace: cleanupTrace
+                cleanupTrace: cleanupTrace,
+                dictionaryTermsOverride: liveFormatting?.dictionaryTerms
             ).outcome
+            return applyingExplicitLocalStyle(
+                local,
+                styleRule: activeStyleRule,
+                emailMode: emailMode,
+                liveFormatting: liveFormatting
+            )
         }
 
         // The dictation's account already ended: nothing goes to the cloud.
@@ -125,7 +164,7 @@ struct DictationCleanupPipeline {
             return await localOutcome(reason: "email_signoff_only")
         }
 
-        let polishLevel = polishSettings.level(for: cleanupProfile)
+        let polishLevel = explicitRule?.resolvedPolishLevel ?? polishSettings.level(for: effectiveSurfaceScope)
         if polishLevel == .verbatim {
             return await localOutcome(reason: "polish_verbatim")
         }
@@ -145,6 +184,8 @@ struct DictationCleanupPipeline {
                 cleanupProfile: cleanupProfile,
                 listIntent: listIntent,
                 emailMode: emailMode,
+                styleRule: explicitRule,
+                polishLevel: polishLevel,
                 budget: budget
             ) {
                 return directOutcome
@@ -161,6 +202,8 @@ struct DictationCleanupPipeline {
                 cleanupProfile: cleanupProfile,
                 listIntent: listIntent,
                 emailMode: emailMode,
+                styleRule: explicitRule,
+                polishLevel: polishLevel,
                 budget: budget
             ) {
                 return directOutcome
@@ -187,7 +230,26 @@ struct DictationCleanupPipeline {
             confirmedDictionaryTerms: confirmedDict,
             matcher: matcher
         )
+        let combinedStyleHint = Self.mergedStyleHint(
+            explicitInstruction: explicitRule?.aiStyleInstruction(autoPunctuationEnabled: autoPunctuationEnabled),
+            learnedHint: cloudContextPayload.styleHint
+        )
         var cleanupStarted = false
+        let forbidLists = explicitRule?.stylePolicy.listMarkers == .omit
+        let cloudEditExemplars: [DictationEditExemplar] =
+            PersonalizationMemoryStore.isSurfaceEligibleForEditExemplar(resolvedSurface)
+            ? (result.contextPacket?.editExemplars ?? [])
+            : []
+        let hostedEditExemplarsProvider: (@MainActor () -> [DictationEditExemplar])? =
+            liveHostedEditExemplarsProvider.map { provider in
+                { @MainActor in
+                    guard !cloudEditExemplars.isEmpty,
+                          PersonalizationMemoryStore.isSurfaceEligibleForEditExemplar(resolvedSurface) else {
+                        return []
+                    }
+                    return provider(cloudEditExemplars, resolvedSurface)
+                }
+            }
         let cleanupResult = await budget.value {
             if sessionChanged() {
                 return ConvexClient.DictationCleanupResult(
@@ -205,14 +267,17 @@ struct DictationCleanupPipeline {
                 browserURL: result.browserURL,
                 dictionaryTerms: filteredBiasTerms,
                 recentTexts: recentTexts,
-                styleHint: cloudContextPayload.styleHint,
+                styleHint: combinedStyleHint,
                 cleanupProfileOverride: cleanupProfile,
                 pauseAnnotatedTranscript: result.pauseAnnotatedTranscript,
-                editExemplars: result.contextPacket?.editExemplars ?? [],
+                editExemplars: cloudEditExemplars,
                 polishLevel: polishLevel,
                 forbiddenContextTerms: forbiddenTerms,
+                forbidLists: forbidLists,
                 allowFreeUsage: false,
-                expectedSessionID: pipelineSessionID
+                expectedSessionID: pipelineSessionID,
+                fallbackSenderName: fallbackSenderName,
+                editExemplarsProvider: hostedEditExemplarsProvider
             )
         }
         guard let cleanupResult else {
@@ -279,7 +344,6 @@ struct DictationCleanupPipeline {
                 cleanup: candidateDecision.applying(to: fallback.cleanup)
             )
         }
-
         // The account changed after cleanup: no quality repair under another
         // account, and the cleaned text is not used.
         if sessionChanged() {
@@ -300,27 +364,102 @@ struct DictationCleanupPipeline {
             return Outcome(text: fallback.text, cleanup: trace)
         }
 
+        let liveFormatting = livePostAIFormattingProvider?(transcript)
+        let activeResult = liveFormatting.map { result.withContextPacket($0.contextPacket) } ?? result
+        let activeDictionaryTerms = liveFormatting?.dictionaryTerms ?? dictionaryTerms
+        let activeStyleRule = liveFormatting != nil ? liveFormatting?.styleRule : explicitRule
+        if let livePolishLevel = liveFormatting?.polishLevel,
+           livePolishLevel == .verbatim || livePolishLevel != polishLevel {
+            return await localOutcome(
+                reason: livePolishLevel == .verbatim ? "polish_verbatim" : "polish_level_changed",
+                status: .fallbackLocal,
+                attempted: cleanupResult.trace.attempted,
+                accepted: false,
+                path: cleanupResult.trace.path,
+                sanitizerRejectReason: nil,
+                clientDurationMs: cleanupResult.trace.clientDurationMs,
+                serverDurationMs: cleanupResult.trace.serverDurationMs,
+                cloudSubmission: cloudSubmission
+            )
+        }
+        if activeStyleRule?.stylePolicy.listMarkers == .omit,
+           WritingStyleRuleEngine.introducedBulletList(original: transcript, candidate: cleaned) {
+            return await localOutcome(
+                reason: "disallowed_bullet_list",
+                status: .fallbackLocal,
+                attempted: cleanupResult.trace.attempted,
+                accepted: false,
+                path: cleanupResult.trace.path,
+                sanitizerRejectReason: "disallowed_bullet_list",
+                clientDurationMs: cleanupResult.trace.clientDurationMs,
+                serverDurationMs: cleanupResult.trace.serverDurationMs,
+                cloudSubmission: cloudSubmission
+            )
+        }
         let protectedCleaned = ContextualEntityRepair.repairScreenNamesOnly(
             cleaned,
-            using: result.contextPacket,
-            dictionaryWrittenForms: dictionaryTerms
+            using: activeResult.contextPacket,
+            dictionaryWrittenForms: activeDictionaryTerms,
+            fallbackSenderName: fallbackSenderName
         )
         let normalized = EmailSignatureSupport.normalizeDictatedEmailText(
             protectedCleaned,
             mode: emailMode,
             fallbackSenderName: fallbackSenderName,
-            existingFieldContent: result.focusedFieldContent
+            existingFieldContent: activeResult.focusedFieldContent
         )
-        return await qualityRepairIfNeeded(
+        let qualityOutcome = await qualityRepairIfNeeded(
             transcript: transcript,
             normalizedText: normalized,
-            result: result,
+            result: activeResult,
             cleanupProfile: cleanupProfile,
             listIntent: listIntent,
             emailMode: emailMode,
+            styleRule: activeStyleRule,
             cleanupTrace: cleanupTrace,
             budget: budget,
-            expectedSessionID: pipelineSessionID
+            expectedSessionID: pipelineSessionID,
+            dictionaryTermsOverride: liveFormatting?.dictionaryTerms,
+            confirmedDictionaryTermsOverride: liveFormatting?.confirmedDictionaryTerms
+        )
+        let finalFormatting = livePostAIFormattingProvider?(transcript) ?? liveFormatting
+        let finalStyleRule = finalFormatting != nil ? finalFormatting?.styleRule : activeStyleRule
+        if let livePolishLevel = finalFormatting?.polishLevel,
+           livePolishLevel == .verbatim || livePolishLevel != polishLevel {
+            return await localOutcome(
+                reason: livePolishLevel == .verbatim ? "polish_verbatim" : "polish_level_changed",
+                status: .fallbackLocal,
+                attempted: qualityOutcome.cleanup.attempted,
+                accepted: false,
+                path: qualityOutcome.cleanup.path,
+                sanitizerRejectReason: nil,
+                clientDurationMs: qualityOutcome.cleanup.clientDurationMs,
+                serverDurationMs: qualityOutcome.cleanup.serverDurationMs,
+                cloudSubmission: cloudSubmission
+            )
+        }
+        if finalStyleRule?.stylePolicy.listMarkers == .omit,
+           WritingStyleRuleEngine.introducedBulletList(original: transcript, candidate: qualityOutcome.text) {
+            return await localOutcome(
+                reason: "disallowed_bullet_list",
+                status: .fallbackLocal,
+                attempted: qualityOutcome.cleanup.attempted,
+                accepted: false,
+                path: qualityOutcome.cleanup.path,
+                sanitizerRejectReason: "disallowed_bullet_list",
+                clientDurationMs: qualityOutcome.cleanup.clientDurationMs,
+                serverDurationMs: qualityOutcome.cleanup.serverDurationMs,
+                cloudSubmission: cloudSubmission
+            )
+        }
+        return Outcome(
+            text: applyingPostAIStyleAndCasing(
+                qualityOutcome.text,
+                styleRule: finalStyleRule,
+                emailMode: emailMode,
+                liveFormatting: finalFormatting
+            ),
+            cleanup: qualityOutcome.cleanup
         )
     }
 
@@ -330,45 +469,93 @@ struct DictationCleanupPipeline {
         cleanupProfile: CloudProcessingSupport.CleanupPromptProfile,
         listIntent: CloudProcessingSupport.ListIntent,
         emailMode: CloudProcessingSupport.EmailDictationMode,
+        styleRule: WritingStyleRule? = nil,
+        polishLevel: DictationPolishLevel = .clean,
         budget: DictationFinishingBudget
     ) async -> Outcome? {
-        guard let directAICleanupProvider else { return nil }
+        guard directAICleanupWithStyleProvider != nil || directAICleanupProvider != nil else {
+            return nil
+        }
         onStage?(0.5, "Cleaning up…")
         let inputs = Self.directAICleanupInputs(
             transcript: transcript,
             result: result,
             confirmedDictionaryTerms: aiDictionaryTerms ?? dictionaryTerms
         )
-        let aiResult = await budget.value {
-            await directAICleanupProvider(transcript, inputs.contextHint, inputs.preferredTerms)
+        let styleInstruction = styleRule?.aiStyleInstruction(autoPunctuationEnabled: autoPunctuationEnabled)
+        let aiResult = await budget.value { () -> (text: String, engineLabel: String)? in
+            if let directAICleanupWithStyleProvider {
+                return await directAICleanupWithStyleProvider(
+                    transcript,
+                    inputs.contextHint,
+                    inputs.preferredTerms,
+                    styleInstruction,
+                    polishLevel
+                )
+            }
+            if let directAICleanupProvider {
+                return await directAICleanupProvider(
+                    transcript,
+                    inputs.contextHint,
+                    inputs.preferredTerms
+                )
+            }
+            return nil
         }
         guard case let .some(.some(resolved)) = aiResult else { return nil }
+        let liveFormatting = livePostAIFormattingProvider?(transcript)
+        let activeStyleRule = liveFormatting != nil ? liveFormatting?.styleRule : styleRule
+        let activeResult = liveFormatting.map { result.withContextPacket($0.contextPacket) } ?? result
+        let activeForbiddenTerms = liveFormatting?.forbiddenContextTerms ?? inputs.forbiddenContextTerms
+        let activeDictionaryTerms = liveFormatting?.dictionaryTerms ?? dictionaryTerms
         let closedPath = Self.closedDirectAICleanupPath(for: resolved.engineLabel)
+        if let disallowedReason = directAICleanupDisallowedReason(
+            liveFormatting: liveFormatting,
+            dispatchedPolishLevel: polishLevel
+        ) {
+            return await directAIFallbackOutcome(
+                transcript: transcript,
+                result: activeResult,
+                cleanupProfile: cleanupProfile,
+                listIntent: listIntent,
+                emailMode: emailMode,
+                styleRule: activeStyleRule,
+                path: closedPath,
+                fallbackReason: disallowedReason,
+                sanitizerRejectReason: nil,
+                liveFormatting: liveFormatting
+            )
+        }
         let rawCandidate = resolved.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawCandidate.isEmpty else {
             return await directAIFallbackOutcome(
                 transcript: transcript,
-                result: result,
+                result: activeResult,
                 cleanupProfile: cleanupProfile,
                 listIntent: listIntent,
                 emailMode: emailMode,
+                styleRule: activeStyleRule,
                 path: closedPath,
                 fallbackReason: "empty-output",
-                sanitizerRejectReason: "empty-output"
+                sanitizerRejectReason: "empty-output",
+                liveFormatting: liveFormatting
             )
         }
 
         // Route direct AI output through the exact same sanitizer, fact guard,
         // language-change guard, and question/perspective checks as hosted cloud cleanup.
-        // Direct AI always uses the strict clean-only prompt (`directAICleanupInstruction`),
-        // so always sanitize with `.clean` rather than loosening thresholds for `.polish`.
+        // Only the style/polish-aware provider actually receives polished instructions;
+        // legacy test hooks stay at `.clean`.
+        let sanitizerPolishLevel: DictationPolishLevel = directAICleanupWithStyleProvider != nil ? polishLevel : .clean
+        let senderName = fallbackSenderName
         let (sanitized, rejectedFusedCount) = await Task.detached(priority: .userInitiated) {
             let outcome = CloudProcessingSupport.sanitizePostProcessingOutput(
                 original: transcript,
                 result: rawCandidate,
                 profile: cleanupProfile,
-                polishLevel: .clean,
-                forbiddenContextTerms: inputs.forbiddenContextTerms
+                polishLevel: sanitizerPolishLevel,
+                forbiddenContextTerms: activeForbiddenTerms,
+                fallbackSenderName: senderName
             )
             let fusedCount: Int
             if !outcome.accepted, outcome.reason == CloudProcessingSupport.wordBoundaryFusedRejectReason {
@@ -380,15 +567,43 @@ struct DictationCleanupPipeline {
         }.value
         guard sanitized.accepted else {
             let rejectReason = sanitized.reason ?? "sanitizer_rejected"
+            if rejectReason == "negation-dropped" {
+                let gateDecision = await Task.detached(priority: .userInitiated) {
+                    DictationCleanupCandidateGate.resolve(
+                        original: transcript,
+                        candidate: rawCandidate
+                    )
+                }.value
+                if !gateDecision.accepted && gateDecision.issue == .parallelClauseContentDeletion {
+                    let fallback = await directAIFallbackOutcome(
+                        transcript: transcript,
+                        result: activeResult,
+                        cleanupProfile: cleanupProfile,
+                        listIntent: listIntent,
+                        emailMode: emailMode,
+                        styleRule: activeStyleRule,
+                        path: closedPath,
+                        fallbackReason: DictationQualityIssue.parallelClauseContentDeletion.rawValue,
+                        sanitizerRejectReason: rejectReason,
+                        liveFormatting: liveFormatting
+                    )
+                    return Outcome(
+                        text: fallback.text,
+                        cleanup: gateDecision.applying(to: fallback.cleanup)
+                    )
+                }
+            }
             let fallback = await directAIFallbackOutcome(
                 transcript: transcript,
-                result: result,
+                result: activeResult,
                 cleanupProfile: cleanupProfile,
                 listIntent: listIntent,
                 emailMode: emailMode,
+                styleRule: activeStyleRule,
                 path: closedPath,
                 fallbackReason: rejectReason,
-                sanitizerRejectReason: rejectReason
+                sanitizerRejectReason: rejectReason,
+                liveFormatting: liveFormatting
             )
             if rejectReason == CloudProcessingSupport.wordBoundaryFusedRejectReason {
                 var trace = fallback.cleanup
@@ -405,13 +620,15 @@ struct DictationCleanupPipeline {
         guard !sanitizedCandidate.isEmpty else {
             return await directAIFallbackOutcome(
                 transcript: transcript,
-                result: result,
+                result: activeResult,
                 cleanupProfile: cleanupProfile,
                 listIntent: listIntent,
                 emailMode: emailMode,
+                styleRule: activeStyleRule,
                 path: closedPath,
                 fallbackReason: "empty-output",
-                sanitizerRejectReason: "empty-output"
+                sanitizerRejectReason: "empty-output",
+                liveFormatting: liveFormatting
             )
         }
 
@@ -419,8 +636,9 @@ struct DictationCleanupPipeline {
         // an aligned name (e.g. "Nik" -> "Nick") or lose freshly capitalized casing.
         let candidate = ContextualEntityRepair.repairScreenNamesOnly(
             sanitizedCandidate,
-            using: result.contextPacket,
-            dictionaryWrittenForms: dictionaryTerms
+            using: activeResult.contextPacket,
+            dictionaryWrittenForms: activeDictionaryTerms,
+            fallbackSenderName: fallbackSenderName
         )
 
         let gateDecision = await Task.detached(priority: .userInitiated) {
@@ -434,17 +652,34 @@ struct DictationCleanupPipeline {
                 ?? DictationQualityIssue.parallelClauseContentDeletion.rawValue
             let fallback = await directAIFallbackOutcome(
                 transcript: transcript,
-                result: result,
+                result: activeResult,
                 cleanupProfile: cleanupProfile,
                 listIntent: listIntent,
                 emailMode: emailMode,
+                styleRule: activeStyleRule,
                 path: closedPath,
                 fallbackReason: reason,
-                sanitizerRejectReason: nil
+                sanitizerRejectReason: nil,
+                liveFormatting: liveFormatting
             )
             return Outcome(
                 text: fallback.text,
                 cleanup: gateDecision.applying(to: fallback.cleanup)
+            )
+        }
+        if activeStyleRule?.stylePolicy.listMarkers == .omit,
+           WritingStyleRuleEngine.introducedBulletList(original: transcript, candidate: candidate) {
+            return await directAIFallbackOutcome(
+                transcript: transcript,
+                result: activeResult,
+                cleanupProfile: cleanupProfile,
+                listIntent: listIntent,
+                emailMode: emailMode,
+                styleRule: activeStyleRule,
+                path: closedPath,
+                fallbackReason: "disallowed_bullet_list",
+                sanitizerRejectReason: "disallowed_bullet_list",
+                liveFormatting: liveFormatting
             )
         }
 
@@ -452,7 +687,7 @@ struct DictationCleanupPipeline {
             candidate,
             mode: emailMode,
             fallbackSenderName: fallbackSenderName,
-            existingFieldContent: result.focusedFieldContent
+            existingFieldContent: activeResult.focusedFieldContent
         )
         let trace = DictationQualityTrace.Cleanup(
             status: .accepted,
@@ -466,13 +701,75 @@ struct DictationCleanupPipeline {
             clientDurationMs: nil,
             serverDurationMs: nil
         )
-        return await localQualityOutcome(
+        let repaired = await localQualityOutcome(
             transcript: transcript,
             normalizedText: normalized,
-            result: result,
+            result: activeResult,
             cleanupProfile: cleanupProfile,
-            cleanupTrace: trace
+            cleanupTrace: trace,
+            dictionaryTermsOverride: liveFormatting?.dictionaryTerms
         ).outcome
+        let finalFormatting = livePostAIFormattingProvider?(transcript) ?? liveFormatting
+        let finalStyleRule = finalFormatting != nil ? finalFormatting?.styleRule : activeStyleRule
+        let finalResult = finalFormatting.map { result.withContextPacket($0.contextPacket) } ?? activeResult
+        if let disallowedReason = directAICleanupDisallowedReason(
+            liveFormatting: finalFormatting,
+            dispatchedPolishLevel: polishLevel
+        ) {
+            return await directAIFallbackOutcome(
+                transcript: transcript,
+                result: finalResult,
+                cleanupProfile: cleanupProfile,
+                listIntent: listIntent,
+                emailMode: emailMode,
+                styleRule: finalStyleRule,
+                path: closedPath,
+                fallbackReason: disallowedReason,
+                sanitizerRejectReason: nil,
+                liveFormatting: finalFormatting
+            )
+        }
+        if finalStyleRule?.stylePolicy.listMarkers == .omit,
+           WritingStyleRuleEngine.introducedBulletList(original: transcript, candidate: repaired.text) {
+            return await directAIFallbackOutcome(
+                transcript: transcript,
+                result: finalResult,
+                cleanupProfile: cleanupProfile,
+                listIntent: listIntent,
+                emailMode: emailMode,
+                styleRule: finalStyleRule,
+                path: closedPath,
+                fallbackReason: "disallowed_bullet_list",
+                sanitizerRejectReason: "disallowed_bullet_list",
+                liveFormatting: finalFormatting
+            )
+        }
+        return Outcome(
+            text: applyingPostAIStyleAndCasing(
+                repaired.text,
+                styleRule: finalStyleRule,
+                emailMode: emailMode,
+                liveFormatting: finalFormatting
+            ),
+            cleanup: repaired.cleanup
+        )
+    }
+
+    private func directAICleanupDisallowedReason(
+        liveFormatting: DirectCleanupPostAIFormattingSnapshot?,
+        dispatchedPolishLevel: DictationPolishLevel
+    ) -> String? {
+        guard let liveFormatting else { return nil }
+        if !liveFormatting.directAICleanupAllowed {
+            return "ai_cleanup_disabled"
+        }
+        if liveFormatting.polishLevel == .verbatim {
+            return "polish_verbatim"
+        }
+        if liveFormatting.polishLevel != dispatchedPolishLevel {
+            return "polish_level_changed"
+        }
+        return nil
     }
 
     private func directAIFallbackOutcome(
@@ -481,9 +778,11 @@ struct DictationCleanupPipeline {
         cleanupProfile: CloudProcessingSupport.CleanupPromptProfile,
         listIntent: CloudProcessingSupport.ListIntent,
         emailMode: CloudProcessingSupport.EmailDictationMode,
+        styleRule: WritingStyleRule? = nil,
         path: String,
         fallbackReason: String,
-        sanitizerRejectReason: String?
+        sanitizerRejectReason: String?,
+        liveFormatting: DirectCleanupPostAIFormattingSnapshot? = nil
     ) async -> Outcome {
         let normalized = EmailSignatureSupport.normalizeDictatedEmailText(
             transcript,
@@ -503,13 +802,20 @@ struct DictationCleanupPipeline {
             clientDurationMs: nil,
             serverDurationMs: nil
         )
-        return await localQualityOutcome(
+        let local = await localQualityOutcome(
             transcript: transcript,
             normalizedText: normalized,
             result: result,
             cleanupProfile: cleanupProfile,
-            cleanupTrace: trace
+            cleanupTrace: trace,
+            dictionaryTermsOverride: liveFormatting?.dictionaryTerms
         ).outcome
+        return applyingExplicitLocalStyle(
+            local,
+            styleRule: styleRule,
+            emailMode: emailMode,
+            liveFormatting: liveFormatting
+        )
     }
 
     // MARK: - Quality repair
@@ -521,16 +827,20 @@ struct DictationCleanupPipeline {
         cleanupProfile: CloudProcessingSupport.CleanupPromptProfile,
         listIntent: CloudProcessingSupport.ListIntent,
         emailMode: CloudProcessingSupport.EmailDictationMode,
+        styleRule: WritingStyleRule? = nil,
         cleanupTrace: DictationQualityTrace.Cleanup,
         budget: DictationFinishingBudget,
-        expectedSessionID: UUID?
+        expectedSessionID: UUID?,
+        dictionaryTermsOverride: [String]? = nil,
+        confirmedDictionaryTermsOverride: [String]? = nil
     ) async -> Outcome {
         let (localQuality, lint) = await localQualityOutcome(
             transcript: transcript,
             normalizedText: normalizedText,
             result: result,
             cleanupProfile: cleanupProfile,
-            cleanupTrace: cleanupTrace
+            cleanupTrace: cleanupTrace,
+            dictionaryTermsOverride: dictionaryTermsOverride
         )
         let candidateText = localQuality.text
         var trace = localQuality.cleanup
@@ -567,7 +877,12 @@ struct DictationCleanupPipeline {
         let cloudContextPayload = CloudContextSanitizer.cleanupPayload(
             from: result.contextPacket
         )
-        let confirmedDict = aiDictionaryTerms ?? dictionaryTerms
+        let confirmedDict: [String]
+        if let confirmedDictionaryTermsOverride {
+            confirmedDict = confirmedDictionaryTermsOverride
+        } else {
+            confirmedDict = aiDictionaryTerms ?? dictionaryTerms
+        }
         let matcher = TranscriptTokenMatcher(transcript: transcript)
         let filteredBiasTerms = Self.filterHostedBiasTerms(
             cloudContextPayload.biasTerms,
@@ -578,6 +893,10 @@ struct DictationCleanupPipeline {
             result: result,
             confirmedDictionaryTerms: confirmedDict,
             matcher: matcher
+        )
+        let repairStyleHint = Self.mergedStyleHint(
+            explicitInstruction: styleRule?.aiStyleInstruction(autoPunctuationEnabled: autoPunctuationEnabled),
+            learnedHint: cloudContextPayload.styleHint
         )
         var repairStarted = false
         let repairResult = await budget.value {
@@ -597,9 +916,11 @@ struct DictationCleanupPipeline {
                 bundleId: result.targetBundleId,
                 browserURL: result.browserURL,
                 dictionaryTerms: filteredBiasTerms,
-                styleHint: cloudContextPayload.styleHint,
+                styleHint: repairStyleHint,
                 forbiddenContextTerms: forbiddenTerms,
-                expectedSessionID: expectedSessionID
+                forbidLists: styleRule?.stylePolicy.listMarkers == .omit,
+                expectedSessionID: expectedSessionID,
+                fallbackSenderName: fallbackSenderName
             )
         }
         markLatency?("qualityRepairEnd")
@@ -641,7 +962,10 @@ struct DictationCleanupPipeline {
         }
 
         let repairedLanguage = language
-        let repairedKnownTerms = knownTerms(for: result)
+        let repairedKnownTerms = knownTerms(
+            for: result,
+            dictionaryTermsOverride: dictionaryTermsOverride
+        )
         let (postLint, repairDecision) = await Task.detached(priority: .userInitiated) {
             let postLint = DictationQualityLint.evaluate(
                 originalTranscript: transcript,
@@ -671,8 +995,90 @@ struct DictationCleanupPipeline {
             trace.qualityRepairRejectReason = "no_quality_improvement"
             return Outcome(text: candidateText, cleanup: trace)
         }
+        let postRepairFormatting = livePostAIFormattingProvider?(transcript)
+        let postRepairRule = postRepairFormatting != nil ? postRepairFormatting?.styleRule : styleRule
+        if postRepairRule?.stylePolicy.listMarkers == .omit,
+           (WritingStyleRuleEngine.introducedBulletList(original: candidateText, candidate: normalizedRepair)
+               || WritingStyleRuleEngine.introducedBulletList(original: transcript, candidate: normalizedRepair)) {
+            trace.qualityRepairAccepted = false
+            trace.qualityRepairRejectReason = "disallowed_bullet_list"
+            return Outcome(text: candidateText, cleanup: trace)
+        }
 
         return Outcome(text: normalizedRepair, cleanup: trace)
+    }
+
+    private func applyingExplicitLocalStyle(
+        _ outcome: Outcome,
+        styleRule: WritingStyleRule?,
+        emailMode: CloudProcessingSupport.EmailDictationMode,
+        liveFormatting: DirectCleanupPostAIFormattingSnapshot? = nil
+    ) -> Outcome {
+        guard emailMode != .signoffOnly, let styleRule else {
+            return outcome
+        }
+        return Outcome(
+            text: applyingPostAIStyleAndCasing(
+                outcome.text,
+                styleRule: styleRule,
+                emailMode: emailMode,
+                liveFormatting: liveFormatting
+            ),
+            cleanup: outcome.cleanup
+        )
+    }
+
+    private func applyingPostAIStyleAndCasing(
+        _ text: String,
+        styleRule: WritingStyleRule?,
+        emailMode: CloudProcessingSupport.EmailDictationMode,
+        liveFormatting: DirectCleanupPostAIFormattingSnapshot? = nil
+    ) -> String {
+        var out = text
+        if let styleRule {
+            out = WritingStyleRuleEngine.applyDeterministicFormatting(
+                out,
+                policy: styleRule.stylePolicy,
+                autoPunctuationEnabled: liveFormatting?.autoPunctuationEnabled ?? autoPunctuationEnabled,
+                preserveEmailClosing: emailMode != .nonEmail,
+                fallbackSenderName: fallbackSenderName
+            )
+        }
+        let canonicalWrittenForms: [String]
+        if let liveForms = liveFormatting?.eligibleDictionaryWrittenForms {
+            canonicalWrittenForms = liveForms
+        } else if let eligibleDictionaryWrittenForms {
+            canonicalWrittenForms = eligibleDictionaryWrittenForms
+        } else {
+            canonicalWrittenForms = liveFormatting?.dictionaryTerms ?? dictionaryTerms
+        }
+        let activeLearnedCasings = liveFormatting?.learnedWordCasings ?? learnedWordCasings
+        if !canonicalWrittenForms.isEmpty || !activeLearnedCasings.isEmpty {
+            out = WritingStyleRuleEngine.restoreCanonicalCasings(
+                out,
+                writtenForms: canonicalWrittenForms,
+                learnedCasings: activeLearnedCasings
+            )
+        }
+        return out
+    }
+
+    private static func mergedStyleHint(
+        explicitInstruction: String?,
+        learnedHint: String?
+    ) -> String? {
+        let trimmedExplicit = explicitInstruction?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedLearned = learnedHint?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedExplicit.isEmpty && !trimmedLearned.isEmpty {
+            return "\(trimmedExplicit)\n\(trimmedLearned)"
+        }
+        if !trimmedExplicit.isEmpty {
+            return trimmedExplicit
+        }
+        if !trimmedLearned.isEmpty {
+            return trimmedLearned
+        }
+        return nil
     }
 
     /// Runs lint + deterministic local repairs off `@MainActor` (spell-checker
@@ -683,12 +1089,13 @@ struct DictationCleanupPipeline {
         normalizedText: String,
         result: TranscriptionResult,
         cleanupProfile: CloudProcessingSupport.CleanupPromptProfile,
-        cleanupTrace: DictationQualityTrace.Cleanup
+        cleanupTrace: DictationQualityTrace.Cleanup,
+        dictionaryTermsOverride: [String]? = nil
     ) async -> (outcome: Outcome, postLocalLint: DictationQualityLintResult) {
         let appKey = Self.appKey(for: result)
         let surfaceKind = Self.surfaceKind(for: result)
         let activeLanguage = language
-        let terms = knownTerms(for: result)
+        let terms = knownTerms(for: result, dictionaryTermsOverride: dictionaryTermsOverride)
         let (locallyRepaired, lint, postLocalLint) = await Task.detached(priority: .userInitiated) {
             let initialLint = DictationQualityLint.evaluate(
                 originalTranscript: transcript,
@@ -1097,8 +1504,13 @@ struct DictationCleanupPipeline {
 
     /// Words the local repairs treat as words: the user's dictionary terms
     /// and the names on screen.
-    private func knownTerms(for result: TranscriptionResult) -> [String] {
-        dictionaryTerms + (result.contextPacket?.entities.map(\.value) ?? [])
+    private func knownTerms(
+        for result: TranscriptionResult,
+        dictionaryTermsOverride: [String]? = nil
+    ) -> [String] {
+        let activeDictionaryTerms = dictionaryTermsOverride ?? dictionaryTerms
+        let screenEntityTerms = result.contextPacket?.entities.map(\.value) ?? []
+        return activeDictionaryTerms + screenEntityTerms
     }
 
     private func shouldAttemptQualityRepair(
@@ -1118,6 +1530,16 @@ struct DictationCleanupPipeline {
         case .message, .emailFragment:
             return false
         }
+    }
+
+    private static func hasTargetContext(for result: TranscriptionResult) -> Bool {
+        WritingStyleRuleEngine.hasValidTargetContext(for: result.contextPacket?.surface)
+            || WritingStyleRuleEngine.hasNonEmptyMetadata([
+                result.targetApp,
+                result.targetBundleId,
+                result.windowTitle,
+                result.browserURL,
+            ])
     }
 
     private static func appKey(for result: TranscriptionResult) -> String {

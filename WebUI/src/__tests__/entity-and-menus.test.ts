@@ -6,7 +6,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { Menu } from "@base-ui/react/menu";
 import { call } from "../bridge";
-import { AppContextMenuHost, findContextTarget, MenuSpecItems, shouldUseNativeContextMenu } from "../components/ContextMenu";
+import { AppContextMenuHost, findContextTarget, type MenuSpec, MenuSpecItems, shouldUseNativeContextMenu } from "../components/ContextMenu";
 import { AddDomainPopover, CompanyPickerPopover, LinkPersonPopover, normalizeDomainInput } from "../components/LinkPersonPopover";
 import { MeetingsProvider } from "../meetings";
 import { computeScrollFadeFlags, MeetingOrganizePopover, SidebarLibrary } from "../components/Organize";
@@ -18,7 +18,10 @@ import {
   formatRelativeMetDate,
   formatTotalDuration,
   groupMeetingsByMonth,
+  isSyntheticSummaryNoise,
   isUnfiledRecentMeeting,
+  PersonScreen,
+  previewLine,
   ProjectScreen,
   UnfiledScreen,
 } from "../screens/Entity";
@@ -129,8 +132,10 @@ describe("Entity stats, timeline grouping, filtering & cohorts", () => {
       meeting("m3", { title: "Acme Kickoff", date: "2026-11-02T10:00:00Z", folderIds: ["f-sales"], hasNotes: true, hasTranscript: true, people: [{ name: "Ana", email: "ana@acme.com" }] }),
     ];
 
-    const grouped = groupMeetingsByMonth(items);
+    const grouped = groupMeetingsByMonth(items, now);
     expect(grouped.map((g) => g.key)).toEqual(["2026-11", "2026-10"]);
+    expect(grouped.map((g) => g.label)).toEqual(["November", "October"]);
+    expect(groupMeetingsByMonth(items, new Date("2027-02-01T10:00:00Z")).map((g) => g.label)).toEqual(["November 2026", "October 2026"]);
     expect(grouped[0]!.items.map((i) => i.id)).toEqual(["m2", "m3"]);
 
     expect(filterEntityMeetings(items, { query: "", projectFilter: "__unfiled", withNotes: false, withTranscript: false }).map((i) => i.id)).toEqual(["m1"]);
@@ -947,7 +952,6 @@ describe("Rendered Base UI menus and filtered Unfiled triage", () => {
               onBack: () => undefined,
               onOpenPerson: () => undefined,
               onOpenMeeting: () => undefined,
-              onAsk: () => undefined,
             })
           )
         );
@@ -1074,7 +1078,6 @@ describe("Rendered Base UI menus and filtered Unfiled triage", () => {
               onBack: () => undefined,
               onOpenPerson: () => undefined,
               onOpenMeeting: () => undefined,
-              onAsk: () => undefined,
             })
           )
         );
@@ -1113,7 +1116,6 @@ describe("Rendered Base UI menus and filtered Unfiled triage", () => {
               onBack: () => undefined,
               onOpenPerson: () => undefined,
               onOpenMeeting: () => undefined,
-              onAsk: () => undefined,
             })
           )
         );
@@ -1206,7 +1208,6 @@ describe("Rendered Base UI menus and filtered Unfiled triage", () => {
               onBack: () => undefined,
               onOpenPerson: () => undefined,
               onOpenMeeting: () => undefined,
-              onAsk: () => undefined,
             })
           )
         );
@@ -1237,7 +1238,6 @@ describe("Rendered Base UI menus and filtered Unfiled triage", () => {
               onBack: () => undefined,
               onOpenPerson: () => undefined,
               onOpenMeeting: () => undefined,
-              onAsk: () => undefined,
             })
           )
         );
@@ -1390,11 +1390,7 @@ describe("filterEntityMeetings company filter and ProjectScreen", () => {
               headerMenu: { entries: [] },
               rowMenuSpec: () => ({ entries: [] }),
               onBack: () => undefined,
-              onOpenCompany: () => undefined,
               onOpenMeeting: () => undefined,
-              onAsk: () => undefined,
-              onAddCompany: () => undefined,
-              onRemoveCompany: () => undefined,
               onOpenRules: () => undefined,
             })
           )
@@ -1409,12 +1405,12 @@ describe("filterEntityMeetings company filter and ProjectScreen", () => {
       expect(titles).toEqual(["Joint Syndicate Sync", "Historical Sequoia Pitch"]);
 
       const multiRow = [...host.querySelectorAll(".mrow")].find((r) => r.textContent?.includes("Joint Syndicate Sync"))!;
-      const multiChips = [...multiRow.querySelectorAll(".co-chip:not(.co-chip-more) > span:last-child")].map((el) => el.textContent);
-      expect(multiChips).toEqual(["Sequoia", "Benchmark"]);
-      expect(multiRow.querySelector(".co-chip-more")?.textContent).toBe("+1");
+      expect(multiRow.querySelector(".mrow-co")?.textContent).toBe("Sequoia +2");
+      expect(multiRow.querySelector(".mrow-co")?.getAttribute("title")).toBe("Sequoia, Benchmark, Index");
+      expect(host.querySelectorAll(".mrow .co-chip, .mrow .k")).toHaveLength(0);
 
       // Open Company filter menu and filter to Benchmark
-      const filterTrigger = [...host.querySelectorAll(".ent-tools button")].find((b) => b.textContent?.includes("Company")) as HTMLButtonElement;
+      const filterTrigger = [...host.querySelectorAll(".ent-tools button")].find((b) => b.textContent === "All companies") as HTMLButtonElement;
       await act(async () => { filterTrigger.click(); });
       await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
       const benchOption = [...document.querySelectorAll('[role="menuitemradio"]')].find((el) =>
@@ -1424,9 +1420,218 @@ describe("filterEntityMeetings company filter and ProjectScreen", () => {
       await act(async () => { benchOption.click(); });
       await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
       expect([...host.querySelectorAll(".mrow .ttl")].map((el) => el.textContent)).toEqual(["Joint Syndicate Sync"]);
+
+      // The filter already names the company: rows drop it, the toolbar shows how much is hidden
+      expect(host.querySelector(".mrow-co")).toBeNull();
+      expect(host.querySelector(".ent-filtered [role='status']")?.textContent).toBe("1 of 2");
+      const clear = host.querySelector<HTMLButtonElement>(".ent-filtered button")!;
+      expect(clear.textContent).toBe("Clear");
+      await act(async () => { clear.click(); });
+      expect(host.querySelectorAll(".mrow")).toHaveLength(2);
+      expect(host.querySelector(".ent-filtered button")).toBeNull();
+      expect(host.querySelector(".mrow-co")).not.toBeNull();
     } finally {
       await act(async () => { root.unmount(); });
       host.remove();
     }
+  });
+
+  const vc: FolderSummary = { id: "f-vc", name: "VC", count: 1, builtIn: false, origin: "custom", lastAt: "2026-11-26T10:00:00Z" };
+  const co = (name: string, domain: string): CompanySummary => ({
+    id: `co_dom_${domain}`, domain, name, count: 1, people: 1, lastAt: "2026-11-26T10:00:00Z",
+  });
+  const companyRule = (c: CompanySummary): FilingRuleDTO => ({ id: `r-${c.domain}`, folderId: "f-vc", kind: "company", value: c.id! });
+
+  const menu: MenuSpec = { entries: [{ type: "item", label: "Open", onSelect: () => undefined }] };
+
+  async function renderProject(
+    over: Partial<Parameters<typeof ProjectScreen>[0]>,
+    check: (host: HTMLElement) => Promise<void> | void
+  ) {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(
+          createElement(
+            MeetingsProvider,
+            null,
+            createElement(ProjectScreen, {
+              folder: vc,
+              folders: [vc],
+              rules: [],
+              companies: [],
+              items: [],
+              selfEmails: new Set<string>(),
+              headerMenu: menu,
+              rowMenuSpec: () => menu,
+              onBack: () => undefined,
+              onOpenMeeting: () => undefined,
+              onOpenRules: () => undefined,
+              ...over,
+            })
+          )
+        );
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+      await check(host);
+    } finally {
+      await act(async () => { root.unmount(); });
+      host.remove();
+    }
+  }
+
+  it("keeps the project header to one line of facts with a link to the filing rules", async () => {
+    const cos = [co("Sequoia", "sequoia.com"), co("Accel", "accel.com"), co("Index", "index.com")];
+    const onOpenRules = vi.fn();
+    const items = [meeting("today", { date: new Date().toISOString(), folderIds: ["f-vc"] })];
+    await renderProject({ companies: cos, rules: cos.map(companyRule), items, onOpenRules }, async (host) => {
+      expect(host.querySelector('[aria-label^="Ask about"]')).toBeNull();
+      expect(host.querySelectorAll(".md-acts button")).toHaveLength(1);
+      expect(host.querySelector(".ent-stats, .proj-companies, .ent-bar h2")).toBeNull();
+      expect(host.querySelector(".proj-meta")?.textContent).toBe("1 meeting·last met today·auto-files Sequoia, Accel +1");
+      await act(async () => { host.querySelector<HTMLButtonElement>(".proj-rules-link")!.click(); });
+      expect(onOpenRules).toHaveBeenCalledOnce();
+    });
+  });
+
+  it("falls back to a rule count, then to a quiet Filing rules action", async () => {
+    const keyword: FilingRuleDTO = { id: "r-kw", folderId: "f-vc", kind: "titleContains", value: "fundraise" };
+    const elsewhere: FilingRuleDTO = { id: "r-x", folderId: "f-other", kind: "titleContains", value: "hiring" };
+    await renderProject({ rules: [keyword, elsewhere] }, (host) => {
+      expect(host.querySelector(".proj-meta")?.textContent).toBe("0 meetings·1 filing rule");
+    });
+    const onOpenRules = vi.fn();
+    await renderProject({ rules: [elsewhere], onOpenRules }, async (host) => {
+      expect(host.querySelector(".proj-rules-link")).toBeNull();
+      const action = host.querySelector<HTMLButtonElement>(".proj-meta .ent-acts")!;
+      expect(action.textContent).toBe("Filing rules");
+      await act(async () => { action.click(); });
+      expect(onOpenRules).toHaveBeenCalledOnce();
+    });
+  });
+
+  it("leaves the user's own company off rows and out of the company filter", async () => {
+    const own = co("Sourcetms", "sourcetms.com");
+    const partlyOwn: CompanySummary = { ...co("Joint Venture", "jv.com"), domains: ["jv.com", "sourcetms.com"] };
+    const cos = [own, partlyOwn, co("Sequoia", "sequoia.com")];
+    const items = [
+      meeting("ext", { folderIds: ["f-vc"], companyIds: cos.map((c) => c.id!) }),
+      meeting("int", { folderIds: ["f-vc"], companyIds: [own.id!] }),
+    ];
+    await renderProject({ companies: cos, items, ownDomains: [" SourceTMS.com "] }, async (host) => {
+      expect([...host.querySelectorAll(".mrow-co")].map((el) => el.textContent)).toEqual(["Joint Venture +1"]);
+      const trigger = [...host.querySelectorAll<HTMLButtonElement>(".ent-tools button")].find((b) => b.textContent === "All companies")!;
+      await act(async () => { trigger.click(); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+      const options = [...document.querySelectorAll('[role="menuitemradio"]')].map((el) => el.textContent);
+      expect(options).toEqual(["All companies2", "Joint Venture1", "Sequoia1", "No company1"]);
+    });
+  });
+
+  it("renders compact rows without a gist and moves faces into the hover rail", async () => {
+    const items = [
+      meeting("noise", { title: "Pitch", folderIds: ["f-vc"], notesPreview: "Pitch with Speaker 1, Them (20m) focused on pricing, work.", hasNotes: true, hasTranscript: true, people: [{ name: "Ana", email: "ana@acme.com" }] }),
+      meeting("bare", { title: "Intro", folderIds: ["f-vc"], notesPreview: null, hasNotes: false, hasTranscript: true }),
+      meeting("real", { title: "Terms", folderIds: ["f-vc"], notesPreview: "Agreed on a pilot.", hasNotes: true, hasTranscript: true }),
+    ];
+    await renderProject({ items }, (host) => {
+      const row = (title: string) => [...host.querySelectorAll<HTMLElement>(".mrow")].find((el) => el.querySelector(".ttl")?.textContent === title)!;
+      expect(row("Pitch").querySelector(".sub")).toBeNull();
+      expect(row("Pitch").classList.contains("has-sub")).toBe(false);
+      expect(row("Intro").querySelector(".sub.muted")?.textContent).toBe("Transcript only");
+      expect(row("Terms").querySelector(".sub")?.textContent).toBe("Agreed on a pilot.");
+      expect(row("Terms").classList.contains("has-sub")).toBe(true);
+      expect(row("Pitch").querySelector(".row-acts .faces-sm")).not.toBeNull();
+      expect(host.querySelector(".row-right .faces-sm")).toBeNull();
+      expect([...row("Pitch").querySelectorAll(".row-acts button")].map((b) => b.getAttribute("aria-label"))).toEqual(["Open Transcript", "Organize"]);
+      expect(row("Pitch").querySelector(".mrow-date-m")?.textContent).toBe(row("Pitch").querySelector(".t")?.textContent);
+      const header = host.querySelector(".group-h")!;
+      expect(header.className).toBe("group-h");
+      expect(header.textContent).toMatch(/^November( 2026)?$/);
+    });
+  });
+
+  it("PersonScreen has no Ask button but keeps its stats", async () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const ana: PersonSummary = { key: "ana@acme.com", name: "Ana", email: "ana@acme.com", domain: "acme.com", count: 1, lastAt: "2026-11-26T10:00:00Z" };
+    try {
+      await act(async () => {
+        root.render(
+          createElement(MeetingsProvider, null, createElement(PersonScreen, {
+            person: ana,
+            allPeople: [ana],
+            companies: [],
+            items: [meeting("1", { people: [{ name: "Ana", email: "ana@acme.com" }] })],
+            folders: [],
+            selfEmails: new Set<string>(),
+            headerMenu: { entries: [] },
+            rowMenuSpec: () => ({ entries: [] }),
+            onBack: () => undefined,
+            onOpenPerson: () => undefined,
+            onOpenCompany: () => undefined,
+            onOpenMeeting: () => undefined,
+          }))
+        );
+      });
+      expect(host.querySelector('[aria-label^="Ask about"]')).toBeNull();
+      expect(host.querySelector(".ent-stats")).not.toBeNull();
+      expect(host.querySelector(".ent-bar h2")?.textContent).toBe("Meetings 1");
+      expect([...host.querySelectorAll(".ent-tools button")].map((b) => b.textContent)).toContain("All projects");
+    } finally {
+      await act(async () => { root.unmount(); });
+      host.remove();
+    }
+  });
+});
+
+describe("meeting row gist", () => {
+  it.each([
+    ["Pitch (20m) focused on hiring.", "Sync"],
+    ["Pitch (20m).", "Pitch"],
+    ["Discussion focused on hiring.", "Sync"],
+    ["Meeting notes captured.", "Sync"],
+    ["No notes or speech captured yet.", "Sync"],
+    ["No notes yet", "Sync"],
+    ["Recording only", "Sync"],
+    ["**Sync** with Speaker 2", "Other"],
+    ["Sync with Speaker 1, Them, Thomas (34m)", "Other"],
+    ["Sync with Them (12m)", "Other"],
+    ["Call with ana@acme.com (32m)", "Other"],
+    ["**Acme Sync** with Ana and Bo", "Acme Sync"],
+    ["Sync with Alice, Bob focused on work, company.", "Sync"],
+    ["acme sync", "Acme Sync"],
+    ["## Context & Introductions", "Sync"],
+    ["**Next Steps:**", "Sync"],
+    ["  ", "Sync"],
+  ])("treats %j as noise", (text, title) => {
+    expect(isSyntheticSummaryNoise(text, title)).toBe(true);
+  });
+
+  it.each([
+    ["Agreed to pilot SSO with Acme's onboarding cohort.", "Acme Sync"],
+    ["The team focused on churn.", "Sync"],
+    ["Agreed to share pricing with them.", "Sync"],
+    ["Discussion focused on reducing onboarding friction. We agreed to launch Friday.", "Sync"],
+    ["Meeting with Acme confirmed the renewal.", "Meeting"],
+    ["Meeting with Acme confirmed renewal. We focused on onboarding.", "Meeting"],
+    ["**Meeting** with Acme confirmed the renewal.", "Meeting"],
+    ["Meeting with Acme focused on onboarding.", "Meeting"],
+    ["Summary of open pricing questions for NewCo.", "Sync"],
+    ["Budget approved.", ""],
+  ])("keeps %j", (text, title) => {
+    expect(isSyntheticSummaryNoise(text, title)).toBe(false);
+  });
+
+  it("returns the gist, Transcript only, legacy text, or nothing", () => {
+    expect(previewLine(meeting("1", { notesPreview: " Agreed on a pilot. ", hasNotes: true }))).toEqual({ text: "Agreed on a pilot.", muted: false });
+    expect(previewLine(meeting("2", { notesPreview: null, hasNotes: false, hasTranscript: true }))).toEqual({ text: "Transcript only", muted: true });
+    expect(previewLine(meeting("3", { notesPreview: "Overview", hasNotes: true, hasTranscript: true }))).toBeNull();
+    expect(previewLine(meeting("4", { notesPreview: null, hasNotes: false, hasTranscript: false, text: "Raw text" }))).toBeNull();
+    expect(previewLine(meeting("5", { text: "Quarterly review" }))).toEqual({ text: "Quarterly review", muted: false });
+    expect(previewLine(meeting("6", { text: "Meeting 6" }))).toBeNull();
   });
 });

@@ -21,6 +21,7 @@ pub struct LocalApiConfig {
     pub dot_resonant_dir: PathBuf,
     pub db_path: PathBuf,
     pub archive_dir: PathBuf,
+    pub settings_path: Option<PathBuf>,
     pub hipaa_mode: bool,
     pub port: u16,
 }
@@ -29,6 +30,7 @@ pub struct LocalApiConfig {
 struct ApiState {
     db_path: PathBuf,
     archive_dir: PathBuf,
+    settings_path: Option<PathBuf>,
     hipaa_mode: Arc<RwLock<bool>>,
     token: String,
 }
@@ -81,9 +83,20 @@ pub fn build_router(
     hipaa_mode: Arc<RwLock<bool>>,
     token: String,
 ) -> Router {
+    build_router_with_settings(db_path, archive_dir, None, hipaa_mode, token)
+}
+
+pub fn build_router_with_settings(
+    db_path: PathBuf,
+    archive_dir: PathBuf,
+    settings_path: Option<PathBuf>,
+    hipaa_mode: Arc<RwLock<bool>>,
+    token: String,
+) -> Router {
     let state = ApiState {
         db_path,
         archive_dir,
+        settings_path,
         hipaa_mode,
         token,
     };
@@ -142,7 +155,7 @@ async fn require_bearer_auth(
     if provided.is_empty() || !constant_time_eq(provided.as_bytes(), state.token.as_bytes()) {
         return (
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "Unauthorized. Pass Authorization: Bearer <token> from ~/.resonant/api.token." })),
+            Json(json!({ "error": "Unauthorized. Pass Authorization: Bearer <token> from ~/.resonant-community/api.token." })),
         )
             .into_response();
     }
@@ -163,7 +176,13 @@ pub async fn start_local_api_server(cfg: LocalApiConfig) -> anyhow::Result<Local
     let port_file = cfg.dot_resonant_dir.join("api.port");
     std::fs::write(&port_file, bound_port.to_string())?;
 
-    let app = build_router(cfg.db_path, cfg.archive_dir, hipaa_arc.clone(), token);
+    let app = build_router_with_settings(
+        cfg.db_path,
+        cfg.archive_dir,
+        cfg.settings_path,
+        hipaa_arc.clone(),
+        token,
+    );
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let _ = axum::serve(listener, app)
@@ -186,7 +205,7 @@ async fn get_status() -> Json<Value> {
         "server": "resonant",
         "platform": "windows",
         "version": "1.0.0",
-        "auth": "Bearer token required on all endpoints except /status. Token lives at ~/.resonant/api.token.",
+        "auth": "Bearer token required on all endpoints except /status. Token lives at ~/.resonant-community/api.token.",
         "endpoints": [
             "/search",
             "/recent",
@@ -213,7 +232,14 @@ async fn get_tools() -> Json<Value> {
 
 fn call_tool(state: &ApiState, name: &str, args: &serde_json::Map<String, Value>) -> WorkspaceToolCallResult {
     let hipaa = state.hipaa_mode.read().map(|g| *g).unwrap_or(false);
-    WorkspaceTools::handle(name, args, &state.db_path, Some(&state.archive_dir), hipaa)
+    WorkspaceTools::handle_with_settings(
+        name,
+        args,
+        &state.db_path,
+        Some(&state.archive_dir),
+        state.settings_path.as_deref(),
+        hipaa,
+    )
 }
 
 fn query_to_map(query: &HashMap<String, String>, drop_keys: &[&str], aliases: &[(&str, &str)]) -> serde_json::Map<String, Value> {

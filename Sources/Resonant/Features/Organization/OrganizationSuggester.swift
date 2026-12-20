@@ -150,6 +150,232 @@ enum OrganizationSuggester {
         return label.split(whereSeparator: { $0 == "-" || $0 == "_" }).map { $0.capitalized }.joined(separator: " ")
     }
 
+    private static func resolvedDomainsAndNames(
+        for group: [MeetingPerson],
+        ownDomains own: Set<String>,
+        companyByEmail: [String: OrganizationStore.ResolvedCompany],
+        excludedCompanyEmails: Set<String>,
+        selfEmails: Set<String>
+    ) -> [(id: String, name: String, domain: String)] {
+        var seen: Set<String> = []
+        var out: [(id: String, name: String, domain: String)] = []
+        for p in group {
+            if let email = p.email?.lowercased() {
+                if selfEmails.contains(email) { continue }
+                if let resolved = companyByEmail[email] {
+                    if seen.insert(resolved.id).inserted {
+                        out.append((resolved.id, resolved.name, resolved.primaryDomain))
+                    }
+                    continue
+                }
+                if excludedCompanyEmails.contains(email) { continue }
+            }
+            if let d = p.domain?.lowercased(), !OrganizationStore.isGenericDomain(d), !own.contains(d) {
+                let cid = OrganizationStore.implicitCompanyID(forDomain: d)
+                if seen.insert(cid).inserted {
+                    out.append((cid, companyName(forDomain: d), d))
+                }
+            }
+        }
+        return out
+    }
+
+    /// Precomputed per-folder inverted index for batch suggestion queries over
+    /// unfiled meetings. Builds company/person/template lookups once per
+    /// snapshot so company scoring is O(F * C_item) and single-email person
+    /// hits resolve in O(1) without rescanning every filed meeting.
+    struct SuggestionIndex {
+        private struct PersonHit {
+            let meetingOrder: Int
+            let personOrder: Int
+            let displayName: String
+        }
+
+        private struct IndexedFolder {
+            let id: String
+            let name: String
+            let order: Int
+            let itemIDSet: Set<String>
+            let emailHits: [String: [PersonHit]]
+            let companyHits: [String: (label: String, count: Int)]
+            let templateKeywords: [String]
+        }
+
+        private let ownDomains: Set<String>
+        private let companyByEmail: [String: OrganizationStore.ResolvedCompany]
+        private let excludedCompanyEmails: Set<String>
+        private let selfEmails: Set<String>
+        private let dismissedItemIDs: Set<String>
+        private let folders: [IndexedFolder]
+
+        init(
+            folders: [FolderMembers],
+            peopleByItem: [String: [MeetingPerson]],
+            ownDomains own: Set<String>,
+            companyByEmail: [String: OrganizationStore.ResolvedCompany] = [:],
+            excludedCompanyEmails: Set<String> = [],
+            selfEmails: Set<String> = [],
+            templates: [MeetingFolder.ProjectTemplate] = [],
+            dismissedItemIDs: Set<String> = []
+        ) {
+            self.ownDomains = own
+            self.companyByEmail = companyByEmail
+            self.excludedCompanyEmails = excludedCompanyEmails
+            self.selfEmails = selfEmails
+            self.dismissedItemIDs = dismissedItemIDs
+
+            var indexed: [IndexedFolder] = []
+            indexed.reserveCapacity(folders.count)
+            for folder in folders {
+                var emailHits: [String: [PersonHit]] = [:]
+                var companyHits: [String: (label: String, count: Int)] = [:]
+                for (meetingOrder, other) in folder.itemIDs.enumerated() {
+                    guard let otherPeople = peopleByItem[other], !otherPeople.isEmpty else { continue }
+                    var seenEmailsInMeeting: Set<String> = []
+                    for (personOrder, p) in otherPeople.enumerated() {
+                        guard let e = p.email?.lowercased(), !selfEmails.contains(e) else { continue }
+                        let eligible = companyByEmail[e] != nil
+                            || !(p.domain.map { own.contains($0.lowercased()) } ?? false)
+                        guard eligible, seenEmailsInMeeting.insert(e).inserted else { continue }
+                        emailHits[e, default: []].append(
+                            PersonHit(meetingOrder: meetingOrder, personOrder: personOrder, displayName: p.displayName)
+                        )
+                    }
+                    for co in OrganizationSuggester.resolvedDomainsAndNames(
+                        for: otherPeople,
+                        ownDomains: own,
+                        companyByEmail: companyByEmail,
+                        excludedCompanyEmails: excludedCompanyEmails,
+                        selfEmails: selfEmails
+                    ) {
+                        var cur = companyHits[co.id] ?? (co.domain.isEmpty ? co.name : co.domain, 0)
+                        cur.count += 1
+                        companyHits[co.id] = cur
+                    }
+                }
+                let templateKeywords = templates.first(where: {
+                    folder.origin == "template:\($0.id)"
+                        || $0.id == folder.id
+                        || $0.name.caseInsensitiveCompare(folder.name) == .orderedSame
+                })?.suggestedKeywords ?? []
+                indexed.append(IndexedFolder(
+                    id: folder.id,
+                    name: folder.name,
+                    order: folder.order,
+                    itemIDSet: Set(folder.itemIDs),
+                    emailHits: emailHits,
+                    companyHits: companyHits,
+                    templateKeywords: templateKeywords
+                ))
+            }
+            self.folders = indexed
+        }
+
+        func suggestions(
+            forItem itemID: String,
+            title: String = "",
+            people: [MeetingPerson],
+            limit: Int = 2
+        ) -> [Suggestion] {
+            guard !dismissedItemIDs.contains(itemID) else { return [] }
+
+            var emails: Set<String> = []
+            for p in people {
+                guard let email = p.email?.lowercased(), !selfEmails.contains(email) else { continue }
+                emails.insert(email)
+            }
+            let itemCompanyIDs = Set(OrganizationSuggester.resolvedDomainsAndNames(
+                for: people,
+                ownDomains: ownDomains,
+                companyByEmail: companyByEmail,
+                excludedCompanyEmails: excludedCompanyEmails,
+                selfEmails: selfEmails
+            ).map(\.id))
+
+            struct Score {
+                let folderID: String
+                let folderName: String
+                let folderOrder: Int
+                var points = 0
+                var sharedPerson: String?
+                var companyHits: [String: (label: String, count: Int)] = [:]
+                var keywordHit: String?
+            }
+
+            var scored: [Score] = []
+            for folder in folders where !folder.itemIDSet.contains(itemID) {
+                var s = Score(folderID: folder.id, folderName: folder.name, folderOrder: folder.order)
+
+                if !emails.isEmpty && !folder.emailHits.isEmpty {
+                    var matchedLists: [[PersonHit]] = []
+                    for email in emails {
+                        if let hits = folder.emailHits[email], !hits.isEmpty {
+                            matchedLists.append(hits)
+                        }
+                    }
+                    if matchedLists.count == 1, let single = matchedLists.first {
+                        s.points += 2 * single.count
+                        s.sharedPerson = single[0].displayName
+                    } else if matchedLists.count > 1 {
+                        var distinctMeetings: Set<Int> = []
+                        var earliest: PersonHit?
+                        for list in matchedLists {
+                            for hit in list {
+                                distinctMeetings.insert(hit.meetingOrder)
+                                if let cur = earliest {
+                                    if hit.meetingOrder < cur.meetingOrder
+                                        || (hit.meetingOrder == cur.meetingOrder && hit.personOrder < cur.personOrder) {
+                                        earliest = hit
+                                    }
+                                } else {
+                                    earliest = hit
+                                }
+                            }
+                        }
+                        s.points += 2 * distinctMeetings.count
+                        s.sharedPerson = earliest?.displayName
+                    }
+                }
+
+                if !itemCompanyIDs.isEmpty && !folder.companyHits.isEmpty {
+                    for cid in itemCompanyIDs {
+                        if let hit = folder.companyHits[cid] {
+                            s.points += hit.count
+                            s.companyHits[cid] = hit
+                        }
+                    }
+                }
+
+                if !title.isEmpty,
+                   !folder.templateKeywords.isEmpty,
+                   let kw = folder.templateKeywords.first(where: { title.localizedCaseInsensitiveContains($0) }) {
+                    s.points += 1
+                    s.keywordHit = kw
+                }
+
+                if s.points > 0 { scored.append(s) }
+            }
+
+            let folderSuggestions = scored
+                .sorted { $0.points != $1.points ? $0.points > $1.points : $0.folderOrder < $1.folderOrder }
+                .prefix(limit)
+                .map { s -> Suggestion in
+                    let reason: String
+                    if let (_, hit) = s.companyHits.max(by: { $0.value.count < $1.value.count }) {
+                        reason = hit.count == 1 ? "1 meeting with \(hit.label) is here" : "\(hit.count) meetings with \(hit.label) are here"
+                    } else if let sharedPerson = s.sharedPerson {
+                        reason = "\(sharedPerson) is in meetings here"
+                    } else if let kw = s.keywordHit {
+                        reason = "Title matches “\(kw)”"
+                    } else {
+                        reason = "Matches this project"
+                    }
+                    return Suggestion(kind: "folder", folderID: s.folderID, name: s.folderName, reason: reason)
+                }
+            return Array(folderSuggestions)
+        }
+    }
+
     static func suggestions(
         forItem itemID: String,
         title: String = "",
@@ -165,93 +391,17 @@ enum OrganizationSuggester {
         limit: Int = 2
     ) -> [Suggestion] {
         guard !dismissedItemIDs.contains(itemID) else { return [] }
-
-        let externalPeople = people.filter { p in
-            guard let email = p.email?.lowercased() else { return true }
-            return !selfEmails.contains(email)
-        }
-        let emails = Set(externalPeople.compactMap { $0.email?.lowercased() })
-
-        func resolvedDomainsAndNames(for group: [MeetingPerson]) -> [(id: String, name: String, domain: String)] {
-            var seen: Set<String> = []
-            var out: [(id: String, name: String, domain: String)] = []
-            for p in group {
-                if let email = p.email?.lowercased() {
-                    if selfEmails.contains(email) { continue }
-                    if let resolved = companyByEmail[email] {
-                        if seen.insert(resolved.id).inserted {
-                            out.append((resolved.id, resolved.name, resolved.primaryDomain))
-                        }
-                        continue
-                    }
-                    if excludedCompanyEmails.contains(email) { continue }
-                }
-                if let d = p.domain?.lowercased(), !OrganizationStore.isGenericDomain(d), !own.contains(d) {
-                    let cid = OrganizationStore.implicitCompanyID(forDomain: d)
-                    if seen.insert(cid).inserted {
-                        out.append((cid, companyName(forDomain: d), d))
-                    }
-                }
-            }
-            return out
-        }
-
-        let itemCompanies = resolvedDomainsAndNames(for: externalPeople)
-        let itemCompanyIDs = Set(itemCompanies.map(\.id))
-
-        struct Score { var folder: FolderMembers; var points = 0; var sharedPerson: String?; var companyHits: [String: (label: String, count: Int)] = [:]; var keywordHit: String? }
-        var scored: [Score] = []
-        for folder in folders where !folder.itemIDs.contains(itemID) {
-            var s = Score(folder: folder)
-            for other in folder.itemIDs {
-                guard let otherPeople = peopleByItem[other], !otherPeople.isEmpty else { continue }
-                if let shared = otherPeople.first(where: { p in
-                    guard let e = p.email?.lowercased(), emails.contains(e), !selfEmails.contains(e) else { return false }
-                    if companyByEmail[e] != nil { return true }
-                    return !(p.domain.map { own.contains($0.lowercased()) } ?? false)
-                }) {
-                    s.points += 2
-                    s.sharedPerson = s.sharedPerson ?? shared.displayName
-                }
-                for co in resolvedDomainsAndNames(for: otherPeople) where itemCompanyIDs.contains(co.id) {
-                    s.points += 1
-                    var cur = s.companyHits[co.id] ?? (co.domain.isEmpty ? co.name : co.domain, 0)
-                    cur.count += 1
-                    s.companyHits[co.id] = cur
-                }
-            }
-            if !title.isEmpty,
-               let tmpl = templates.first(where: {
-                   folder.origin == "template:\($0.id)" || $0.id == folder.id || $0.name.caseInsensitiveCompare(folder.name) == .orderedSame
-               }),
-               let kw = tmpl.suggestedKeywords.first(where: { title.localizedCaseInsensitiveContains($0) }) {
-                s.points += 1
-                s.keywordHit = kw
-            }
-            if s.points > 0 { scored.append(s) }
-        }
-
-        let folderSuggestions = scored
-            .sorted { $0.points != $1.points ? $0.points > $1.points : $0.folder.order < $1.folder.order }
-            .prefix(limit)
-            .map { s -> Suggestion in
-                let reason: String
-                if let (_, hit) = s.companyHits.max(by: { $0.value.count < $1.value.count }) {
-                    reason = hit.count == 1 ? "1 meeting with \(hit.label) is here" : "\(hit.count) meetings with \(hit.label) are here"
-                } else if let sharedPerson = s.sharedPerson {
-                    reason = "\(sharedPerson) is in meetings here"
-                } else if let kw = s.keywordHit {
-                    reason = "Title matches “\(kw)”"
-                } else {
-                    reason = "Matches this project"
-                }
-                return Suggestion(kind: "folder", folderID: s.folder.id, name: s.folder.name, reason: reason)
-            }
-        // Only existing folders are suggested. A company with no folder needs no
-        // "New folder <Company>" offer: Companies in the sidebar is already an
-        // automatic folder for every external domain, and a folder you create by
-        // hand still auto-files later meetings (MeetingAutoFiler).
-        return Array(folderSuggestions)
+        let index = SuggestionIndex(
+            folders: folders,
+            peopleByItem: peopleByItem,
+            ownDomains: own,
+            companyByEmail: companyByEmail,
+            excludedCompanyEmails: excludedCompanyEmails,
+            selfEmails: selfEmails,
+            templates: templates,
+            dismissedItemIDs: dismissedItemIDs
+        )
+        return index.suggestions(forItem: itemID, title: title, people: people, limit: limit)
     }
 
     // MARK: - Auto-tagging

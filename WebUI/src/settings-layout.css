@@ -120,7 +120,7 @@
 .sl-search input[type="search"]::-webkit-search-cancel-button { display: none; }
 .sl-kbd {
   flex: none; display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 var(--s-1); border-radius: 4px;
-  font: 500 11px/1 var(--mono); color: var(--ink-3); background: var(--bg-3); box-shadow: inset 0 0 0 1px var(--line-2);
+  font: 500 11px/1 var(--mono); color: var(--icon);
 }
 .sl-search-x { all: unset; flex: none; width: 18px; height: 18px; border-radius: 4px; display: grid; place-items: center; color: var(--ink-3); cursor: pointer; }
 .sl-search-x:hover { color: var(--ink); background: var(--line); }
@@ -129,7 +129,6 @@
 .sl-side-pages { padding-top: var(--s-2); }
 .sl-side-group .nav-h { padding-top: var(--s-3); height: 32px; }
 .sl-side-hits .c { max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sl-side-hits .ico { color: var(--ink-3); }
 .sl-side-empty { margin: var(--s-3) var(--s-2) 0; font-size: 12px; line-height: 1.45; color: var(--ink-3); }
 
 /* ── advanced disclosure ─────────────────────────────────────────────────

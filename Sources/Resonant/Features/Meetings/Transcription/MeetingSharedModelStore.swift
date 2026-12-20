@@ -102,6 +102,15 @@ actor MeetingSharedResourceSlot<Value: Sendable> {
         }
     }
 
+    func acquireIfLoaded() -> Value? {
+        if let value = cachedValue ?? externalValue {
+            cachedValue = value
+            refCount += 1
+            return value
+        }
+        return nil
+    }
+
     func acquire() async throws -> Value {
         if let value = cachedValue ?? externalValue {
             cachedValue = value
@@ -319,6 +328,12 @@ actor MeetingSharedResourceSlot<Value: Sendable> {
             onEvict?(evicted)
         }
     }
+
+    func evictIfIdle() {
+        guard refCount == 0, externalValue == nil, let cached = cachedValue else { return }
+        cachedValue = nil
+        onEvict?(cached)
+    }
 }
 
 /// Owns shared heavy CoreML meeting models across concurrent channels and callers.
@@ -355,6 +370,10 @@ actor MeetingSharedModelStore {
     private var cohereRefs = 0
     private var cohereLoadTaskStorage: Any?
 
+    private var cohere2NanoANEStorage: Any?
+    private var cohere2NanoANERefs = 0
+    private var cohere2NanoANELoadTaskStorage: Any?
+
     private var nemotron35LiteStorage: Any?
     private var nemotron35LiteRefs = 0
     private var nemotron35LiteLoadTaskStorage: Any?
@@ -362,12 +381,14 @@ actor MeetingSharedModelStore {
     init(
         parakeetLoader: @escaping @Sendable () async throws -> AsrModels = {
             try await Task.detached(priority: .userInitiated) {
-                try await AsrModels.loadFromCache(version: .v3)
+                try Task.checkCancellation()
+                return try AsrModels.loadLocal(from: AsrModels.defaultCacheDirectory(for: .v3), version: .v3)
             }.value
         },
         parakeetUltraLoader: @escaping @Sendable () async throws -> AsrModels = {
             try await Task.detached(priority: .userInitiated) {
-                try await AsrModels.loadFromCache(version: .ultra)
+                try Task.checkCancellation()
+                return try AsrModels.loadLocal(from: AsrModels.defaultCacheDirectory(for: .ultra), version: .ultra)
             }.value
         },
         vadLoader: @escaping @Sendable () async throws -> VadManager = {
@@ -422,7 +443,7 @@ actor MeetingSharedModelStore {
         get async {
             let p = await parakeetSlot.currentRefCount
             let v = await vadSlot.currentRefCount
-            return (p, v, qwen3Refs, cohereRefs)
+            return (p, v, qwen3Refs, cohereRefs + cohere2NanoANERefs)
         }
     }
 
@@ -445,6 +466,10 @@ actor MeetingSharedModelStore {
         try await parakeetSlot.acquire()
     }
 
+    func acquireParakeetModelsIfLoaded() async -> AsrModels? {
+        await parakeetSlot.acquireIfLoaded()
+    }
+
     func releaseParakeetModels() async {
         await parakeetSlot.release()
     }
@@ -457,6 +482,10 @@ actor MeetingSharedModelStore {
 
     func acquireParakeetUltraModels() async throws -> AsrModels {
         try await parakeetUltraSlot.acquire()
+    }
+
+    func acquireParakeetUltraModelsIfLoaded() async -> AsrModels? {
+        await parakeetUltraSlot.acquireIfLoaded()
     }
 
     func releaseParakeetUltraModels() async {
@@ -515,44 +544,98 @@ actor MeetingSharedModelStore {
     // MARK: Cohere
 
     @available(macOS 15, *)
-    func acquireCohere() async throws -> (CoherePipeline, CoherePipeline.LoadedModels) {
-        if let cohere = cohereStorage as? CohereHandle {
-            cohereRefs += 1
+    func acquireCohere(
+        variant: CohereTranscribeAdapter.Variant = .march2026
+    ) async throws -> (CoherePipeline, CoherePipeline.LoadedModels) {
+        if let cohere = cachedCohereHandle(for: variant) {
+            incrementCohereRefs(for: variant)
             return (cohere.pipeline, cohere.models)
         }
-        if let inflight = cohereLoadTaskStorage as? Task<CohereHandle, Error> {
+        if let inflight = inflightCohereLoadTask(for: variant) {
             let handle = try await inflight.value
-            cohereRefs += 1
+            incrementCohereRefs(for: variant)
             return (handle.pipeline, handle.models)
         }
         let task = Task<CohereHandle, Error> {
-            let dir = MLModelConfigurationUtils.defaultModelsDirectory(for: .cohereTranscribeCoreml)
+            if variant == .transcribe2NanoANE, !CohereTranscribeAdapter.isDownloaded(variant: .transcribe2NanoANE) {
+                throw MeetingTranscriptionBackendError.modelNotDownloaded(.cohere2NanoANE)
+            }
+            let dir = CohereTranscribeAdapter.modelDirectory(for: variant)
             let models = try await CoherePipeline.loadModels(
                 encoderDir: dir,
                 decoderDir: dir,
                 vocabDir: dir,
-                model: .transcribeMarch2026
+                model: variant.cohereModel,
+                wordTimestamps: variant == .transcribe2NanoANE
             )
             return CohereHandle(pipeline: CoherePipeline(), models: models)
         }
-        cohereLoadTaskStorage = task
+        setCohereLoadTask(task, for: variant)
         do {
             let handle = try await task.value
-            cohereStorage = handle
-            cohereRefs += 1
-            cohereLoadTaskStorage = nil
+            setCohereHandle(handle, for: variant)
+            incrementCohereRefs(for: variant)
+            setCohereLoadTask(nil, for: variant)
             return (handle.pipeline, handle.models)
         } catch {
-            cohereLoadTaskStorage = nil
+            setCohereLoadTask(nil, for: variant)
             throw error
         }
     }
 
     @available(macOS 15, *)
-    func releaseCohere() {
-        cohereRefs = max(0, cohereRefs - 1)
-        if cohereRefs == 0 {
-            cohereStorage = nil
+    func releaseCohere(variant: CohereTranscribeAdapter.Variant = .march2026) {
+        switch variant {
+        case .march2026:
+            cohereRefs = max(0, cohereRefs - 1)
+            if cohereRefs == 0 {
+                cohereStorage = nil
+            }
+        case .transcribe2NanoANE:
+            cohere2NanoANERefs = max(0, cohere2NanoANERefs - 1)
+            if cohere2NanoANERefs == 0 {
+                cohere2NanoANEStorage = nil
+            }
+        }
+    }
+
+    @available(macOS 15, *)
+    private func cachedCohereHandle(for variant: CohereTranscribeAdapter.Variant) -> CohereHandle? {
+        switch variant {
+        case .march2026: return cohereStorage as? CohereHandle
+        case .transcribe2NanoANE: return cohere2NanoANEStorage as? CohereHandle
+        }
+    }
+
+    @available(macOS 15, *)
+    private func setCohereHandle(_ handle: CohereHandle?, for variant: CohereTranscribeAdapter.Variant) {
+        switch variant {
+        case .march2026: cohereStorage = handle
+        case .transcribe2NanoANE: cohere2NanoANEStorage = handle
+        }
+    }
+
+    @available(macOS 15, *)
+    private func inflightCohereLoadTask(for variant: CohereTranscribeAdapter.Variant) -> Task<CohereHandle, Error>? {
+        switch variant {
+        case .march2026: return cohereLoadTaskStorage as? Task<CohereHandle, Error>
+        case .transcribe2NanoANE: return cohere2NanoANELoadTaskStorage as? Task<CohereHandle, Error>
+        }
+    }
+
+    @available(macOS 15, *)
+    private func setCohereLoadTask(_ task: Task<CohereHandle, Error>?, for variant: CohereTranscribeAdapter.Variant) {
+        switch variant {
+        case .march2026: cohereLoadTaskStorage = task
+        case .transcribe2NanoANE: cohere2NanoANELoadTaskStorage = task
+        }
+    }
+
+    @available(macOS 15, *)
+    private func incrementCohereRefs(for variant: CohereTranscribeAdapter.Variant) {
+        switch variant {
+        case .march2026: cohereRefs += 1
+        case .transcribe2NanoANE: cohere2NanoANERefs += 1
         }
     }
 
@@ -628,6 +711,27 @@ actor MeetingSharedModelStore {
         }
     }
 
+    /// Evicts any cached weights that have zero active references and no external holder.
+    func evictIdleCaches() async {
+        await parakeetSlot.evictIfIdle()
+        await parakeetUltraSlot.evictIfIdle()
+        await vadSlot.evictIfIdle()
+        await cohere2NanoSlot.evictIfIdle()
+        await cohere2LargeSlot.evictIfIdle()
+        if qwen3Refs == 0 {
+            qwen3Storage = nil
+        }
+        if cohereRefs == 0 {
+            cohereStorage = nil
+        }
+        if cohere2NanoANERefs == 0 {
+            cohere2NanoANEStorage = nil
+        }
+        if nemotron35LiteRefs == 0 {
+            nemotron35LiteStorage = nil
+        }
+    }
+
     func invalidateCohere2(
         variant: CohereTranscribe2Adapter.Variant,
         if predicate: (CohereTranscribe2Handle) -> Bool
@@ -643,6 +747,22 @@ actor MeetingSharedModelStore {
         case .nano: await cohere2NanoSlot.currentRefCount
         case .large: await cohere2LargeSlot.currentRefCount
         }
+    }
+
+    func isParakeetMeetingBusy(
+        variant: FluidAudioAdapter.Variant,
+        excludingOwnedReference: Bool
+    ) async -> Bool {
+        let count: Int
+        switch variant {
+        case .parakeetV3:
+            count = await parakeetSlot.currentRefCount
+        case .parakeetUltra:
+            count = await parakeetUltraSlot.currentRefCount
+        case .bark3Clean:
+            return false
+        }
+        return count > (excludingOwnedReference ? 1 : 0)
     }
 
     private static func loadCohere2Handle(

@@ -4,6 +4,7 @@
 pub mod catalog;
 pub mod diarizer;
 pub mod downloader;
+pub mod pause_commit;
 pub mod stt;
 pub mod transcribe_ffi;
 
@@ -14,7 +15,7 @@ pub use catalog::{
     dictation_model_catalog, dictation_model_spec, format_model_size,
     is_dictation_model_downloaded, is_meeting_backend_downloaded, is_speaker_model_downloaded,
     meeting_backend_catalog, meeting_backend_spec, model_dir_for, model_maker,
-    speaker_model_catalog, speaker_model_spec,
+    speaker_model_catalog, speaker_model_spec, supports_speculative_streaming,
 };
 pub use diarizer::{
     DiarizationOutput, DiarizationTurn, LocalDiarizer, SpeakerVoiceprint, VOICEPRINT_DIM,

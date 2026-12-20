@@ -1,6 +1,31 @@
 import AppKit
 import SwiftUI
 
+/// Room the cursor pills need around their capsule, and the shadow that has
+/// to fit in it. Anything past the panel's edge is cut off square.
+enum CursorPasteHintSurfaceMetrics {
+    /// Liquid Glass draws its own edge and shadow: a little air is enough.
+    static let systemGlassOuterPadding: CGFloat = 3
+
+    /// The shadow we cast ourselves on macOS 14 and 15. Tight enough for this
+    /// padding and for `MemoryWhisperCaretGeometry.bleed`.
+    static let legacyShadowRadius: CGFloat = 3
+    static let legacyShadowOffsetY: CGFloat = 1
+    /// How far that shadow reaches: its offset, its blur, and a point to spare.
+    static let legacyShadowBleed: CGFloat = legacyShadowOffsetY + 2 * legacyShadowRadius + 1
+
+    static var usesSystemGlass: Bool { GlassPillSurface.usesSystemGlass }
+    static var currentOuterPadding: CGFloat { outerPadding(usesSystemGlass: usesSystemGlass) }
+
+    static func outerPadding(usesSystemGlass: Bool) -> CGFloat {
+        usesSystemGlass ? systemGlassOuterPadding : legacyShadowBleed
+    }
+
+    static func legacyShadowOpacity(surfaceStyle: GlassPillSurfaceStyle) -> Double {
+        surfaceStyle == .clear ? 0.12 : 0.22
+    }
+}
+
 /// Floats a tiny pill next to the mouse cursor so delivery feedback lands
 /// where the user is looking instead of up in the notch.
 ///
@@ -159,13 +184,13 @@ final class CursorPasteHintController {
         let events: NSEvent.EventTypeMask = [.keyDown, .leftMouseDown, .rightMouseDown]
         if let global = NSEvent.addGlobalMonitorForEvents(matching: events, handler: { event in
             guard !shouldIgnoreSyntheticCmdV(event) else { return }
-            Task { @MainActor in markActivity() }
+            MainActor.assumeIsolated { markActivity() }
         }) {
             postDispatchActivityMonitors.append(global)
         }
         if let local = NSEvent.addLocalMonitorForEvents(matching: events, handler: { event in
             if !shouldIgnoreSyntheticCmdV(event) {
-                Task { @MainActor in markActivity() }
+                MainActor.assumeIsolated { markActivity() }
             }
             return event
         }) {
@@ -335,6 +360,7 @@ final class CursorPasteHintController {
         panel.backgroundColor    = .clear
         panel.isOpaque           = false
         panel.hasShadow          = false
+        panel.animationBehavior  = .none
         panel.ignoresMouseEvents = true
         panel.tabbingMode        = .disallowed
         panel.sharingType        = .none
@@ -364,6 +390,7 @@ final class CursorPasteHintController {
         panel.backgroundColor    = .clear
         panel.isOpaque           = false
         panel.hasShadow          = false
+        panel.animationBehavior  = .none
         panel.ignoresMouseEvents = false
         panel.tabbingMode        = .disallowed
         panel.sharingType        = .none
@@ -377,11 +404,12 @@ final class CursorPasteHintController {
             let center = CGPoint(x: anchor.rect.midX, y: anchor.rect.midY)
             let screen = NSScreen.screens.first { $0.frame.contains(center) } ?? NSScreen.main
             let clampRect = (screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)).insetBy(dx: 8, dy: 8)
-            panel.setFrameOrigin(FloatingTooltipPlacement.cardOrigin(
-                cardSize: hintSize,
-                anchor: anchor.rect,
+            panel.setFrameOrigin(Self.anchoredPanelOrigin(
+                panelSize: hintSize,
+                anchorRect: anchor.rect,
                 edge: anchor.edge,
-                clampRect: clampRect
+                clampRect: clampRect,
+                outerPadding: CursorPasteHintSurfaceMetrics.currentOuterPadding
             ))
             return
         }
@@ -395,6 +423,28 @@ final class CursorPasteHintController {
             screenFrame: screen.visibleFrame
         )
         panel.setFrameOrigin(origin)
+    }
+
+    /// Places the visible capsule, not the panel's invisible padding, next to
+    /// the indicator: the gap and the clamping are measured from the glass, so
+    /// they look the same whatever `outerPadding` the surface needs.
+    nonisolated static func anchoredPanelOrigin(
+        panelSize: CGSize,
+        anchorRect: CGRect,
+        edge: FloatingTooltipEdge,
+        clampRect: CGRect,
+        outerPadding: CGFloat
+    ) -> CGPoint {
+        let capsuleOrigin = FloatingTooltipPlacement.cardOrigin(
+            cardSize: CGSize(
+                width: max(0, panelSize.width - 2 * outerPadding),
+                height: max(0, panelSize.height - 2 * outerPadding)
+            ),
+            anchor: anchorRect,
+            edge: edge,
+            clampRect: clampRect
+        )
+        return CGPoint(x: capsuleOrigin.x - outerPadding, y: capsuleOrigin.y - outerPadding)
     }
 
     /// Places the hint below-right of the pointer, flipping to the opposite
@@ -424,14 +474,14 @@ final class CursorPasteHintController {
     private func installMouseMonitors() {
         let events: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged]
         if let global = NSEvent.addGlobalMonitorForEvents(matching: events, handler: { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.positionPanel(at: NSEvent.mouseLocation)
             }
         }) {
             mouseMonitors.append(global)
         }
         if let local = NSEvent.addLocalMonitorForEvents(matching: events, handler: { [weak self] event in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.positionPanel(at: NSEvent.mouseLocation)
             }
             return event
@@ -456,13 +506,13 @@ final class CursorPasteHintController {
         }
         if let global = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { event in
             guard isPaste(event) else { return }
-            Task { @MainActor in pasted() }
+            MainActor.assumeIsolated { pasted() }
         }) {
             keyMonitors.append(global)
         }
         if let local = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { event in
             if isPaste(event) {
-                Task { @MainActor in pasted() }
+                MainActor.assumeIsolated { pasted() }
             }
             return event
         }) {
@@ -480,13 +530,13 @@ final class CursorPasteHintController {
         }
         if let global = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { event in
             guard isEscape(event) else { return }
-            Task { @MainActor in dismiss() }
+            MainActor.assumeIsolated { dismiss() }
         }) {
             keyMonitors.append(global)
         }
         if let local = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { event in
             if isEscape(event) {
-                Task { @MainActor in dismiss() }
+                MainActor.assumeIsolated { dismiss() }
             }
             return event
         }) {
@@ -500,12 +550,12 @@ final class CursorPasteHintController {
             self.hide(animated: true, ifStill: current)
         }
         if let globalKey = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { _ in
-            Task { @MainActor in dismiss() }
+            MainActor.assumeIsolated { dismiss() }
         }) {
             keyMonitors.append(globalKey)
         }
         if let localKey = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { event in
-            Task { @MainActor in dismiss() }
+            MainActor.assumeIsolated { dismiss() }
             return event
         }) {
             keyMonitors.append(localKey)
@@ -521,12 +571,12 @@ final class CursorPasteHintController {
             self.hide(animated: true, ifStill: current)
         }
         if let globalMouse = NSEvent.addGlobalMonitorForEvents(matching: mouseMask, handler: { _ in
-            Task { @MainActor in handleMouseDown() }
+            MainActor.assumeIsolated { handleMouseDown() }
         }) {
             mouseMonitors.append(globalMouse)
         }
         if let localMouse = NSEvent.addLocalMonitorForEvents(matching: mouseMask, handler: { event in
-            Task { @MainActor in handleMouseDown() }
+            MainActor.assumeIsolated { handleMouseDown() }
             return event
         }) {
             mouseMonitors.append(localMouse)
@@ -537,7 +587,7 @@ final class CursorPasteHintController {
     /// dictated text and the hint would be misleading.
     private func startStaleClipboardTimer(for current: Int) {
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 if NSPasteboard.general.changeCount != self.expectedPasteboardChangeCount {
                     self.hide(animated: true, ifStill: current)
@@ -575,6 +625,8 @@ private extension EnvironmentValues {
 }
 
 /// Raised glass capsule treatment matching the Glass Pill's dark or clear glass surface.
+/// Takes no room of its own: the caller's panel leaves space for the shadow
+/// (`CursorPasteHintSurfaceMetrics`, `MemoryWhisperCaretGeometry.bleed`).
 private struct CursorHintPillChrome: ViewModifier {
     private static let warmInk = Color(red: 0.094, green: 0.086, blue: 0.078)
 
@@ -587,11 +639,37 @@ private struct CursorHintPillChrome: ViewModifier {
             .background {
                 surface(shape: shape)
             }
+            .background {
+                // Liquid Glass casts its own shadow.
+                if !CursorPasteHintSurfaceMetrics.usesSystemGlass {
+                    legacyShadow(shape: shape)
+                }
+            }
+    }
+
+    /// The shadow alone, with the capsule cut out of it, so it never darkens
+    /// the translucent surface from behind.
+    private func legacyShadow(shape: Capsule) -> some View {
+        let bleed = CursorPasteHintSurfaceMetrics.legacyShadowBleed
+        return shape
+            .fill(Color.black)
             .shadow(
-                color: .black.opacity(surfaceStyle == .clear ? 0.14 : 0.24),
-                radius: GlassPillSurface.usesSystemGlass ? 10 : 8,
-                y: 3
+                color: .black.opacity(CursorPasteHintSurfaceMetrics.legacyShadowOpacity(surfaceStyle: surfaceStyle)),
+                radius: CursorPasteHintSurfaceMetrics.legacyShadowRadius,
+                y: CursorPasteHintSurfaceMetrics.legacyShadowOffsetY
             )
+            .padding(bleed)
+            .mask {
+                ZStack {
+                    Color.white
+                    shape
+                        .padding(bleed)
+                        .blendMode(.destinationOut)
+                }
+                .compositingGroup()
+            }
+            .padding(-bleed)
+            .allowsHitTesting(false)
     }
 
     @ViewBuilder
@@ -678,6 +756,17 @@ extension View {
     }
 }
 
+private extension View {
+    /// The glass capsule as the whole content of one of this file's panels: at
+    /// its ideal size, so whole-point panel rounding never truncates a label,
+    /// with the room its surface needs around it.
+    func cursorHintPanelPill() -> some View {
+        fixedSize()
+            .cursorHintGlassPill()
+            .padding(CursorPasteHintSurfaceMetrics.currentOuterPadding)
+    }
+}
+
 /// The pill itself: clipboard glyph + "⌘V", sized to stay unobtrusive. With a
 /// countdown, a ring around the glyph drains until the clipboard reverts.
 private struct CursorPasteHintView: View {
@@ -703,17 +792,18 @@ private struct CursorPasteHintView: View {
         .foregroundStyle(palette.primary)
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
-        .cursorHintGlassPill()
-        .padding(6)  // headroom so the pill's shadow isn't clipped by the panel
+        .cursorHintPanelPill()
     }
 }
 
 private struct CountdownGlyph: View {
     let countdown: CursorPasteHintView.Countdown
     @Environment(\.glassPillPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation) { context in
+        let interval = SystemLoadMonitor.shared.level.animationInterval(1.0 / 24.0)
+        TimelineView(.animation(minimumInterval: interval, paused: reduceMotion)) { context in
             let remaining = countdown.deadline.timeIntervalSince(context.date)
             let fraction = countdown.total > 0 ? min(max(remaining / countdown.total, 0), 1) : 0
             ZStack {
@@ -748,8 +838,7 @@ private struct CursorConfirmationView: View {
         .foregroundStyle(palette.primary)
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
-        .cursorHintGlassPill()
-        .padding(6)  // headroom so the pill's shadow isn't clipped by the panel
+        .cursorHintPanelPill()
     }
 }
 
@@ -793,8 +882,7 @@ private struct CursorTransformUndoView: View {
         .foregroundStyle(palette.primary)
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
-        .cursorHintGlassPill()
-        .padding(6)
+        .cursorHintPanelPill()
     }
 }
 
@@ -843,7 +931,6 @@ private struct CursorSelectionDisambiguationView: View {
         .foregroundStyle(palette.primary)
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
-        .cursorHintGlassPill()
-        .padding(6)
+        .cursorHintPanelPill()
     }
 }
