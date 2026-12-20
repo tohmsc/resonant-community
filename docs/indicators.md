@@ -2,8 +2,14 @@
 
 An indicator is how Resonant shows that it is listening. There are nine
 dictation indicators and two meeting indicators. Choose one for each in
-**Settings › Indicators**, where every indicator is shown live on a drawn Mac
+**Settings › Indicator**, where every indicator is shown live on a drawn Mac
 desktop.
+
+> **Default builds:** On macOS, Resonant shares the **Glass Pill** (or optional
+> **Glass Circle**) across both dictation and meetings; on Windows, meetings use
+> the **Glass Tab** at the screen edge. Turn on **Additional indicators** via
+> **Settings › Indicator › Open Labs › Additional indicators** to unlock all 11
+> indicators documented below.
 
 | # | Indicator | Family | Size | Placement |
 |---|---|---|---|---|
